@@ -164,3 +164,207 @@ def test_download_once_also_rejects_missing_or_malformed_sha256(tmp_path, bad_ha
     assert exc_info.value.retryable is False
     assert called == []
     assert not part.exists()
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "file:///etc/passwd",
+        "file:///C:/Windows/win.ini",
+        "http://example.invalid/tool.zip",
+        "ftp://example.invalid/tool.zip",
+        "https:///tool.zip",
+        "https://",
+        "https://:443/tool.zip",
+        "https://user@/tool.zip",
+        "",
+        "   ",
+        None,
+    ],
+)
+def test_disallowed_url_scheme_or_missing_host_rejected_without_retry(tmp_path, bad_url):
+    called = []
+
+    def unexpected_fetch(url, timeout):
+        called.append(url)
+        return _FakeResponse(DATA)
+
+    dl = Downloader(fetch=unexpected_fetch)
+    dest = tmp_path / "tool.zip"
+    with pytest.raises(DownloadError) as exc_info:
+        dl.download(
+            bad_url, str(dest),
+            expected_sha256=GOOD_SHA,
+            retries=2,
+        )
+    assert exc_info.value.retryable is False
+    assert called == []
+    assert not dest.exists()
+    assert not (tmp_path / "tool.zip.part").exists()
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "file:///etc/passwd",
+        "http://example.invalid/tool.zip",
+        "ftp://example.invalid/tool.zip",
+        "https:///missing-host.zip",
+    ],
+)
+def test_download_once_rejects_disallowed_url_before_fetch(tmp_path, bad_url):
+    called = []
+
+    def unexpected_fetch(url, timeout):
+        called.append(url)
+        return _FakeResponse(DATA)
+
+    dl = Downloader(fetch=unexpected_fetch)
+    part = tmp_path / "tool.zip.part"
+    with pytest.raises(DownloadError) as exc_info:
+        dl._download_once(bad_url, str(part), GOOD_SHA, None, None, 10)
+    assert exc_info.value.retryable is False
+    assert called == []
+    assert not part.exists()
+
+
+def test_default_fetch_rejects_file_uri_and_does_not_create_dest(tmp_path):
+    canary_src = tmp_path / "canary_src.txt"
+    canary_dest = tmp_path / "canary_dest.txt"
+    canary_src.write_text("INERT_CANARY_FILE_SCHEME_MARKER", encoding="utf-8")
+
+    with pytest.raises(DownloadError) as exc_info:
+        Downloader().download(
+            canary_src.as_uri(), str(canary_dest),
+            expected_sha256=GOOD_SHA,
+            retries=1,
+        )
+    assert exc_info.value.retryable is False
+    assert not canary_dest.exists()
+    assert not (tmp_path / "canary_dest.txt.part").exists()
+
+
+def test_https_opener_only_registers_https_protocol_handler():
+    from core.tools.downloader import _build_https_opener
+
+    opener = _build_https_opener()
+    assert list(opener.handle_open.keys()) == ["https"]
+
+
+@pytest.mark.parametrize(
+    "redirect_target",
+    [
+        "http://evil.invalid/tool.zip",
+        "file:///etc/passwd",
+        "ftp://evil.invalid/tool.zip",
+        "https:///missing-host.zip",
+    ],
+)
+def test_default_fetch_rejects_non_https_or_hostless_redirects(monkeypatch, redirect_target):
+    import http.client
+    import urllib.request
+    import urllib.response
+
+    from core.tools.downloader import default_fetch
+
+    seen_urls = []
+
+    def fake_https_open(self, req):
+        seen_urls.append(req.full_url)
+        headers = http.client.parse_headers(
+            io.BytesIO(f"Location: {redirect_target}\r\n\r\n".encode("iso-8859-1"))
+        )
+        resp = urllib.response.addinfourl(
+            io.BytesIO(b""), headers, req.full_url, code=302,
+        )
+        resp.msg = "Found"
+        return resp
+
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", fake_https_open)
+
+    with pytest.raises(DownloadError) as exc_info:
+        default_fetch("https://example.invalid/tool.zip", timeout=5)
+    assert exc_info.value.retryable is False
+    assert seen_urls == ["https://example.invalid/tool.zip"]
+
+
+def test_downloader_does_not_retry_rejected_redirect(monkeypatch, tmp_path):
+    import http.client
+    import urllib.request
+    import urllib.response
+
+    seen_urls = []
+
+    def fake_https_open(self, req):
+        seen_urls.append(req.full_url)
+        headers = http.client.parse_headers(
+            io.BytesIO(b"Location: http://downgrade.invalid/tool.zip\r\n\r\n")
+        )
+        resp = urllib.response.addinfourl(
+            io.BytesIO(b""), headers, req.full_url, code=302,
+        )
+        resp.msg = "Found"
+        return resp
+
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", fake_https_open)
+
+    dest = tmp_path / "tool.zip"
+    with pytest.raises(DownloadError) as exc_info:
+        Downloader().download(
+            "https://example.invalid/tool.zip", str(dest),
+            expected_sha256=GOOD_SHA,
+            retries=2,
+        )
+    assert exc_info.value.retryable is False
+    assert seen_urls == ["https://example.invalid/tool.zip"]
+    assert not dest.exists()
+    assert not (tmp_path / "tool.zip.part").exists()
+
+
+@pytest.mark.parametrize(
+    "redirect_location,expected_second_url",
+    [
+        ("https://cdn.example.invalid/v2/tool.zip", "https://cdn.example.invalid/v2/tool.zip"),
+        ("/v2/tool.zip", "https://example.invalid/v2/tool.zip"),
+    ],
+)
+def test_default_fetch_allows_https_and_relative_redirects(
+    monkeypatch, redirect_location, expected_second_url,
+):
+    import http.client
+    import urllib.request
+    import urllib.response
+
+    from core.tools.downloader import default_fetch
+
+    seen_urls = []
+
+    def fake_https_open(self, req):
+        seen_urls.append(req.full_url)
+        if len(seen_urls) == 1:
+            headers = http.client.parse_headers(
+                io.BytesIO(f"Location: {redirect_location}\r\n\r\n".encode("iso-8859-1"))
+            )
+            resp = urllib.response.addinfourl(
+                io.BytesIO(b""), headers, req.full_url, code=302,
+            )
+            resp.msg = "Found"
+            return resp
+        headers = http.client.parse_headers(
+            io.BytesIO(f"Content-Length: {len(DATA)}\r\n\r\n".encode("iso-8859-1"))
+        )
+        resp = urllib.response.addinfourl(
+            io.BytesIO(DATA), headers, req.full_url, code=200,
+        )
+        resp.msg = "OK"
+        return resp
+
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", fake_https_open)
+
+    resp = default_fetch("https://example.invalid/tool.zip", timeout=5)
+    try:
+        assert resp.read() == DATA
+    finally:
+        resp.close()
+    assert seen_urls == ["https://example.invalid/tool.zip", expected_second_url]
+

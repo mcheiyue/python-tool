@@ -8,6 +8,7 @@ import os
 import re
 from typing import Optional
 import urllib.error
+import urllib.parse
 import urllib.request
 
 _USER_AGENT = "OfficeToolkit/1.0 (external tool downloader)"
@@ -39,10 +40,95 @@ class DownloadError(Exception):
         self.retryable = retryable
 
 
+def validate_download_url(url: str) -> str:
+    """校验下载 URL：仅允许带非空主机名的 https:// URL。
+
+    不满足时抛出不可重试的 DownloadError，防止 file:// 本地文件读取或
+    http:// 明文降级等 SSRF/协议滥用风险。
+    """
+    if not isinstance(url, str) or not url.strip():
+        raise DownloadError(
+            "无效的下载 URL（仅允许非空 https:// URL）",
+            retryable=False,
+        )
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError as e:
+        raise DownloadError(f"无效的下载 URL：{e}", retryable=False) from e
+
+    if parsed.scheme.lower() != "https":
+        scheme_desc = parsed.scheme or "空"
+        raise DownloadError(
+            f"不支持的下载协议：{scheme_desc}（仅允许 https://）",
+            retryable=False,
+        )
+    if not parsed.hostname:
+        raise DownloadError(
+            "无效的下载 URL：缺少主机名",
+            retryable=False,
+        )
+    return url
+
+
+class _HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """仅允许重定向至合法 https:// 目标，防止跨协议降级或重定向至 file://。"""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        location = (
+            headers.get("location")
+            or headers.get("Location")
+            or headers.get("uri")
+            or headers.get("URI")
+        )
+        if location:
+            raw_location = location.strip()
+            try:
+                parsed_raw = urllib.parse.urlparse(raw_location)
+            except ValueError as e:
+                if fp is not None:
+                    fp.close()
+                raise DownloadError(f"无效的重定向 URL：{e}", retryable=False) from e
+            target = (
+                raw_location
+                if parsed_raw.scheme
+                else urllib.parse.urljoin(req.full_url, raw_location)
+            )
+            try:
+                validate_download_url(target)
+            except DownloadError:
+                if fp is not None:
+                    fp.close()
+                raise
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            validate_download_url(newurl)
+        except DownloadError:
+            if fp is not None:
+                fp.close()
+            raise
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _build_https_opener() -> urllib.request.OpenerDirector:
+    """构造仅注册 HTTPS 协议处理器与安全重定向处理器的 OpenerDirector。"""
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPSHandler())
+    opener.add_handler(_HTTPSOnlyRedirectHandler())
+    opener.add_handler(urllib.request.HTTPErrorProcessor())
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    return opener
+
+
 def default_fetch(url: str, timeout: float):
-    """默认传输：urllib 直连。测试注入替身。"""
+    """默认传输：仅允许 https:// 的受限 urllib OpenerDirector。测试注入替身。"""
+    validate_download_url(url)
     req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
-    return urllib.request.urlopen(req, timeout=timeout)
+    opener = _build_https_opener()
+    return opener.open(req, timeout=timeout)
 
 
 def sha256_file(path: str) -> str:
@@ -67,8 +153,10 @@ class Downloader:
 
         :param on_progress: (downloaded_bytes, total_bytes_or_None) 回调，在下载线程调用
         :param should_cancel: 返回真值时中止下载并抛 DownloadError("下载已取消")
-        :raises DownloadError: 缺少/无效 sha256/网络错误（重试耗尽）/HTTP 错误/hash 不符/被取消
+        :raises DownloadError: 非法 URL/缺少或无效 sha256/网络错误（重试耗尽）/HTTP 错误/hash 不符/被取消
         """
+        validate_download_url(url)
+
         expected = normalize_sha256(expected_sha256)
         if not expected:
             raise DownloadError(
@@ -96,6 +184,8 @@ class Downloader:
 
     def _download_once(self, url, part_path, expected_sha256,
                        on_progress, should_cancel, timeout):
+        validate_download_url(url)
+
         expected = normalize_sha256(expected_sha256)
         if not expected:
             raise DownloadError(
@@ -108,6 +198,8 @@ class Downloader:
 
         try:
             response = self._fetch(url, timeout)
+        except DownloadError:
+            raise
         except urllib.error.HTTPError as e:
             raise DownloadError(
                 f"服务器返回 HTTP {e.code}（URL 可能失效，需更新 manifest）",
