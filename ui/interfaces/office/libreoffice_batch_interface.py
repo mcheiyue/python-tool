@@ -12,7 +12,7 @@ from core.features.office.libreoffice_converter import LibreOfficeFormatConverte
 from app.container import AppContainer
 from ui.widgets import DragDropListWidget
 from ui.widgets.enhanced_progress import EnhancedProgressBar
-from ui.design_system import Margins, Spacing
+from ui.design_system import Colors, Margins, Spacing, bind_theme_change
 from ui.threads import WorkerThread, is_busy
 
 
@@ -145,6 +145,8 @@ class LibreOfficeBatchInterface(QWidget):
         self.converter = LibreOfficeFormatConverter()
         self.thread = None
         self._status_worker = None
+        self._status_tone = "busy"
+        bind_theme_change(self, self._apply_status_icon_theme, apply_now=False)
         
         # 连接信号
         self._log_bridged.connect(self.append_log)
@@ -198,29 +200,41 @@ class LibreOfficeBatchInterface(QWidget):
 
         self._status_worker = self.lo_tool.refresh_status_async(_apply)
 
+    def _apply_status_icon_theme(self):
+        tone_map = {
+            "busy": Colors.text_muted,
+            "ready": Colors.success,
+            "error": Colors.error,
+        }
+        color = tone_map.get(self._status_tone, Colors.text_muted)()
+        self.status_icon.setStyleSheet(f"IconWidget {{ color: {color}; }}")
+
     def _set_status_busy(self, text):
         """准备中：既不是就绪也不是错误，避免把耗时解压误报成不可用"""
+        self._status_tone = "busy"
         self.status_icon.setIcon(FIF.SYNC)
-        self.status_icon.setStyleSheet("IconWidget { color: #605E5C; }")
+        self._apply_status_icon_theme()
         self.status_label.setText(text)
-        self.status_label.setTextColor("#605E5C", "#8A8886")
+        self.status_label.setTextColor(Colors.TEXT_MUTED_LIGHT, Colors.TEXT_MUTED_DARK)
         self.action_btn.hide()
 
     
     def _set_status_ready(self, text):
         """设置就绪状态"""
+        self._status_tone = "ready"
         self.status_icon.setIcon(FIF.ACCEPT)
-        self.status_icon.setStyleSheet("IconWidget { color: #107C10; }")
+        self._apply_status_icon_theme()
         self.status_label.setText(text)
-        self.status_label.setTextColor("#107C10", "#107C10")
+        self.status_label.setTextColor(Colors.SUCCESS_LIGHT, Colors.SUCCESS_DARK)
         self.action_btn.hide()
     
     def _set_status_error(self, text, show_btn=False):
         """设置错误状态"""
+        self._status_tone = "error"
         self.status_icon.setIcon(FIF.CANCEL)
-        self.status_icon.setStyleSheet("IconWidget { color: #C42B1C; }")
+        self._apply_status_icon_theme()
         self.status_label.setText(text)
-        self.status_label.setTextColor("#C42B1C", "#FF99A4")
+        self.status_label.setTextColor(Colors.ERROR_LIGHT, Colors.ERROR_DARK)
         if show_btn:
             self.action_btn.show()
         else:

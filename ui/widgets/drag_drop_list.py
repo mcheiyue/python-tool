@@ -2,7 +2,8 @@ import os
 from PyQt6.QtWidgets import QListWidget, QAbstractItemView, QListWidgetItem
 from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QFont, QPainter, QColor
 from PyQt6.QtCore import pyqtSignal, Qt
-from qfluentwidgets import isDarkTheme, qconfig
+
+from ui.design_system import Colors, bind_theme_change
 
 class DragDropListWidget(QListWidget):
     files_dropped = pyqtSignal(list)
@@ -17,11 +18,8 @@ class DragDropListWidget(QListWidget):
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.setFont(QFont("Microsoft YaHei UI", 10))
         
-        # 应用初始样式
-        self.updateStyleSheet()
-        
-        # 监听主题变化
-        qconfig.themeChanged.connect(self.updateStyleSheet)
+        # 应用初始样式并监听主题变化（销毁时自动断开）
+        bind_theme_change(self, self.updateStyleSheet)
 
     def setPlaceholderText(self, text):
         """设置占位文本"""
@@ -36,11 +34,8 @@ class DragDropListWidget(QListWidget):
             painter = QPainter(self.viewport())
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             
-            # 设置文字颜色
-            if isDarkTheme():
-                color = QColor(255, 255, 255, 100)
-            else:
-                color = QColor(0, 0, 0, 100)
+            # 使用符合 WCAG 2.2 AA 对比度的语义辅助文本色
+            color = QColor(Colors.text_muted())
                 
             painter.setPen(color)
             font = self.font()
@@ -53,21 +48,12 @@ class DragDropListWidget(QListWidget):
 
     def updateStyleSheet(self):
         """根据当前主题更新样式"""
-        is_dark = isDarkTheme()
-        
-        # 定义主题颜色
-        if is_dark:
-            text_color = "rgba(255, 255, 255, 0.9)"
-            hover_bg = "rgba(255, 255, 255, 0.06)"
-            border_color = "rgba(255, 255, 255, 0.12)"
-            selected_bg = "rgba(118, 185, 237, 0.2)" # 稍微亮一点的蓝色背景
-            selected_color = "#60cdff" # 亮蓝色
-        else:
-            text_color = "rgba(0, 0, 0, 0.8)"
-            hover_bg = "rgba(0, 0, 0, 0.06)"
-            border_color = "rgba(0, 0, 0, 0.12)"
-            selected_bg = "rgba(0, 120, 212, 0.1)"
-            selected_color = "#0078d4"
+        text_color = Colors.text_primary()
+        hover_bg = Colors.surface_hover()
+        border_color = Colors.border()
+        focus_color = Colors.focus_ring()
+        selected_bg = Colors.selection_bg()
+        selected_color = Colors.selection_text()
 
         self.setStyleSheet(f"""
             QListWidget {{
@@ -75,6 +61,9 @@ class DragDropListWidget(QListWidget):
                 border-radius: 8px;
                 background-color: transparent;
                 outline: none;
+            }}
+            QListWidget:focus {{
+                border: 1px solid {focus_color};
             }}
             QListWidget::item {{
                 height: 36px;
@@ -91,6 +80,7 @@ class DragDropListWidget(QListWidget):
                 color: {selected_color};
             }}
         """)
+        self.viewport().update()
 
     def dragEnterEvent(self, event: QDragEnterEvent):
         if event.mimeData().hasUrls():

@@ -3,6 +3,8 @@ from PyQt6.QtGui import QPainter, QColor, QBrush, QPen, QImage
 from PyQt6.QtCore import Qt, QRect
 from qfluentwidgets import InfoBar
 
+from ui.design_system import adaptive_outline_colors
+
 class ColorBar(QWidget):
     def __init__(self, color_data=None, parent=None):
         super().__init__(parent)
@@ -43,11 +45,18 @@ class ColorBar(QWidget):
             painter.setBrush(QBrush(color))
             painter.drawRect(rect)
             
-            # 绘制 hover 效果 (边框)
+            # 绘制 hover 效果 (自适应双环高对比度边框，确保任意底色 >= 3.0:1)
             if i == self.hovered_index:
-                painter.setPen(QPen(Qt.GlobalColor.white, 2))
+                primary_hex, secondary_hex = adaptive_outline_colors(data['hex'])
                 painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawRect(rect.adjusted(1, 1, -1, -1))
+                if rect.width() >= 6 and rect.height() >= 6:
+                    painter.setPen(QPen(QColor(secondary_hex), 2))
+                    painter.drawRect(rect.adjusted(1, 1, -1, -1))
+                    painter.setPen(QPen(QColor(primary_hex), 2))
+                    painter.drawRect(rect.adjusted(3, 3, -3, -3))
+                else:
+                    painter.setPen(QPen(QColor(primary_hex), 2))
+                    painter.drawRect(rect.adjusted(1, 1, -1, -1))
                 painter.setPen(Qt.PenStyle.NoPen)
             
             current_x += block_width + self.spacing

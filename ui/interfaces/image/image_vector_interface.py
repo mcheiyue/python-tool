@@ -12,6 +12,7 @@ from core.features.image.image_vectorizer import ImageVectorizer
 from ui.widgets import DragDropListWidget
 from ui.threads import PoolTask
 from core import task_registry
+from ui.design_system import Colors
 
 class ImageVectorInterface(QWidget):
     _log_bridged = pyqtSignal(str)
@@ -86,7 +87,7 @@ class ImageVectorInterface(QWidget):
         
         # 添加参数说明提示
         self.hint_label = BodyLabel("💡 提示：鼠标悬停在选项上可查看详细说明", self)
-        self.hint_label.setTextColor("#808080", "#a0a0a0")
+        self.hint_label.setTextColor(Colors.TEXT_MUTED_LIGHT, Colors.TEXT_MUTED_DARK)
         self.settings_layout.addWidget(self.hint_label, 2, 0, 1, 4)
 
         self.vbox.addWidget(self.settings_card)

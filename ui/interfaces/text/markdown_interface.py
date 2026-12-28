@@ -20,6 +20,7 @@ from core.utils.md_normalizer import normalize_markdown
 from core.utils.docx_processor import DocxProcessor
 from ui.threads import WorkerThread
 from core.external_tools.manager import ExternalToolManager
+from ui.design_system import Colors, bind_theme_change
 
 class MarkdownInterface(QWidget):
     def __init__(self, parent=None, container=None):
@@ -58,7 +59,7 @@ class MarkdownInterface(QWidget):
         
         # 引擎状态提示
         self.engine_status_label = CaptionLabel("", self)
-        self.engine_status_label.setTextColor("#808080", "#a0a0a0")
+        self.engine_status_label.setTextColor(Colors.TEXT_MUTED_LIGHT, Colors.TEXT_MUTED_DARK)
         
         # 检查能力插件 (使用新的能力注册机制)
         self.docx_converter = None
@@ -127,8 +128,8 @@ class MarkdownInterface(QWidget):
         
         self.webview = None
         
-        # 监听主题变更
-        qconfig.themeChanged.connect(self.update_style)
+        # 监听主题变更（销毁时自动断开）
+        bind_theme_change(self, self.update_style, apply_now=False)
 
         self.splitter.addWidget(self.editor)
         self.splitter.addWidget(self.preview_container)
@@ -171,14 +172,14 @@ class MarkdownInterface(QWidget):
             style_name = "monokai" if is_dark else "default"
             highlight_css = hl_plugin.get_css(style_name)
 
-        base_css = """
-            body { font-family: "Microsoft YaHei", sans-serif; padding: 20px; line-height: 1.6; }
-            h1, h2, h3 { margin-top: 20px; border-bottom: 1px solid #eee; }
-            a { text-decoration: none; }
-            code { padding: 2px 4px; border-radius: 4px; font-family: Consolas, monospace; font-size: 0.9em; }
-            pre {
+        base_css = f"""
+            body {{ font-family: "Microsoft YaHei", sans-serif; padding: 20px; line-height: 1.6; }}
+            h1, h2, h3 {{ margin-top: 20px; border-bottom: 1px solid {Colors.BORDER_LIGHT}; }}
+            a {{ text-decoration: none; }}
+            code {{ padding: 2px 4px; border-radius: 4px; font-family: Consolas, monospace; font-size: 0.9em; }}
+            pre {{
                 padding: 10px;
-                border: 1px solid #e0e0e0;
+                border: 1px solid {Colors.BORDER_LIGHT};
                 margin: 10px 0;
                 border-radius: 6px;
                 white-space: pre-wrap;       /* CSS3 */
@@ -186,46 +187,45 @@ class MarkdownInterface(QWidget):
                 white-space: -pre-wrap;      /* Opera 4-6 */
                 white-space: -o-pre-wrap;    /* Opera 7 */
                 word-wrap: break-word;       /* Internet Explorer 5.5+ */
-            }
-            blockquote { border-left: 4px solid #ddd; padding-left: 10px; margin: 10px 0; color: #777; }
-            table { border-collapse: collapse; width: 100%; margin: 10px 0; border: 1px solid #e0e0e0; }
-            th, td { border: 1px solid #e0e0e0; padding: 8px; }
-            ul, ol { padding-left: 20px; }
-            img { max-width: 100%; border-radius: 4px; }
+            }}
+            blockquote {{ border-left: 4px solid {Colors.BORDER_LIGHT}; padding-left: 10px; margin: 10px 0; color: {Colors.TEXT_MUTED_LIGHT}; }}
+            table {{ border-collapse: collapse; width: 100%; margin: 10px 0; border: 1px solid {Colors.BORDER_LIGHT}; }}
+            th, td {{ border: 1px solid {Colors.BORDER_LIGHT}; padding: 8px; }}
+            ul, ol {{ padding-left: 20px; }}
+            img {{ max-width: 100%; border-radius: 4px; }}
         """
         
         if is_dark:
-            theme_css = """
-            body { color: #e0e0e0; background-color: #2b2b2b; }
-            h1, h2, h3 { color: #9cdcfe; border-bottom: 1px solid #444; }
-            a { color: #4ec9b0; }
-            code { background-color: #3c3c3c; color: #ce9178; }
-            pre { background-color: #1e1e1e; border: 1px solid #444; }
-            blockquote { border-left: 4px solid #444; color: #888; }
-            table { border: 1px solid #444; }
-            th, td { border: 1px solid #444; }
-            th { background-color: #333; font-weight: bold; color: #ddd; }
+            theme_css = f"""
+            body {{ color: {Colors.TEXT_PRIMARY_DARK}; background-color: {Colors.SURFACE_CARD_DARK}; }}
+            h1, h2, h3 {{ color: #9cdcfe; border-bottom: 1px solid {Colors.BORDER_DARK}; }}
+            a {{ color: {Colors.LINK_DARK}; }}
+            code {{ background-color: {Colors.CODE_BG_DARK}; color: {Colors.CODE_TEXT_DARK}; }}
+            pre {{ background-color: {Colors.SURFACE_LOG_DARK}; border: 1px solid {Colors.BORDER_DARK}; }}
+            blockquote {{ border-left: 4px solid {Colors.BORDER_DARK}; color: {Colors.TEXT_MUTED_DARK}; }}
+            table {{ border: 1px solid {Colors.BORDER_DARK}; }}
+            th, td {{ border: 1px solid {Colors.BORDER_DARK}; }}
+            th {{ background-color: {Colors.SURFACE_HOVER_DARK}; font-weight: bold; color: {Colors.TEXT_PRIMARY_DARK}; }}
             """
         else:
-            theme_css = """
-            body { color: #333; background-color: #ffffff; }
-            h1, h2, h3 { color: #2c3e50; border-bottom: 1px solid #eee; }
-            a { color: #007acc; }
-            code { background-color: #f3f3f3; color: #c7254e; }
-            pre { background-color: #f8f8f8; border: 1px solid #e0e0e0; }
-            blockquote { border-left: 4px solid #ddd; color: #777; }
-            th { background-color: #f9f9f9; font-weight: bold; color: #444; }
+            theme_css = f"""
+            body {{ color: {Colors.TEXT_PRIMARY_LIGHT}; background-color: {Colors.SURFACE_CARD_LIGHT}; }}
+            h1, h2, h3 {{ color: #2c3e50; border-bottom: 1px solid {Colors.BORDER_LIGHT}; }}
+            a {{ color: {Colors.LINK_LIGHT}; }}
+            code {{ background-color: {Colors.CODE_BG_LIGHT}; color: {Colors.CODE_TEXT_LIGHT}; }}
+            pre {{ background-color: {Colors.SURFACE_LOG_LIGHT}; border: 1px solid {Colors.BORDER_LIGHT}; }}
+            blockquote {{ border-left: 4px solid {Colors.BORDER_LIGHT}; color: {Colors.TEXT_MUTED_LIGHT}; }}
+            th {{ background-color: {Colors.SURFACE_HOVER_LIGHT}; font-weight: bold; color: {Colors.TEXT_PRIMARY_LIGHT}; }}
             """
             
         return f"<style>{base_css}\n{theme_css}\n{highlight_css}</style>"
 
     def update_style(self):
         """更新组件样式以适配主题"""
-        dark = isDarkTheme()
-        border_color = "#3d3d3d" if dark else "#e0e0e0"
-        focus_color = "#555555" if dark else "#b0b0b0"
-        bg_color = "#202020" if dark else "#ffffff"
-        text_color = "#e0e0e0" if dark else "#333333"
+        border_color = Colors.border()
+        focus_color = Colors.focus_ring()
+        bg_color = Colors.surface_editor()
+        text_color = Colors.text_primary()
         
         self.editor.setStyleSheet(f"""
             QTextEdit {{
@@ -241,7 +241,7 @@ class MarkdownInterface(QWidget):
         """)
         
         if self.webview:
-            web_bg = "#2b2b2b" if dark else "#ffffff"
+            web_bg = Colors.surface_card()
             self.webview.setStyleSheet(f"""
                 QTextBrowser {{
                     background-color: {web_bg};
