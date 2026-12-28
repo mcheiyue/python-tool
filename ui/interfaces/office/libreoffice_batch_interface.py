@@ -190,9 +190,9 @@ class LibreOfficeBatchInterface(QWidget):
         """异步检测 LibreOffice 状态：解压/版本探测可达秒级，不能卡住 UI 线程"""
         self._status_generation += 1
         generation = self._status_generation
-        self._lo_available = False
 
         if not self.lo_tool:
+            self._lo_available = False
             self._set_status_error("内部错误: 未找到组件管理器")
             self.check_state()
             return

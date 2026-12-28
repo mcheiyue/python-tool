@@ -176,7 +176,6 @@ class MarkdownPdfBatchInterface(QWidget):
         """
         self._status_generation += 1
         generation = self._status_generation
-        self._pandoc_available = False
 
         # 1. 检查 PDF 引擎
         self._detect_and_set_default_engine()
@@ -188,6 +187,7 @@ class MarkdownPdfBatchInterface(QWidget):
 
         # 2. 检查 Pandoc（异步）
         if not self.pandoc_tool:
+            self._pandoc_available = False
             self._set_status_error("内部错误: 未找到组件管理器")
             self.check_state()
             return

@@ -327,7 +327,6 @@ class PDFRenderInterface(QWidget):
         generation = self._gs_status_generation
         self._gs_available = False
         self.gs_check.setEnabled(False)
-        self.gs_check.setChecked(False)
         self.gs_check.setText("使用增强渲染模式 (Ghostscript) - 检测中...")
         self.gs_hint.show()
 

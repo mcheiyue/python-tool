@@ -506,3 +506,219 @@ def test_main_thread_latency_with_500ms_probe_delay(qtbot, monkeypatch):
     assert gs_tool.main_thread_calls == 0
     assert pandoc_tool.main_thread_calls == 0
     assert lo_tool.main_thread_calls == 0
+
+
+def test_checkbox_state_preserved_during_async_refresh(qtbot, monkeypatch):
+    """用户勾选复选框后触发异步刷新：可用时保留勾选状态，不可用时取消勾选。"""
+    import ui.interfaces.pdf.pdf_render_interface as render_mod
+    import ui.interfaces.text.markdown_html_interface as mh_mod
+
+    gs_tool = _InstrumentedTool("ghostscript", installed=True)
+    pandoc_tool = _InstrumentedTool("pandoc", installed=True)
+    _patch_tool_manager(monkeypatch, {"ghostscript": gs_tool, "pandoc": pandoc_tool})
+
+    # 1. PDFRenderInterface
+    render_page = render_mod.PDFRenderInterface()
+    qtbot.addWidget(render_page)
+    _wait_resolver(gs_tool)
+    qtbot.waitUntil(lambda: render_page.gs_check.isEnabled())
+
+    render_page.gs_check.setChecked(True)
+    assert render_page.gs_check.isChecked()
+
+    gs_gate = Event()
+    gs_tool._gate = gs_gate
+    try:
+        render_page.on_tool_status_changed("ghostscript")
+        # 探测期间禁用交互，但保留原勾选状态
+        assert not render_page.gs_check.isEnabled()
+        assert render_page.gs_check.isChecked()
+        assert gs_tool.main_thread_calls == 0
+    finally:
+        gs_gate.set()
+        _wait_resolver(gs_tool)
+        gs_tool._gate = None
+
+    qtbot.waitUntil(lambda: render_page.gs_check.isEnabled())
+    assert render_page.gs_check.isChecked()
+
+    # 工具变为不可用时才取消勾选
+    gs_tool._disabled = True
+    render_page.on_tool_status_changed("ghostscript")
+    _wait_resolver(gs_tool)
+    qtbot.waitUntil(lambda: "未启用" in render_page.gs_check.text())
+    assert not render_page.gs_check.isEnabled()
+    assert not render_page.gs_check.isChecked()
+    assert gs_tool.main_thread_calls == 0
+
+    # 2. MarkdownHtmlInterface
+    mh_page = mh_mod.MarkdownHtmlInterface()
+    qtbot.addWidget(mh_page)
+    _wait_resolver(pandoc_tool)
+    qtbot.waitUntil(lambda: mh_page.use_pandoc_check.isEnabled())
+
+    mh_page.use_pandoc_check.setChecked(True)
+    assert mh_page.use_pandoc_check.isChecked()
+
+    pandoc_gate = Event()
+    pandoc_tool._gate = pandoc_gate
+    try:
+        mh_page.on_tool_status_changed("pandoc")
+        # 探测期间禁用交互，但保留原勾选状态
+        assert not mh_page.use_pandoc_check.isEnabled()
+        assert mh_page.use_pandoc_check.isChecked()
+        assert pandoc_tool.main_thread_calls == 0
+    finally:
+        pandoc_gate.set()
+        _wait_resolver(pandoc_tool)
+        pandoc_tool._gate = None
+
+    qtbot.waitUntil(lambda: mh_page.use_pandoc_check.isEnabled())
+    assert mh_page.use_pandoc_check.isChecked()
+
+    # 工具变为不可用时才取消勾选
+    pandoc_tool._installed = False
+    mh_page.on_tool_status_changed("pandoc")
+    _wait_resolver(pandoc_tool)
+    qtbot.waitUntil(lambda: "未启用" in mh_page.use_pandoc_check.text())
+    assert not mh_page.use_pandoc_check.isEnabled()
+    assert not mh_page.use_pandoc_check.isChecked()
+    assert pandoc_tool.main_thread_calls == 0
+
+
+def test_show_event_recheck_does_not_flicker_start_button_when_ready(qtbot, monkeypatch, tmp_path):
+    """工具已就绪且已添加文件后触发 showEvent() 重新检测，start_btn 不应闪烁禁用且零主线程探测。"""
+    import shutil
+    from PyQt6.QtGui import QShowEvent
+    import ui.interfaces.pdf.pdf_compress_interface as compress_mod
+    import ui.interfaces.office.libreoffice_batch_interface as lo_mod
+    import ui.interfaces.text.markdown_pdf_batch_interface as mdpdf_mod
+
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/usr/bin/xelatex" if cmd == "xelatex" else None)
+
+    gs_tool = _InstrumentedTool("ghostscript", installed=True)
+    lo_tool = _InstrumentedTool("libreoffice", installed=True)
+    pandoc_tool = _InstrumentedTool("pandoc", installed=True)
+    _patch_tool_manager(
+        monkeypatch,
+        {"ghostscript": gs_tool, "libreoffice": lo_tool, "pandoc": pandoc_tool},
+        modules=(compress_mod, lo_mod, mdpdf_mod),
+    )
+
+    pdf_file = tmp_path / "sample.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4\n")
+    docx_file = tmp_path / "sample.docx"
+    docx_file.write_bytes(b"fake docx")
+    md_file = tmp_path / "sample.md"
+    md_file.write_text("# title", encoding="utf-8")
+
+    # 1. PDFCompressInterface
+    compress_page = compress_mod.PDFCompressInterface()
+    qtbot.addWidget(compress_page)
+    _wait_resolver(gs_tool)
+    qtbot.waitUntil(lambda: compress_page._gs_available is True)
+    compress_page.on_files_dropped([str(pdf_file)])
+    assert compress_page.start_btn.isEnabled()
+
+    gs_gate = Event()
+    gs_tool._gate = gs_gate
+    try:
+        compress_page.showEvent(QShowEvent())
+        assert compress_page._gs_available is True
+        assert compress_page.start_btn.isEnabled()
+        assert gs_tool.main_thread_calls == 0
+    finally:
+        gs_gate.set()
+        _wait_resolver(gs_tool)
+        gs_tool._gate = None
+
+    qtbot.waitUntil(lambda: "已就绪" in compress_page.status_label.text())
+    assert compress_page.start_btn.isEnabled()
+
+    # 探测返回不可用时更新缓存并禁用开始按钮
+    gs_tool._disabled = True
+    compress_page.showEvent(QShowEvent())
+    _wait_resolver(gs_tool)
+    qtbot.waitUntil(lambda: not compress_page.start_btn.isEnabled())
+    assert compress_page._gs_available is False
+
+    # 缺少组件管理器对象时仍置为 False
+    compress_page._gs_available = True
+    compress_page.gs_tool = None
+    compress_page.check_gs_status()
+    assert compress_page._gs_available is False
+    assert not compress_page.start_btn.isEnabled()
+    assert gs_tool.main_thread_calls == 0
+
+    # 2. LibreOfficeBatchInterface
+    lo_page = lo_mod.LibreOfficeBatchInterface()
+    qtbot.addWidget(lo_page)
+    _wait_resolver(lo_tool)
+    qtbot.waitUntil(lambda: lo_page._lo_available is True)
+    lo_page.on_files_dropped([str(docx_file)])
+    assert lo_page.start_btn.isEnabled()
+
+    lo_gate = Event()
+    lo_tool._gate = lo_gate
+    try:
+        lo_page.showEvent(QShowEvent())
+        assert lo_page._lo_available is True
+        assert lo_page.start_btn.isEnabled()
+        assert lo_tool.main_thread_calls == 0
+    finally:
+        lo_gate.set()
+        _wait_resolver(lo_tool)
+        lo_tool._gate = None
+
+    qtbot.waitUntil(lambda: "已就绪" in lo_page.status_label.text())
+    assert lo_page.start_btn.isEnabled()
+
+    lo_tool._disabled = True
+    lo_page.showEvent(QShowEvent())
+    _wait_resolver(lo_tool)
+    qtbot.waitUntil(lambda: not lo_page.start_btn.isEnabled())
+    assert lo_page._lo_available is False
+
+    lo_page._lo_available = True
+    lo_page.lo_tool = None
+    lo_page.check_lo_status()
+    assert lo_page._lo_available is False
+    assert not lo_page.start_btn.isEnabled()
+    assert lo_tool.main_thread_calls == 0
+
+    # 3. MarkdownPdfBatchInterface
+    mdpdf_page = mdpdf_mod.MarkdownPdfBatchInterface()
+    qtbot.addWidget(mdpdf_page)
+    _wait_resolver(pandoc_tool)
+    qtbot.waitUntil(lambda: mdpdf_page._pandoc_available is True)
+    mdpdf_page.on_files_dropped([str(md_file)])
+    assert bool(mdpdf_page.out_edit.text())
+    assert mdpdf_page.start_btn.isEnabled()
+
+    pandoc_gate = Event()
+    pandoc_tool._gate = pandoc_gate
+    try:
+        mdpdf_page.showEvent(QShowEvent())
+        assert mdpdf_page._pandoc_available is True
+        assert mdpdf_page.start_btn.isEnabled()
+        assert pandoc_tool.main_thread_calls == 0
+    finally:
+        pandoc_gate.set()
+        _wait_resolver(pandoc_tool)
+        pandoc_tool._gate = None
+
+    qtbot.waitUntil(lambda: "已就绪" in mdpdf_page.status_label.text())
+    assert mdpdf_page.start_btn.isEnabled()
+
+    pandoc_tool._disabled = True
+    mdpdf_page.showEvent(QShowEvent())
+    _wait_resolver(pandoc_tool)
+    qtbot.waitUntil(lambda: not mdpdf_page.start_btn.isEnabled())
+    assert mdpdf_page._pandoc_available is False
+
+    mdpdf_page._pandoc_available = True
+    mdpdf_page.pandoc_tool = None
+    mdpdf_page.check_pandoc_status()
+    assert mdpdf_page._pandoc_available is False
+    assert not mdpdf_page.start_btn.isEnabled()
+    assert pandoc_tool.main_thread_calls == 0

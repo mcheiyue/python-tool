@@ -243,7 +243,6 @@ class MarkdownHtmlInterface(QWidget):
         generation = self._pandoc_status_generation
         self._pandoc_available = False
         self.use_pandoc_check.setEnabled(False)
-        self.use_pandoc_check.setChecked(False)
         self.use_pandoc_check.setText("使用 Pandoc 引擎 (检测中...)")
 
         pandoc_tool = getattr(self.converter, "pandoc_tool", None)
