@@ -8,6 +8,7 @@ from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PushButton, Pr
 
 from core.features.image.clipboard_handler import ClipboardImageHandler
 from ui.widgets import DragDropListWidget
+from ui.design_system import Colors, bind_theme_change
 
 class ClipboardInterface(QWidget):
     def __init__(self, parent=None):
@@ -42,7 +43,10 @@ class ClipboardInterface(QWidget):
         
         self.placeholder_label = QLabel("剪贴板无图片", self.preview_card)
         self.placeholder_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.placeholder_label.setStyleSheet("color: #808080; font-size: 16px;")
+        bind_theme_change(
+            self.placeholder_label,
+            lambda: self.placeholder_label.setStyleSheet(f"color: {Colors.text_muted()}; font-size: 16px;"),
+        )
         
         self.preview_layout.addWidget(self.preview_label)
         self.preview_layout.addWidget(self.placeholder_label)

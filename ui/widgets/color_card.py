@@ -2,23 +2,13 @@ from PyQt6.QtWidgets import QVBoxLayout, QApplication, QLabel
 from PyQt6.QtCore import Qt
 from qfluentwidgets import CardWidget, StrongBodyLabel, BodyLabel, InfoBar
 
+from ui.design_system import Colors, bind_theme_change
+
 class ColorCard(CardWidget):
     def __init__(self, color_data, parent=None):
         super().__init__(parent)
         self.setFixedSize(160, 180)
-        
-        # 增强卡片边框
-        self.setStyleSheet("""
-            ColorCard {
-                border: 1px solid rgba(0, 0, 0, 0.1);
-                border-radius: 8px;
-                background-color: rgba(255, 255, 255, 0.8);
-            }
-            ColorCard:hover {
-                border: 1px solid rgba(0, 0, 0, 0.2);
-                background-color: white;
-            }
-        """)
+        self.hex_code = color_data['hex']
         
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
@@ -26,7 +16,6 @@ class ColorCard(CardWidget):
         # 色块
         self.color_block = QLabel()
         self.color_block.setFixedHeight(100)
-        self.color_block.setStyleSheet(f"background-color: {color_data['hex']}; border-radius: 6px;")
         
         # Hex
         self.hex_label = StrongBodyLabel(color_data['hex'])
@@ -36,7 +25,7 @@ class ColorCard(CardWidget):
         prop = color_data['proportion'] * 100
         self.prop_label = BodyLabel(f"{prop:.1f}%")
         self.prop_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.prop_label.setTextColor("#808080", "#a0a0a0")
+        self.prop_label.setTextColor(Colors.TEXT_MUTED_LIGHT, Colors.TEXT_MUTED_DARK)
         
         layout.addWidget(self.color_block)
         layout.addSpacing(5)
@@ -44,7 +33,27 @@ class ColorCard(CardWidget):
         layout.addWidget(self.prop_label)
         
         self.setToolTip("点击复制 Hex 代码")
-        self.hex_code = color_data['hex']
+        bind_theme_change(self, self.updateStyle)
+
+    def updateStyle(self):
+        bg = Colors.surface_card()
+        hover_bg = Colors.surface_hover()
+        border = Colors.border()
+        focus = Colors.focus_ring()
+        self.setStyleSheet(f"""
+            ColorCard {{
+                border: 1px solid {border};
+                border-radius: 8px;
+                background-color: {bg};
+            }}
+            ColorCard:hover {{
+                border: 1px solid {focus};
+                background-color: {hover_bg};
+            }}
+        """)
+        self.color_block.setStyleSheet(
+            f"background-color: {self.hex_code}; border: 1px solid {border}; border-radius: 6px;"
+        )
 
     def mousePressEvent(self, event):
         QApplication.clipboard().setText(self.hex_code)

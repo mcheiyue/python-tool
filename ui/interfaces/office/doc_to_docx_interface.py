@@ -10,7 +10,7 @@ from app.container import AppContainer
 from ui.widgets import DragDropListWidget
 from ui.widgets.enhanced_progress import EnhancedProgressBar
 from ui.threads import WorkerThread
-from ui.design_system import Margins, Spacing
+from ui.design_system import Margins, Spacing, apply_log_text_style
 
 class DocToDocxInterface(QWidget):
     # 桥接信号：转换回调在工作线程触发，经此排队回主线程
@@ -92,13 +92,7 @@ class DocToDocxInterface(QWidget):
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
         self.log_text.setFont(QFont("Consolas", 10))
-        self.log_text.setStyleSheet("""
-            TextEdit {
-                background-color: rgba(255, 255, 255, 0.5);
-                border: 1px solid rgba(0, 0, 0, 0.08);
-                border-radius: 6px;
-            }
-        """)
+        apply_log_text_style(self.log_text)
         
         self.content_layout.addWidget(self.list_widget, 6)
         self.content_layout.addWidget(self.log_text, 4)

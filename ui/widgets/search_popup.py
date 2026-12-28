@@ -1,9 +1,10 @@
 from PyQt6.QtWidgets import QListWidget, QListWidgetItem, QWidget, QVBoxLayout, QLabel
 from PyQt6.QtCore import Qt, pyqtSignal, QSize
 from PyQt6.QtGui import QColor, QFont, QIcon
-from qfluentwidgets import isDarkTheme, FluentIcon
+from qfluentwidgets import FluentIcon
 
 from core.utils.fuzzy_search import SearchResult
+from ui.design_system import Colors, bind_theme_change
 
 class SearchResultItem(QWidget):
     """自定义搜索结果项组件"""
@@ -22,19 +23,17 @@ class SearchResultItem(QWidget):
         # 描述行
         self.desc_label = QLabel(result.description)
         self.desc_label.setFont(QFont("Segoe UI", 9))
-        self.desc_label.setStyleSheet("color: #808080;")
         self.desc_label.setWordWrap(True)
         
         layout.addWidget(self.title_label)
         layout.addWidget(self.desc_label)
         
-        # 匹配高亮逻辑 (简单实现，可扩展)
-        if isDarkTheme():
-            self.title_label.setStyleSheet("color: white;")
-            self.hover_bg = "#333333"
-        else:
-            self.title_label.setStyleSheet("color: black;")
-            self.hover_bg = "#f0f0f0"
+        bind_theme_change(self, self.updateStyle)
+
+    def updateStyle(self):
+        self.title_label.setStyleSheet(f"color: {Colors.text_primary()};")
+        self.desc_label.setStyleSheet(f"color: {Colors.text_muted()};")
+        self.hover_bg = Colors.surface_hover()
 
 class SearchResultPopup(QListWidget):
     """搜索结果弹出窗口"""
@@ -50,22 +49,16 @@ class SearchResultPopup(QListWidget):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         
-        # 样式
-        self.updateStyle()
+        # 样式（绑定主题变更）
+        bind_theme_change(self, self.updateStyle)
         
     def updateStyle(self):
-        if isDarkTheme():
-            bg_color = "#2b2b2b"
-            border_color = "#454545"
-            item_hover = "#3a3a3a"
-            item_sel = "#404040"
-            text_color = "#ffffff"
-        else:
-            bg_color = "#ffffff"
-            border_color = "#e5e5e5"
-            item_hover = "#f5f5f5"
-            item_sel = "#e8e8e8"
-            text_color = "#000000"
+        bg_color = Colors.surface_card()
+        border_color = Colors.border()
+        item_hover = Colors.surface_hover()
+        item_sel = Colors.selection_bg()
+        item_sel_text = Colors.selection_text()
+        text_color = Colors.text_primary()
             
         self.setStyleSheet(f"""
             QListWidget {{
@@ -86,6 +79,7 @@ class SearchResultPopup(QListWidget):
             }}
             QListWidget::item:selected {{
                 background-color: {item_sel};
+                color: {item_sel_text};
             }}
         """)
 

@@ -9,6 +9,7 @@ from core.features.office.word_converter import WordConverter
 from ui.widgets.drag_drop_list import DragDropListWidget
 from core.external_tools.manager import ExternalToolManager
 from ui.threads import WorkerThread
+from ui.design_system import Colors, bind_theme_change
 
 class WordMarkdownInterface(QWidget):
     """Word ↔ Markdown 转换界面"""
@@ -45,7 +46,10 @@ class WordMarkdownInterface(QWidget):
         
         # 警告：检查 Pandoc
         self.error_label = QLabel("⚠️ 警告：未检测到或未启用 Pandoc，此功能不可用。请在设置中安装或启用。", self)
-        self.error_label.setStyleSheet("color: red; font-weight: bold;")
+        bind_theme_change(
+            self.error_label,
+            lambda: self.error_label.setStyleSheet(f"color: {Colors.error()}; font-weight: bold;"),
+        )
         self.error_label.hide() # 默认隐藏，由 update_ui 控制
         main_layout.addWidget(self.error_label)
         

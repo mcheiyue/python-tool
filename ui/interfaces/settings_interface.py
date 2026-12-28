@@ -10,7 +10,7 @@ from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, IconWidget,
 from app.container import AppContainer
 from core.external_tools.base import ExternalTool
 from config.loader import ConfigLoader
-from ui.design_system import Margins, Spacing
+from ui.design_system import Colors, Margins, Spacing, bind_theme_change
 
 class SettingsInterface(QWidget):
     def __init__(self, parent=None):
@@ -88,7 +88,7 @@ class SettingsInterface(QWidget):
         
         # Add restart hint
         self.restart_hint = CaptionLabel("(需重启生效)", self)
-        self.restart_hint.setStyleSheet("color: #737373;")
+        self.restart_hint.setTextColor(Colors.TEXT_MUTED_LIGHT, Colors.TEXT_MUTED_DARK)
         self.restart_hint.hide() # Initially hidden
         
         self.plugin_layout.addStretch(1)
@@ -168,29 +168,34 @@ class SettingsInterface(QWidget):
         # Status Icon
         if is_disabled:
             icon = FIF.CANCEL
-            color = "#737373" # Grey
+            light_color, dark_color = Colors.TEXT_MUTED_LIGHT, Colors.TEXT_MUTED_DARK
             status_text = "已禁用"
         elif status.get("checking"):
             icon = FIF.SYNC
-            color = "#737373"
+            light_color, dark_color = Colors.TEXT_MUTED_LIGHT, Colors.TEXT_MUTED_DARK
             status_text = "正在检测组件…"
         elif status.get("error"):
             icon = FIF.INFO
-            color = "#C42B1C"
+            light_color, dark_color = Colors.ERROR_LIGHT, Colors.ERROR_DARK
             status_text = "检测失败，请重新检测"
         elif is_installed:
             icon = FIF.ACCEPT
-            color = "#107C10" # Green
+            light_color, dark_color = Colors.SUCCESS_LIGHT, Colors.SUCCESS_DARK
             source = status.get("source", "system")
             status_text = "已就绪 (便携版)" if source == "portable" else "已就绪 (系统安装)"
         else:
             icon = FIF.INFO
-            color = "#C42B1C" # Red
+            light_color, dark_color = Colors.ERROR_LIGHT, Colors.ERROR_DARK
             status_text = "未安装 (功能受限)"
 
         icon_widget = IconWidget(icon)
         icon_widget.setFixedSize(18, 18)
-        icon_widget.setStyleSheet(f"IconWidget {{ color: {color}; }}")
+        bind_theme_change(
+            card,
+            lambda iw=icon_widget, lc=light_color, dc=dark_color: iw.setStyleSheet(
+                f"IconWidget {{ color: {Colors.resolve(lc, dc)}; }}"
+            ),
+        )
         
         layout.addWidget(icon_widget)
         layout.addSpacing(10)
@@ -206,13 +211,13 @@ class SettingsInterface(QWidget):
         
         # Status Label
         status_label = CaptionLabel(status_text, self)
-        status_label.setStyleSheet(f"color: {color};")
+        status_label.setTextColor(light_color, dark_color)
         info_layout.addWidget(status_label)
         
         # Features Label (功能说明)
         if status.get("features"):
             features_label = CaptionLabel(f"💡 {status['features']}", self)
-            features_label.setStyleSheet("color: #605E5C;")  # 使用中性灰色
+            features_label.setTextColor(Colors.TEXT_MUTED_LIGHT, Colors.TEXT_MUTED_DARK)
             info_layout.addWidget(features_label)
         
         layout.addLayout(info_layout)

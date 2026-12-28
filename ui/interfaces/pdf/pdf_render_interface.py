@@ -10,6 +10,7 @@ from core.features.pdf.pdf_page_renderer import PDFPageRenderer
 from ui.widgets import DragDropListWidget, CancellableProgressWidget
 from ui.threads import WorkerThread, is_busy
 from core.external_tools.manager import ExternalToolManager
+from ui.design_system import Colors
 
 class PDFRenderInterface(QWidget):
     """PDF 页面渲染界面"""
@@ -49,7 +50,7 @@ class PDFRenderInterface(QWidget):
         self.vbox.addWidget(self.gs_check)
         
         self.gs_hint = BodyLabel("提示: 安装或启用 Ghostscript 插件可开启增强模式", self)
-        self.gs_hint.setTextColor("#999999", "#666666")
+        self.gs_hint.setTextColor(Colors.TEXT_MUTED_LIGHT, Colors.TEXT_MUTED_DARK)
         self.vbox.addWidget(self.gs_hint)
         
         # 初始化状态
@@ -166,7 +167,7 @@ class PDFRenderInterface(QWidget):
         
         title = SubtitleLabel("PDF 页面渲染", self)
         desc = BodyLabel("⚠️ PyMuPDF 模块未安装，此功能不可用", self)
-        desc.setTextColor("#FF0000", "#FF6666")
+        desc.setTextColor(Colors.ERROR_LIGHT, Colors.ERROR_DARK)
         
         hint = BodyLabel("请运行以下命令安装：\npip install PyMuPDF>=1.23.0", self)
         hint.setFont(QFont("Consolas", 10))
