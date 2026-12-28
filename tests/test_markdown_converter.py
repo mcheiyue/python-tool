@@ -262,6 +262,8 @@ def test_md_to_html_escapes_angle_brackets_in_real_filename(converter, tmp_path)
 
 
 def test_markdown_interface_preview_and_light_export_sanitize_html(qtbot, tmp_path, monkeypatch):
+    from PyQt6.QtCore import QCoreApplication, QEvent
+    from PyQt6.QtWidgets import QApplication
     from ui.interfaces.text import markdown_interface as mi
 
     class _FakePluginManager:
@@ -275,6 +277,9 @@ def test_markdown_interface_preview_and_light_export_sanitize_html(qtbot, tmp_pa
         def setHtml(self, html_str):
             self.html_calls.append(html_str)
 
+        def setStyleSheet(self, _style):
+            pass
+
         def print(self, _printer):
             pass
 
@@ -287,61 +292,65 @@ def test_markdown_interface_preview_and_light_export_sanitize_html(qtbot, tmp_pa
         external_tool_manager=None,
     )
     widget = mi.MarkdownInterface(container=container)
-    qtbot.addWidget(widget)
+    try:
+        payload = (
+            "# 预览标题\n\n"
+            "<script>alert(1)</script>\n\n"
+            '<img src="images/a.png" onerror="alert(1)">\n\n'
+            '<div data-html-injection-marker="inert-canary">内容</div>\n\n'
+            "[坏链](javascript:alert(1))\n"
+        )
+        widget.editor.setText(payload)
 
-    payload = (
-        "# 预览标题\n\n"
-        "<script>alert(1)</script>\n\n"
-        '<img src="images/a.png" onerror="alert(1)">\n\n'
-        '<div data-html-injection-marker="inert-canary">内容</div>\n\n'
-        "[坏链](javascript:alert(1))\n"
-    )
-    widget.editor.setText(payload)
+        # 1. 验证预览路径 update_preview
+        fake_preview = _FakeWebView()
+        monkeypatch.setattr(widget, "webview", fake_preview)
+        widget.update_preview()
 
-    # 1. 验证预览路径 update_preview
-    fake_preview = _FakeWebView()
-    widget.webview = fake_preview
-    widget.update_preview()
+        assert len(fake_preview.html_calls) == 1
+        preview_html = fake_preview.html_calls[0]
+        assert "<script" not in preview_html
+        assert "onerror" not in preview_html
+        assert 'data-html-injection-marker="inert-canary"' not in preview_html
+        assert "javascript:" not in preview_html
+        assert "<h1>预览标题</h1>" in preview_html
+        assert 'src="images/a.png"' in preview_html
 
-    assert len(fake_preview.html_calls) == 1
-    preview_html = fake_preview.html_calls[0]
-    assert "<script" not in preview_html
-    assert "onerror" not in preview_html
-    assert 'data-html-injection-marker="inert-canary"' not in preview_html
-    assert "javascript:" not in preview_html
-    assert "<h1>预览标题</h1>" in preview_html
-    assert 'src="images/a.png"' in preview_html
+        # 2. 验证浅色背景打印/PDF 导出路径 export_file -> temp_browser.setHtml
+        captured_browsers = []
 
-    # 2. 验证浅色背景打印/PDF 导出路径 export_file -> temp_browser.setHtml
-    captured_browsers = []
+        def _fake_text_browser():
+            browser = _FakeWebView()
+            captured_browsers.append(browser)
+            return browser
 
-    def _fake_text_browser():
-        browser = _FakeWebView()
-        captured_browsers.append(browser)
-        return browser
+        out_pdf = tmp_path / "out.pdf"
+        monkeypatch.setattr(mi, "QTextBrowser", _fake_text_browser)
+        monkeypatch.setattr(
+            mi.QFileDialog,
+            "getSaveFileName",
+            lambda *_a, **_kw: (str(out_pdf), "PDF Files (*.pdf)"),
+        )
+        monkeypatch.setattr(widget, "on_export_finished", lambda *_a, **_kw: None)
 
-    out_pdf = tmp_path / "out.pdf"
-    monkeypatch.setattr(mi, "QTextBrowser", _fake_text_browser)
-    monkeypatch.setattr(
-        mi.QFileDialog,
-        "getSaveFileName",
-        lambda *_a, **_kw: (str(out_pdf), "PDF Files (*.pdf)"),
-    )
-    monkeypatch.setattr(widget, "on_export_finished", lambda *_a, **_kw: None)
+        widget.format_combo.setCurrentIndex(0)  # pdf
+        widget.bg_combo.setCurrentText("白色背景")
+        widget.export_file()
 
-    widget.format_combo.setCurrentIndex(0)  # pdf
-    widget.bg_combo.setCurrentText("白色背景")
-    widget.export_file()
-
-    assert len(captured_browsers) == 1
-    assert len(captured_browsers[0].html_calls) == 1
-    export_html = captured_browsers[0].html_calls[0]
-    assert "<script" not in export_html
-    assert "onerror" not in export_html
-    assert 'data-html-injection-marker="inert-canary"' not in export_html
-    assert "javascript:" not in export_html
-    assert "<h1>预览标题</h1>" in export_html
-    assert 'src="images/a.png"' in export_html
+        assert len(captured_browsers) == 1
+        assert len(captured_browsers[0].html_calls) == 1
+        export_html = captured_browsers[0].html_calls[0]
+        assert "<script" not in export_html
+        assert "onerror" not in export_html
+        assert 'data-html-injection-marker="inert-canary"' not in export_html
+        assert "javascript:" not in export_html
+        assert "<h1>预览标题</h1>" in export_html
+        assert 'src="images/a.png"' in export_html
+    finally:
+        widget.close()
+        widget.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.processEvents()
 
 
 def test_sanitize_markdown_html_allows_details_and_summary():

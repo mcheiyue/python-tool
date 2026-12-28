@@ -44,8 +44,14 @@ class SearchResultPopup(QListWidget):
     
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowFlags(Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint)
+        self.setWindowFlags(
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         
         self.setMouseTracking(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -61,6 +67,7 @@ class SearchResultPopup(QListWidget):
         item_hover = Colors.surface_hover()
         item_sel = Colors.selection_bg()
         item_sel_text = Colors.selection_text()
+        focus_ring = Colors.focus_ring()
         text_color = Colors.text_primary()
             
         self.setStyleSheet(f"""
@@ -68,11 +75,11 @@ class SearchResultPopup(QListWidget):
                 background-color: {bg_color};
                 border: 1px solid {border_color};
                 border-radius: 8px;
-                outline: none;
                 padding: 4px;
             }}
             QListWidget::item {{
                 background-color: transparent;
+                border: 2px solid transparent;
                 border-radius: 4px;
                 padding: 4px;
                 color: {text_color};
@@ -80,8 +87,11 @@ class SearchResultPopup(QListWidget):
             QListWidget::item:hover {{
                 background-color: {item_hover};
             }}
-            QListWidget::item:selected {{
+            QListWidget::item:selected,
+            QListWidget::item:selected:active,
+            QListWidget::item:selected:!active {{
                 background-color: {item_sel};
+                border: 2px solid {focus_ring};
                 color: {item_sel_text};
             }}
         """)
