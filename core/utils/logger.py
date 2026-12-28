@@ -19,11 +19,15 @@ class AppLogger:
     
     @staticmethod
     def _open_handler(log_name):
-        """依次尝试 日志目录 → 用户数据目录 → 临时目录，全部失败才用空处理器。"""
+        """依次尝试 日志目录 → 用户数据目录 → 私有临时目录，全部失败才用空处理器。"""
+        def _private_temp_logs():
+            directory = Path(tempfile.mkdtemp(prefix="OfficeToolkit_logs_"))
+            return directory
+
         candidates = (
             get_log_dir,
             lambda: get_user_data_dir() / "logs",
-            lambda: Path(tempfile.gettempdir()) / "OfficeToolkit" / "logs",
+            _private_temp_logs,
         )
         for get_directory in candidates:
             try:

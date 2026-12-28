@@ -5,11 +5,26 @@
 """
 import hashlib
 import os
+import re
+from typing import Optional
 import urllib.error
 import urllib.request
 
 _USER_AGENT = "OfficeToolkit/1.0 (external tool downloader)"
 _CHUNK_SIZE = 1 << 18
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def normalize_sha256(digest) -> Optional[str]:
+    """校验并规范化 64 位十六进制 SHA-256 摘要；无效或缺失返回 None。"""
+    if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+        return None
+    return digest.lower()
+
+
+def is_valid_sha256(digest) -> bool:
+    """判断是否为合法的 64 位十六进制 SHA-256 摘要。"""
+    return normalize_sha256(digest) is not None
 
 
 class DownloadError(Exception):
@@ -52,15 +67,22 @@ class Downloader:
 
         :param on_progress: (downloaded_bytes, total_bytes_or_None) 回调，在下载线程调用
         :param should_cancel: 返回真值时中止下载并抛 DownloadError("下载已取消")
-        :raises DownloadError: 网络错误（重试耗尽）/HTTP 错误/hash 不符/被取消
+        :raises DownloadError: 缺少/无效 sha256/网络错误（重试耗尽）/HTTP 错误/hash 不符/被取消
         """
+        expected = normalize_sha256(expected_sha256)
+        if not expected:
+            raise DownloadError(
+                "缺少或无效的 sha256 校验值（需要 64 位十六进制摘要）",
+                retryable=False,
+            )
+
         part_path = dest_path + ".part"
         attempts = retries + 1
 
         for attempt in range(1, attempts + 1):
             try:
                 self._download_once(
-                    url, part_path, expected_sha256,
+                    url, part_path, expected,
                     on_progress, should_cancel, timeout,
                 )
                 os.replace(part_path, dest_path)
@@ -74,6 +96,13 @@ class Downloader:
 
     def _download_once(self, url, part_path, expected_sha256,
                        on_progress, should_cancel, timeout):
+        expected = normalize_sha256(expected_sha256)
+        if not expected:
+            raise DownloadError(
+                "缺少或无效的 sha256 校验值（需要 64 位十六进制摘要）",
+                retryable=False,
+            )
+
         digest = hashlib.sha256()
         downloaded = 0
 
@@ -112,7 +141,7 @@ class Downloader:
                 if close is not None:
                     close()
 
-        if expected_sha256 and digest.hexdigest().lower() != expected_sha256.lower():
+        if digest.hexdigest().lower() != expected:
             raise DownloadError(
                 "sha256 校验失败（文件损坏或 manifest 需更新）", retryable=False
             )

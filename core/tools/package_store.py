@@ -11,9 +11,16 @@ import os
 import tempfile
 
 from core.utils.logger import AppLogger
-from core.tools.downloader import Downloader, sha256_file
+from core.tools.downloader import Downloader, normalize_sha256, sha256_file
 
 _SOURCE_MARKER = ".source-id"
+_ALLOW_UNTRUSTED_MANIFEST_ENV = "OFFICE_TOOLKIT_ALLOW_UNTRUSTED_MANIFEST"
+
+
+def _allow_untrusted_manifest_from_env() -> bool:
+    return os.environ.get(_ALLOW_UNTRUSTED_MANIFEST_ENV, "").strip().lower() in (
+        "1", "true", "yes",
+    )
 
 
 def _default_loader():
@@ -24,10 +31,14 @@ def _default_loader():
 class PackageStore:
     """单个工具的 zip 装载（预置或下载）。失败一律返回 None，不抛给 UI 层。"""
 
-    def __init__(self, loader=None, downloader=None):
+    def __init__(self, loader=None, downloader=None, allow_untrusted_manifest=None):
         self._loader = loader if loader is not None else _default_loader()
         self._downloader = downloader if downloader is not None else Downloader()
         self._logger = AppLogger()
+        if allow_untrusted_manifest is None:
+            self._allow_untrusted_manifest = _allow_untrusted_manifest_from_env()
+        else:
+            self._allow_untrusted_manifest = bool(allow_untrusted_manifest)
 
     def install(self, tool_name, persistent=False,
                 on_progress=None, should_cancel=None, validate=None):
@@ -43,6 +54,11 @@ class PackageStore:
             if not entry:
                 return None
 
+            expected_sha256 = normalize_sha256(entry.get("sha256"))
+            if not expected_sha256:
+                self._logger.error(f"manifest 中 {tool_name} 缺少有效的 sha256 摘要，拒绝下载")
+                return None
+
             from core.utils.resource_path import get_data_root
             temp_root = os.path.join(get_data_root(), "libs", ".temp")
             os.makedirs(temp_root, exist_ok=True)
@@ -53,7 +69,7 @@ class PackageStore:
                     try:
                         self._downloader.download(
                             url, stage,
-                            expected_sha256=entry.get("sha256"),
+                            expected_sha256=expected_sha256,
                             on_progress=on_progress,
                             should_cancel=should_cancel,
                         )
@@ -74,15 +90,18 @@ class PackageStore:
 
     def _preplaced_trusted(self, zip_path, tool_name):
         entry = self.read_manifest_entry(tool_name)
-        expected = (entry or {}).get("sha256")
+        expected = normalize_sha256((entry or {}).get("sha256"))
         if not expected:
-            return True
+            self._logger.error(
+                f"拒绝加载未校验的预置包 {tool_name}：manifest 缺少有效的 64 位十六进制 sha256 摘要"
+            )
+            return False
         try:
             actual = sha256_file(zip_path)
         except OSError as e:
             self._logger.error(f"读取预置包 {tool_name} 失败: {e}")
             return False
-        if actual.lower() != expected.lower():
+        if actual.lower() != expected:
             self._logger.error(
                 f"预置包与 manifest sha256 不符（预期 {expected[:12]}…，实得 {actual[:12]}…），"
                 f"{tool_name} 改走下载"
@@ -100,12 +119,20 @@ class PackageStore:
         return external if os.path.exists(external) else None
 
     def read_manifest_entry(self, tool_name):
-        """读 plugins/manifest.json 中该工具的条目；缺文件/缺条目返回 None。"""
+        """读 plugins/manifest.json 中该工具的条目；默认仅信任随包分发的内部 manifest。
+
+        未显式启用 allow_untrusted_manifest 时，不信任可写数据目录中的
+        get_data_root()/plugins/manifest.json；任何缺少有效 64 位十六进制 sha256
+        的条目均视为无效并返回 None。
+        """
         from core.utils.resource_path import get_data_root, get_resource_path
-        for candidate in (
-            get_resource_path("plugins/manifest.json"),
-            os.path.join(get_data_root(), "plugins", "manifest.json"),
-        ):
+        candidates = [get_resource_path("plugins/manifest.json")]
+        if self._allow_untrusted_manifest:
+            external = os.path.join(get_data_root(), "plugins", "manifest.json")
+            if external not in candidates:
+                candidates.append(external)
+
+        for candidate in candidates:
             try:
                 with open(candidate, encoding="utf-8") as f:
                     manifest = json.load(f)
@@ -114,9 +141,17 @@ class PackageStore:
             if not isinstance(manifest, dict):
                 continue
             entry = manifest.get(tool_name)
-            if isinstance(entry, dict) and (entry.get("url") or entry.get("urls")):
-                return entry
-            return None
+            if not isinstance(entry, dict) or not (entry.get("url") or entry.get("urls")):
+                return None
+            sha256 = normalize_sha256(entry.get("sha256"))
+            if not sha256:
+                self._logger.error(
+                    f"manifest 中 {tool_name} 缺少有效的 64 位十六进制 sha256 摘要，拒绝加载"
+                )
+                return None
+            normalized = dict(entry)
+            normalized["sha256"] = sha256
+            return normalized
         return None
 
     def _extract_and_mark(self, zip_path, persistent, tool_name, validate=None, should_cancel=None):

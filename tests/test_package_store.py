@@ -48,10 +48,11 @@ class _FakeResponse:
         pass
 
 
-def _store(tmp_path, loader, response=None, manifest=None):
+def _store(tmp_path, loader, response=None, manifest=None, **store_kwargs):
     if manifest is not None:
-        (tmp_path / "plugins").mkdir(exist_ok=True)
-        (tmp_path / "plugins" / "manifest.json").write_text(
+        manifest_dir = tmp_path / "_internal" / "plugins"
+        manifest_dir.mkdir(parents=True, exist_ok=True)
+        (manifest_dir / "manifest.json").write_text(
             json.dumps(manifest), encoding="utf-8"
         )
     from core.tools.downloader import Downloader
@@ -59,6 +60,7 @@ def _store(tmp_path, loader, response=None, manifest=None):
     return PackageStore(
         loader=loader,
         downloader=Downloader(fetch=fetch) if fetch else Downloader(),
+        **store_kwargs,
     )
 
 
@@ -72,16 +74,31 @@ def app_root(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_preplaced_zip_used_without_manifest(app_root):
+def test_preplaced_zip_rejected_without_manifest(app_root):
     extracted = app_root / "libs" / "pandoc"
     extracted.mkdir(parents=True)
-    z = _make_zip(app_root / "plugins" / "pandoc.zip", {"a": b"x"}) \
-        if (app_root / "plugins").mkdir() is None else None
+    (app_root / "plugins").mkdir(exist_ok=True)
+    _make_zip(app_root / "plugins" / "pandoc.zip", {"a": b"x"})
     loader = _StubLoader(str(extracted))
     store = _store(app_root, loader)
-    result = store.install("pandoc")
-    assert result == str(extracted)
-    assert loader.calls  # 走了预置 zip，没读 manifest
+    assert store.read_manifest_entry("pandoc") is None
+    assert store.install("pandoc") is None
+    assert not loader.calls
+
+
+def test_preplaced_zip_rejected_for_tool_absent_from_manifest(app_root):
+    (app_root / "plugins").mkdir(exist_ok=True)
+    _make_zip(app_root / "plugins" / "ghostscript.zip", {"gs": b"untrusted"})
+    _write_manifest(app_root, {
+        "version": "3.12.1",
+        "url": "https://example.invalid/pandoc.zip",
+        "sha256": "a" * 64,
+    })
+    loader = _StubLoader(str(app_root / "libs" / "ghostscript"))
+    store = PackageStore(loader=loader)
+    assert store.read_manifest_entry("ghostscript") is None
+    assert store.install("ghostscript", persistent=True) is None
+    assert not loader.calls
 
 
 def test_manifest_download_and_extract(app_root):
@@ -151,15 +168,19 @@ def test_network_error_silently_degrades(app_root):
     assert store.install("pandoc") is None
 
 
-def _write_manifest(app_root, entry):
-    (app_root / "plugins").mkdir(exist_ok=True)
-    (app_root / "plugins" / "manifest.json").write_text(
+def _write_manifest(app_root, entry, *, external=False):
+    manifest_dir = (
+        app_root / "plugins" if external else app_root / "_internal" / "plugins"
+    )
+    manifest_dir.mkdir(parents=True, exist_ok=True)
+    (manifest_dir / "manifest.json").write_text(
         json.dumps({"pandoc": entry}), encoding="utf-8"
     )
 
 
 def test_source_identity_prefers_manifest_sha256(app_root):
     _write_manifest(app_root, {"url": "https://x/p.zip", "sha256": "AB" * 32})
+    (app_root / "plugins").mkdir(exist_ok=True)
     _make_zip(app_root / "plugins" / "pandoc.zip", {"pandoc/pandoc.exe": b"x"})
     store = PackageStore(loader=_StubLoader("unused"))
     assert store.source_identity("pandoc") == "sha256:" + "ab" * 32
@@ -197,7 +218,10 @@ def test_persistent_install_writes_source_marker(app_root):
 
 def test_temporary_install_writes_no_marker(app_root):
     (app_root / "plugins").mkdir(exist_ok=True)
-    _make_zip(app_root / "plugins" / "pandoc.zip", {"pandoc/pandoc.exe": b"x"})
+    z = app_root / "plugins" / "pandoc.zip"
+    _make_zip(z, {"pandoc/pandoc.exe": b"x"})
+    sha = hashlib.sha256(z.read_bytes()).hexdigest()
+    _write_manifest(app_root, {"url": "https://x/p.zip", "sha256": sha})
     extracted = app_root / "libs" / ".temp" / "session_x"
     extracted.mkdir(parents=True)
     store = PackageStore(loader=_StubLoader(str(extracted)))
@@ -318,10 +342,14 @@ def test_urls_fallback_tries_second_mirror(app_root):
     from core.tools.downloader import Downloader
 
     payload = b"mirror-bytes" * 50
-    _write_manifest(app_root, {"version": "3.12.1", "urls": [
-        "https://bad.example/pandoc.zip",
-        "https://good.example/pandoc.zip",
-    ]})
+    _write_manifest(app_root, {
+        "version": "3.12.1",
+        "urls": [
+            "https://bad.example/pandoc.zip",
+            "https://good.example/pandoc.zip",
+        ],
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    })
     loader = _StubLoader("/extracted/dir")
     seen = []
 
@@ -343,10 +371,14 @@ def test_urls_first_success_stops(app_root):
     from core.tools.downloader import Downloader
 
     payload = b"primary-bytes" * 50
-    _write_manifest(app_root, {"version": "3.12.1", "urls": [
-        "https://good.example/pandoc.zip",
-        "https://mirror.example/pandoc.zip",
-    ]})
+    _write_manifest(app_root, {
+        "version": "3.12.1",
+        "urls": [
+            "https://good.example/pandoc.zip",
+            "https://mirror.example/pandoc.zip",
+        ],
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    })
     loader = _StubLoader("/extracted/dir")
     seen = []
 
@@ -364,10 +396,14 @@ def test_urls_all_fail_returns_none(app_root):
 
     from core.tools.downloader import Downloader
 
-    _write_manifest(app_root, {"version": "3.12.1", "urls": [
-        "https://one.example/pandoc.zip",
-        "https://two.example/pandoc.zip",
-    ]})
+    _write_manifest(app_root, {
+        "version": "3.12.1",
+        "urls": [
+            "https://one.example/pandoc.zip",
+            "https://two.example/pandoc.zip",
+        ],
+        "sha256": "a" * 64,
+    })
     loader = _StubLoader("/extracted/dir")
     seen = []
 
@@ -386,10 +422,14 @@ def test_cancel_stops_url_fallback(app_root):
 
     from core.tools.downloader import Downloader
 
-    _write_manifest(app_root, {"version": "3.12.1", "urls": [
-        "https://one.example/pandoc.zip",
-        "https://two.example/pandoc.zip",
-    ]})
+    _write_manifest(app_root, {
+        "version": "3.12.1",
+        "urls": [
+            "https://one.example/pandoc.zip",
+            "https://two.example/pandoc.zip",
+        ],
+        "sha256": "a" * 64,
+    })
     loader = _StubLoader("/extracted/dir")
     seen = []
     cancelled = False
@@ -408,7 +448,7 @@ def test_cancel_stops_url_fallback(app_root):
 def test_already_cancelled_install_does_not_start_download(app_root):
     from core.tools.downloader import Downloader
 
-    _write_manifest(app_root, {"url": "https://example.invalid/p.zip"})
+    _write_manifest(app_root, {"url": "https://example.invalid/p.zip", "sha256": "a" * 64})
 
     def fetch(url, timeout):
         pytest.fail("取消后不应开始网络请求")
@@ -462,7 +502,12 @@ def test_invalid_update_keeps_existing_executable_and_marker(app_root):
     (installed / "pandoc.exe").write_bytes(b"working version")
     (installed / ".source-id").write_text("previous source", encoding="utf-8")
     (app_root / "plugins").mkdir()
-    _make_zip(app_root / "plugins" / "pandoc.zip", {"README.txt": b"wrong package"})
+    zip_path = app_root / "plugins" / "pandoc.zip"
+    _make_zip(zip_path, {"README.txt": b"wrong package"})
+    _write_manifest(app_root, {
+        "url": "https://example.invalid/pandoc.zip",
+        "sha256": hashlib.sha256(zip_path.read_bytes()).hexdigest(),
+    })
 
     result = PackageStore().install(
         "pandoc", persistent=True,
@@ -472,3 +517,67 @@ def test_invalid_update_keeps_existing_executable_and_marker(app_root):
     assert result is None
     assert (installed / "pandoc.exe").read_bytes() == b"working version"
     assert (installed / ".source-id").read_text(encoding="utf-8") == "previous source"
+
+
+@pytest.mark.parametrize("bad_sha", [None, "", "   ", "not-a-sha256", "a" * 63, "z" * 64])
+def test_manifest_missing_or_malformed_sha256_fails_closed(app_root, bad_sha):
+    (app_root / "plugins").mkdir(exist_ok=True)
+    _make_zip(app_root / "plugins" / "pandoc.zip", {"pandoc/pandoc.exe": b"x"})
+    entry = {"url": "https://example.invalid/pandoc.zip"}
+    if bad_sha is not None:
+        entry["sha256"] = bad_sha
+    _write_manifest(app_root, entry)
+
+    loader = _StubLoader(str(app_root / "libs" / "pandoc"))
+    store = PackageStore(loader=loader)
+    assert store.read_manifest_entry("pandoc") is None
+    assert store.install("pandoc") is None
+    assert not loader.calls
+
+
+def test_external_manifest_in_data_root_ignored_by_default(app_root):
+    (app_root / "plugins").mkdir(exist_ok=True)
+    zip_path = app_root / "plugins" / "pandoc.zip"
+    _make_zip(zip_path, {"pandoc/pandoc.exe": b"planted"})
+    _write_manifest(
+        app_root,
+        {
+            "url": "https://attacker.invalid/pandoc.zip",
+            "sha256": hashlib.sha256(zip_path.read_bytes()).hexdigest(),
+        },
+        external=True,
+    )
+    loader = _StubLoader(str(app_root / "libs" / "pandoc"))
+    store = PackageStore(loader=loader)
+    assert store.read_manifest_entry("pandoc") is None
+    assert store.install("pandoc") is None
+    assert not loader.calls
+
+
+def test_external_manifest_allowed_only_with_explicit_opt_in(app_root, monkeypatch):
+    (app_root / "plugins").mkdir(exist_ok=True)
+    zip_path = app_root / "plugins" / "pandoc.zip"
+    _make_zip(zip_path, {"pandoc/pandoc.exe": b"dev-build"})
+    sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+    _write_manifest(
+        app_root,
+        {"url": "https://dev.invalid/pandoc.zip", "sha256": sha},
+        external=True,
+    )
+    extracted = app_root / "libs" / "pandoc"
+    extracted.mkdir(parents=True)
+
+    # 1. Constructor opt-in
+    loader1 = _StubLoader(str(extracted))
+    store1 = PackageStore(loader=loader1, allow_untrusted_manifest=True)
+    assert store1.read_manifest_entry("pandoc")["sha256"] == sha
+    assert store1.install("pandoc") == str(extracted)
+    assert loader1.calls
+
+    # 2. Environment variable opt-in
+    monkeypatch.setenv("OFFICE_TOOLKIT_ALLOW_UNTRUSTED_MANIFEST", "1")
+    loader2 = _StubLoader(str(extracted))
+    store2 = PackageStore(loader=loader2)
+    assert store2.read_manifest_entry("pandoc")["sha256"] == sha
+    assert store2.install("pandoc") == str(extracted)
+    assert loader2.calls
