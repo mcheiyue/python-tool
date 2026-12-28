@@ -1,4 +1,5 @@
 import os
+from PyQt6 import sip
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QGridLayout, QCheckBox
 from PyQt6.QtGui import QFont
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -25,6 +26,9 @@ class PDFRenderInterface(QWidget):
         super().__init__(parent=parent)
         self.setObjectName("pdf_render_interface")
         self.renderer = PDFPageRenderer()
+        self._gs_available = False
+        self._gs_status_generation = 0
+        self._status_worker = None
         
         # 监听工具状态变化
         ExternalToolManager().signals.tool_status_changed.connect(self.on_tool_status_changed)
@@ -292,14 +296,19 @@ class PDFRenderInterface(QWidget):
             if fail > 0: InfoBar.warning("完成", f"成功 {success}, 失败 {fail}", duration=3000, parent=self)
             else: InfoBar.success("完成", f"成功渲染 {success} 个文件", duration=3000, parent=self)
 
+    def closeEvent(self, event):
+        """关闭时使尚未返回的异步状态回调失效"""
+        self._gs_status_generation += 1
+        super().closeEvent(event)
+
     def on_tool_status_changed(self, name):
         """工具状态变更"""
         if name == "ghostscript":
             self.update_gs_ui()
-            
-    def update_gs_ui(self):
-        """更新 Ghostscript 相关 UI"""
-        is_available = self.renderer.is_gs_available()
+
+    def _apply_gs_status(self, is_available: bool):
+        """应用已解析的 Ghostscript 可用状态"""
+        self._gs_available = is_available
         self.gs_check.setEnabled(is_available)
         if not is_available:
             self.gs_check.setChecked(False)
@@ -308,3 +317,30 @@ class PDFRenderInterface(QWidget):
         else:
             self.gs_check.setText("使用增强渲染模式 (Ghostscript)")
             self.gs_hint.hide()
+
+    def update_gs_ui(self):
+        """异步更新 Ghostscript 相关 UI，避免阻塞主线程"""
+        if not hasattr(self, "gs_check"):
+            return
+
+        self._gs_status_generation += 1
+        generation = self._gs_status_generation
+        self._gs_available = False
+        self.gs_check.setEnabled(False)
+        self.gs_check.setText("使用增强渲染模式 (Ghostscript) - 检测中...")
+        self.gs_hint.show()
+
+        gs_tool = getattr(self.renderer, "gs_tool", None)
+        if gs_tool is None:
+            self._apply_gs_status(False)
+            return
+
+        def _apply(status, request=generation):
+            if request != self._gs_status_generation or sip.isdeleted(self):
+                return
+            is_available = bool(
+                status and status.get("installed") and not status.get("disabled")
+            )
+            self._apply_gs_status(is_available)
+
+        self._status_worker = gs_tool.refresh_status_async(_apply)

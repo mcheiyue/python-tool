@@ -3,6 +3,7 @@ Markdown 批量转 PDF 界面
 使用 Pandoc 引擎，支持数学公式和代码高亮
 """
 import os
+from PyQt6 import sip
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QGridLayout, QCheckBox
 from PyQt6.QtGui import QFont
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -154,6 +155,8 @@ class MarkdownPdfBatchInterface(QWidget):
         self.converter = PandocMarkdownToPdf()
         self.thread = None
         self._status_worker = None
+        self._pandoc_available = False
+        self._status_generation = 0
         self._has_pdf_engine = False  # 标记是否存在可用的 PDF 引擎
         self._status_tone = "busy"
         bind_theme_change(self, self._apply_status_icon_theme, apply_now=False)
@@ -171,6 +174,9 @@ class MarkdownPdfBatchInterface(QWidget):
         PDF 引擎是 PATH 探测（快），同步完成；Pandoc 可能触发上游包下载解压
         （秒级至数十秒），必须走异步，否则切换页面即冻结。
         """
+        self._status_generation += 1
+        generation = self._status_generation
+
         # 1. 检查 PDF 引擎
         self._detect_and_set_default_engine()
 
@@ -181,18 +187,26 @@ class MarkdownPdfBatchInterface(QWidget):
 
         # 2. 检查 Pandoc（异步）
         if not self.pandoc_tool:
+            self._pandoc_available = False
             self._set_status_error("内部错误: 未找到组件管理器")
+            self.check_state()
             return
 
         self._set_status_busy("正在准备 Pandoc…")
+        self.check_state()
 
-        def _apply(status):
+        def _apply(status, request=generation):
+            if request != self._status_generation or sip.isdeleted(self):
+                return
             if not status or status.get("disabled"):
+                self._pandoc_available = False
                 self._set_status_error("Pandoc 组件已禁用 (点击管理启用)", show_btn=True)
             elif status.get("installed"):
+                self._pandoc_available = True
                 source = "便携版" if status.get("source") == "portable" else "系统版"
                 self._set_status_ready(f"Pandoc 已就绪 ({source})")
             else:
+                self._pandoc_available = False
                 self._set_status_error("缺少 Pandoc 组件 (点击管理安装)", show_btn=True)
             self.check_state()
 
@@ -270,10 +284,9 @@ class MarkdownPdfBatchInterface(QWidget):
 
     def check_state(self):
         has_files = self.list_widget.count() > 0
-        has_pandoc = self.pandoc_tool and self.pandoc_tool.is_available()
         has_output = bool(self.out_edit.text())
         # 必须同时满足: 有文件 + Pandoc可用 + 输出路径 + 有PDF引擎
-        self.start_btn.setEnabled(not is_busy(self) and has_files and has_pandoc and has_output and self._has_pdf_engine)
+        self.start_btn.setEnabled(not is_busy(self) and has_files and self._pandoc_available and has_output and self._has_pdf_engine)
 
     def append_log(self, text):
         self.log_text.append(text)
@@ -295,11 +308,19 @@ class MarkdownPdfBatchInterface(QWidget):
         enable_math = self.math_check.isChecked()
         enable_highlight = self.highlight_check.isChecked()
 
+        self._status_generation += 1
+        generation = self._status_generation
         self.start_btn.setEnabled(False)
         self._set_status_busy("正在准备 Pandoc…")
 
-        def _ready(status):
-            pandoc_path = (status or {}).get("path")
+        def _ready(status, request=generation):
+            if request != self._status_generation or sip.isdeleted(self):
+                return
+            is_ready = bool(
+                status and status.get("installed") and not status.get("disabled")
+            )
+            self._pandoc_available = is_ready
+            pandoc_path = (status or {}).get("path") if is_ready else None
             if not pandoc_path or not os.path.exists(pandoc_path):
                 InfoBar.error("错误", "无法找到 Pandoc 可执行文件", parent=self)
                 self.start_btn.setEnabled(True)
@@ -329,6 +350,11 @@ class MarkdownPdfBatchInterface(QWidget):
         """界面显示时刷新状态"""
         self.check_pandoc_status()
         super().showEvent(event)
+
+    def closeEvent(self, event):
+        """关闭时使尚未返回的异步状态回调失效"""
+        self._status_generation += 1
+        super().closeEvent(event)
 
     def on_finished(self, success, fail):
         self.start_btn.setEnabled(True)

@@ -1,4 +1,5 @@
 import os
+from PyQt6 import sip
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
                            QPushButton, QFileDialog, QCheckBox)
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -23,6 +24,11 @@ class WordMarkdownInterface(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.converter = WordConverter()
+        self._pandoc_available = False
+        self._pandoc_checking = False
+        self._pandoc_status_generation = 0
+        self._status_worker = None
+        self.thread = None
         self.init_ui()
         self.connect_signals()
         
@@ -191,7 +197,11 @@ class WordMarkdownInterface(QWidget):
             self.status_label.setText("请先添加文件")
             return
             
-        if not self.converter.is_pandoc_available():
+        if self._pandoc_checking:
+            self.status_label.setText("正在检测 Pandoc，请稍候...")
+            return
+
+        if not self._pandoc_available:
             self.status_label.setText("Pandoc 未安装，无法转换")
             return
             
@@ -224,21 +234,56 @@ class WordMarkdownInterface(QWidget):
         self.status_label.setText(f"[{current}/{total}] {msg}")
         
     def on_finished(self, success, fail):
-        self.convert_btn.setEnabled(True)
+        self.convert_btn.setEnabled(self._pandoc_available)
         self.status_label.setText(f"任务完成: 成功 {success}, 失败 {fail}")
         
     def on_log(self, msg):
         print(f"[WordMarkdown] {msg}")
+
+    def closeEvent(self, event):
+        """关闭时使尚未返回的异步状态回调失效"""
+        self._pandoc_status_generation += 1
+        super().closeEvent(event)
         
     def on_tool_status_changed(self, name):
         if name == "pandoc":
             self.update_pandoc_status()
-            
-    def update_pandoc_status(self):
-        """更新 Pandoc 状态"""
-        is_available = self.converter.is_pandoc_available()
-        self.convert_btn.setEnabled(is_available)
+
+    def _apply_pandoc_status(self, is_available: bool):
+        """应用已解析的 Pandoc 可用状态"""
+        self._pandoc_available = is_available
+        is_running = bool(self.thread and self.thread.isRunning())
+        self.convert_btn.setEnabled(is_available and not is_running)
         if is_available:
             self.error_label.hide()
         else:
             self.error_label.show()
+        if self.status_label.text() == "正在检测 Pandoc…":
+            self.status_label.setText("")
+
+    def update_pandoc_status(self):
+        """异步更新 Pandoc 状态，避免阻塞主线程"""
+        self._pandoc_status_generation += 1
+        generation = self._pandoc_status_generation
+        self._pandoc_available = False
+        self._pandoc_checking = True
+        self.convert_btn.setEnabled(False)
+        self.error_label.hide()
+        self.status_label.setText("正在检测 Pandoc…")
+
+        pandoc_tool = getattr(self.converter, "pandoc_tool", None)
+        if pandoc_tool is None:
+            self._pandoc_checking = False
+            self._apply_pandoc_status(False)
+            return
+
+        def _apply(status, request=generation):
+            if request != self._pandoc_status_generation or sip.isdeleted(self):
+                return
+            self._pandoc_checking = False
+            is_available = bool(
+                status and status.get("installed") and not status.get("disabled")
+            )
+            self._apply_pandoc_status(is_available)
+
+        self._status_worker = pandoc_tool.refresh_status_async(_apply)
