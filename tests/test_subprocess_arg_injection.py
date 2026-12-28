@@ -181,6 +181,9 @@ def test_markdown_converter_md_to_html_pandoc_normalizes_paths_and_uses_terminat
     def fake_run(cmd, **kwargs):
         captured["cmd"] = list(cmd)
         captured["kwargs"] = kwargs
+        out_path = cmd[cmd.index("-o") + 1]
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write("<!DOCTYPE html><html><head><title>t</title></head><body><p>hi</p></body></html>")
         return MagicMock(returncode=0)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
