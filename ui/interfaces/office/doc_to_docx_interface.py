@@ -10,6 +10,7 @@ from app.container import AppContainer
 from ui.widgets import DragDropListWidget
 from ui.widgets.enhanced_progress import EnhancedProgressBar
 from ui.threads import WorkerThread
+from ui.accessibility import apply_accessible_metadata
 from ui.design_system import Margins, Spacing, apply_log_text_style
 
 class DocToDocxInterface(QWidget):
@@ -64,11 +65,13 @@ class DocToDocxInterface(QWidget):
 
         self.same_dir_cb = CheckBox("输出到同目录", self)
         self.same_dir_cb.setChecked(True)
+        apply_accessible_metadata(self.same_dir_cb, "输出到同目录", "勾选后将转换结果保存到源文件所在目录")
         self.same_dir_cb.stateChanged.connect(self.toggle_output_dir)
 
         self.output_dir_edit = LineEdit(self)
         self.output_dir_edit.setPlaceholderText("选择输出目录...")
         self.output_dir_edit.setEnabled(False)
+        apply_accessible_metadata(self.output_dir_edit, "输出目录", "指定 .docx 文件的保存目录")
 
         self.browse_btn = PushButton(FIF.FOLDER, "浏览", self)
         self.browse_btn.clicked.connect(self.browse_output_dir)
@@ -87,12 +90,14 @@ class DocToDocxInterface(QWidget):
         self.content_layout.setSpacing(Spacing.MD)
         
         self.list_widget = DragDropListWidget(self)
+        apply_accessible_metadata(self.list_widget, "待转换 Doc 文件列表", self.list_widget.placeholder_text)
         self.list_widget.files_dropped.connect(self.on_files_dropped)
         
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
         self.log_text.setFont(QFont("Consolas", 10))
         apply_log_text_style(self.log_text)
+        apply_accessible_metadata(self.log_text, "转换日志", "显示 Doc 转 Docx 的处理日志")
         
         self.content_layout.addWidget(self.list_widget, 6)
         self.content_layout.addWidget(self.log_text, 4)

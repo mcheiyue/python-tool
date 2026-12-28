@@ -3,6 +3,7 @@ from PyQt6.QtGui import QPainter, QColor, QBrush, QPen, QImage
 from PyQt6.QtCore import Qt, QRect
 from qfluentwidgets import InfoBar
 
+from ui.accessibility import apply_accessible_metadata
 from ui.design_system import adaptive_outline_colors
 
 class ColorBar(QWidget):
@@ -13,9 +14,25 @@ class ColorBar(QWidget):
         self.spacing = 2  # 色块间距
         self.setMouseTracking(True)
         self.hovered_index = -1
+        self._sync_accessible_metadata()
+
+    def _sync_accessible_metadata(self):
+        if not self.color_data:
+            apply_accessible_metadata(self, "主色调比例色条", "暂无颜色数据")
+            return
+        summary = "、".join(
+            f"{item['hex']} ({item['proportion'] * 100:.1f}%)"
+            for item in self.color_data
+        )
+        apply_accessible_metadata(
+            self,
+            "主色调比例色条",
+            f"包含 {len(self.color_data)} 种颜色: {summary}；点击色块复制 Hex 代码",
+        )
 
     def set_colors(self, color_data):
-        self.color_data = color_data
+        self.color_data = color_data or []
+        self._sync_accessible_metadata()
         self.update()
 
     def paintEvent(self, event):

@@ -7,6 +7,7 @@ from qfluentwidgets import (FluentWindow, NavigationItemPosition,
                           NavigationDisplayMode, InfoBar)
 
 from core.utils.fuzzy_search import FuzzySearchEngine
+from ui.accessibility import apply_accessible_metadata
 from ui.navigation_extras import NavigationSearchLineEdit, SearchController, refresh_navigation_icons
 
 from core.utils.lazy_loader import UILazyLoader
@@ -167,6 +168,11 @@ class MainWindow(FluentWindow):
         self.search_box = NavigationSearchLineEdit()
         self.search_box.setPlaceholderText("搜索功能 (Ctrl+K)")
         self.search_box.setFixedWidth(180) # 设置宽度以适应展开状态
+        apply_accessible_metadata(
+            self.search_box,
+            "搜索功能",
+            "输入功能名称、拼音或描述快速跳转，快捷键 Ctrl+K",
+        )
         
         # 初始化搜索功能
         self.search_controller = SearchController(self, self.search_box)

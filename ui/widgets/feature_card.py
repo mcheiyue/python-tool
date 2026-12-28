@@ -3,6 +3,8 @@ from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QVBoxLayout, QLabel, QGraphicsDropShadowEffect
 from qfluentwidgets import CardWidget, isDarkTheme, qconfig
 
+from ui.accessibility import apply_accessible_metadata
+
 
 class FeatureCard(CardWidget):
     """功能卡片组件
@@ -112,6 +114,7 @@ class FeatureCard(CardWidget):
                 border-radius: 8px;
             }
         """)
+        apply_accessible_metadata(self, self.title_text, self.description_text)
         
     def _update_theme(self):
         """更新主题：重新加载图标、更新文字颜色和边框样式"""

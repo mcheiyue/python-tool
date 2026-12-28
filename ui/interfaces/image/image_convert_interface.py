@@ -11,6 +11,7 @@ from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, ComboBox, Slid
 from core.features.image.image_converter import ImageConverter
 from core.operation_result import OperationStatus
 from core import task_registry
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.widgets import DragDropListWidget, CancellableProgressWidget
 from ui.design_system import Margins, Spacing
 
@@ -85,6 +86,7 @@ class ImageConvertInterface(QWidget):
         self.format_combo = ComboBox(self)
         self.format_combo.addItems(['JPG', 'PNG', 'WEBP', 'BMP', 'ICO'])
         self.format_combo.setCurrentText('PNG')
+        bind_label(self.format_label, self.format_combo, description="选择转换后的图片格式")
         
         # 质量选择
         self.quality_label = BodyLabel("质量 (JPG/WEBP):", self)
@@ -92,6 +94,7 @@ class ImageConvertInterface(QWidget):
         self.quality_slider = Slider(Qt.Orientation.Horizontal)
         self.quality_slider.setRange(1, 100)
         self.quality_slider.setValue(90)
+        bind_label(self.quality_label, self.quality_slider, description="设置 JPG/WEBP 格式的压缩质量 (1-100)")
         self.quality_val = BodyLabel("90")
         self.quality_slider.valueChanged.connect(lambda v: self.quality_val.setText(str(v)))
 
@@ -106,12 +109,14 @@ class ImageConvertInterface(QWidget):
         self.rotate_combo = ComboBox(self)
         self.rotate_combo.addItems(['无', '90° (顺时针)', '180°', '90° (逆时针)'])
         self.rotate_combo.setCurrentIndex(0)
+        bind_label(self.rotate_label, self.rotate_combo, description="选择图片顺时针或逆时针旋转角度")
         
         # 翻转选择
         self.flip_label = BodyLabel("翻转:", self)
         self.flip_combo = ComboBox(self)
         self.flip_combo.addItems(['无', '水平翻转', '垂直翻转'])
         self.flip_combo.setCurrentIndex(0)
+        bind_label(self.flip_label, self.flip_combo, description="选择图片的水平或垂直翻转方式")
 
         self.settings_layout.addWidget(self.rotate_label, 1, 0)
         self.settings_layout.addWidget(self.rotate_combo, 1, 1)
@@ -129,11 +134,13 @@ class ImageConvertInterface(QWidget):
         # 文件列表
         self.content_layout = QHBoxLayout()
         self.list_widget = DragDropListWidget(self, "拖拽图片文件到此处，\n支持批量格式转换")
+        apply_accessible_metadata(self.list_widget, "待转换图片列表", self.list_widget.placeholder_text)
         self.list_widget.files_dropped.connect(self.on_files_dropped)
         
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
         self.log_text.setFont(QFont("Consolas", 10))
+        apply_accessible_metadata(self.log_text, "转换日志", "显示图片格式转换进度与结果日志")
         
         self.content_layout.addWidget(self.list_widget, 6)
         self.content_layout.addWidget(self.log_text, 4)

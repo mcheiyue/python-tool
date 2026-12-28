@@ -8,7 +8,8 @@ from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PushButton, Pr
 
 from core.features.image.clipboard_handler import ClipboardImageHandler
 from ui.widgets import DragDropListWidget
-from ui.design_system import Colors, bind_theme_change
+from ui.accessibility import apply_accessible_metadata, bind_label
+from ui.design_system import Colors, Spacing, bind_theme_change
 
 class ClipboardInterface(QWidget):
     def __init__(self, parent=None):
@@ -62,9 +63,15 @@ class ClipboardInterface(QWidget):
         self.refresh_btn = PrimaryPushButton(FIF.SYNC, "刷新剪贴板内容", self)
         self.refresh_btn.clicked.connect(self.refresh_preview)
         
+        self.save_fmt_layout = QHBoxLayout()
+        self.save_fmt_layout.setSpacing(Spacing.SM)
+        self.save_fmt_label = BodyLabel("保存格式:", self)
         self.save_fmt_combo = ComboBox(self)
         self.save_fmt_combo.addItems(['PNG', 'JPG', 'BMP', 'WEBP'])
         self.save_fmt_combo.setCurrentText('PNG')
+        bind_label(self.save_fmt_label, self.save_fmt_combo, description="选择保存剪贴板图片时的输出格式")
+        self.save_fmt_layout.addWidget(self.save_fmt_label)
+        self.save_fmt_layout.addWidget(self.save_fmt_combo, 1)
         
         self.save_btn = PushButton(FIF.SAVE, "保存到文件...", self)
         self.save_btn.clicked.connect(self.save_to_file)
@@ -72,7 +79,7 @@ class ClipboardInterface(QWidget):
         
         self.control_layout.addWidget(self.section1_title)
         self.control_layout.addWidget(self.refresh_btn)
-        self.control_layout.addWidget(self.save_fmt_combo)
+        self.control_layout.addLayout(self.save_fmt_layout)
         self.control_layout.addWidget(self.save_btn)
         
         self.control_layout.addSpacing(20)
@@ -80,6 +87,7 @@ class ClipboardInterface(QWidget):
         # 2. 复制到剪贴板
         self.section2_title = BodyLabel("复制到剪贴板", self)
         self.drop_area = DragDropListWidget(self, "拖拽图片文件到此处\n自动复制到剪贴板")
+        apply_accessible_metadata(self.drop_area, "拖拽复制到剪贴板区域", self.drop_area.placeholder_text)
         self.drop_area.files_dropped.connect(self.copy_file_to_clipboard)
         self.drop_area.setFixedHeight(150)
         

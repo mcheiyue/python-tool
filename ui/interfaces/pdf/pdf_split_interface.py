@@ -10,6 +10,7 @@ from core.features.pdf.pdf_splitter import PDFSplitter
 from core.operation_result import OperationStatus
 from ui.threads import WorkerThread, is_busy
 from ui.widgets import CancellableProgressWidget
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.design_system import Margins, Spacing
 
 class PDFSplitInterface(QWidget):
@@ -42,15 +43,18 @@ class PDFSplitInterface(QWidget):
         self.file_label = BodyLabel("源文件:", self)
         self.file_edit = LineEdit(self)
         self.file_edit.setPlaceholderText("请选择 PDF 文件...")
+        bind_label(self.file_label, self.file_edit, description="选择要拆分的源 PDF 文件")
         self.file_btn = PushButton(FIF.FOLDER, "浏览", self)
         self.file_btn.clicked.connect(self.browse_file)
 
         self.range_label = BodyLabel("页码范围:", self)
         self.range_edit = LineEdit(self)
         self.range_edit.setPlaceholderText("示例: 1-5, 8, 10-15 (逗号分隔)")
+        bind_label(self.range_label, self.range_edit, description="输入页码范围，例如 1-5, 8, 10-15")
         
         self.out_label = BodyLabel("输出目录:", self)
         self.out_edit = LineEdit(self)
+        bind_label(self.out_label, self.out_edit, description="指定拆分后 PDF 文件的保存目录")
         self.out_btn = PushButton(FIF.FOLDER, "浏览", self)
         self.out_btn.clicked.connect(self.browse_output)
 
@@ -71,6 +75,7 @@ class PDFSplitInterface(QWidget):
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
         self.log_text.setFont(QFont("Consolas", 10))
+        apply_accessible_metadata(self.log_text, "拆分日志", "显示 PDF 拆分的处理日志")
         self.vbox.addWidget(self.log_text)
 
         # 进度条

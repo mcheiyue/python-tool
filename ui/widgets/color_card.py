@@ -2,6 +2,7 @@ from PyQt6.QtWidgets import QVBoxLayout, QApplication, QLabel
 from PyQt6.QtCore import Qt
 from qfluentwidgets import CardWidget, StrongBodyLabel, BodyLabel, InfoBar
 
+from ui.accessibility import apply_accessible_metadata
 from ui.design_system import Colors, bind_theme_change
 
 class ColorCard(CardWidget):
@@ -33,6 +34,11 @@ class ColorCard(CardWidget):
         layout.addWidget(self.prop_label)
         
         self.setToolTip("点击复制 Hex 代码")
+        apply_accessible_metadata(
+            self,
+            f"颜色 {self.hex_code} ({prop:.1f}%)",
+            "点击复制该颜色的 Hex 代码到剪贴板",
+        )
         bind_theme_change(self, self.updateStyle)
 
     def updateStyle(self):

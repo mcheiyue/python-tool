@@ -11,6 +11,7 @@ from core.features.pdf.pdf_merger import PDFMerger
 from core.operation_result import OperationStatus
 from ui.widgets import DragDropListWidget, CancellableProgressWidget
 from ui.threads import WorkerThread, is_busy
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.design_system import Margins, Spacing, apply_log_text_style
 
 class PDFMergeInterface(QWidget):
@@ -51,14 +52,17 @@ class PDFMergeInterface(QWidget):
 
         self.up_btn = ToolButton(FIF.UP, self)
         self.up_btn.setToolTip("上移选中项 (Ctrl+Up)")
+        apply_accessible_metadata(self.up_btn, "上移选中项", "将当前选中的 PDF 文件向上移动一位 (Ctrl+Up)")
         self.up_btn.clicked.connect(self.move_up)
         
         self.down_btn = ToolButton(FIF.DOWN, self)
         self.down_btn.setToolTip("下移选中项 (Ctrl+Down)")
+        apply_accessible_metadata(self.down_btn, "下移选中项", "将当前选中的 PDF 文件向下移动一位 (Ctrl+Down)")
         self.down_btn.clicked.connect(self.move_down)
         
         self.remove_btn = ToolButton(FIF.REMOVE, self)
         self.remove_btn.setToolTip("移除选中项 (Delete)")
+        apply_accessible_metadata(self.remove_btn, "移除选中项", "从待合并列表中移除选中的 PDF 文件 (Delete)")
         self.remove_btn.clicked.connect(self.remove_selected)
 
         self.toolbar_layout.addWidget(self.up_btn)
@@ -76,12 +80,14 @@ class PDFMergeInterface(QWidget):
         self.content_layout.setSpacing(Spacing.MD)
         
         self.list_widget = DragDropListWidget(self, "拖拽 PDF 文件到此处，\n支持拖拽调整顺序")
+        apply_accessible_metadata(self.list_widget, "待合并 PDF 文件列表", self.list_widget.placeholder_text)
         self.list_widget.files_dropped.connect(self.on_files_dropped)
         
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
         self.log_text.setFont(QFont("Consolas", 10))
         apply_log_text_style(self.log_text)
+        apply_accessible_metadata(self.log_text, "合并日志", "显示 PDF 合并的处理日志")
         
         self.content_layout.addWidget(self.list_widget, 6)
         self.content_layout.addWidget(self.log_text, 4)
@@ -93,6 +99,7 @@ class PDFMergeInterface(QWidget):
         self.out_label = BodyLabel("输出文件:", self)
         self.out_edit = LineEdit(self)
         self.out_edit.setPlaceholderText("选择或输入保存路径...")
+        bind_label(self.out_label, self.out_edit, description="指定合并后 PDF 文件的保存路径")
         
         self.browse_btn = PushButton(FIF.FOLDER, "浏览", self)
         self.browse_btn.clicked.connect(self.browse_output)

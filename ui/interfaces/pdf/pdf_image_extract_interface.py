@@ -7,6 +7,7 @@ from qfluentwidgets import (SubtitleLabel, BodyLabel, PrimaryPushButton, PushBut
 
 from core.features.pdf.pdf_image_extractor import PDFImageExtractor
 from core.operation_result import OperationStatus
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.widgets import DragDropListWidget, CancellableProgressWidget
 from ui.threads import WorkerThread, is_busy
 
@@ -33,11 +34,13 @@ class PDFImageExtractInterface(QWidget):
         # 文件列表
         self.content_layout = QHBoxLayout()
         self.list_widget = DragDropListWidget(self)
+        apply_accessible_metadata(self.list_widget, "待提取 PDF 文件列表", self.list_widget.placeholder_text)
         self.list_widget.files_dropped.connect(self.on_files_dropped)
         
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
         self.log_text.setFont(QFont("Consolas", 10))
+        apply_accessible_metadata(self.log_text, "提取日志", "显示 PDF 图片提取的处理日志")
         
         self.content_layout.addWidget(self.list_widget, 6)
         self.content_layout.addWidget(self.log_text, 4)
@@ -53,6 +56,7 @@ class PDFImageExtractInterface(QWidget):
         self.bottom_layout = QHBoxLayout()
         self.out_label = BodyLabel("输出目录:", self)
         self.out_edit = LineEdit(self)
+        bind_label(self.out_label, self.out_edit, description="指定提取图片的保存目录")
         self.browse_btn = PushButton(FIF.FOLDER, "浏览", self)
         self.browse_btn.clicked.connect(self.browse_output)
         

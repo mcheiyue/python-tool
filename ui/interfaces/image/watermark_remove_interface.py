@@ -11,6 +11,7 @@ from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget,
 from core.features.image.gemini_watermark_remover import GeminiWatermarkRemover
 from ui.threads import PoolTask
 from core import task_registry
+from ui.accessibility import apply_accessible_metadata
 from ui.widgets import DragDropListWidget
 
 class WatermarkRemoveInterface(QWidget):
@@ -88,6 +89,7 @@ class WatermarkRemoveInterface(QWidget):
         
         # 文件列表
         self.list_widget = DragDropListWidget(self, "拖拽 Gemini 生成的图片到此处")
+        apply_accessible_metadata(self.list_widget, "待去水印图片列表", self.list_widget.placeholder_text)
         self.list_widget.files_dropped.connect(self.on_files_dropped)
         self.list_widget.itemClicked.connect(self.on_item_clicked)
         
@@ -96,6 +98,7 @@ class WatermarkRemoveInterface(QWidget):
         self.log_text.setReadOnly(True)
         self.log_text.setFont(QFont("Consolas", 9))
         self.log_text.setMaximumHeight(150)
+        apply_accessible_metadata(self.log_text, "处理日志", "显示图片去水印的处理日志")
         
         # 按钮区域
         self.btn_layout = QHBoxLayout()

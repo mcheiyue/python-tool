@@ -4,6 +4,8 @@ from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QFont
 from PyQt6.QtCore import pyqtSignal, Qt
 from qfluentwidgets import CardWidget, IconWidget, BodyLabel, FluentIcon as FIF
 
+from ui.accessibility import apply_accessible_metadata
+
 class DropImageWidget(CardWidget):
     image_dropped = pyqtSignal(str)
 
@@ -24,6 +26,7 @@ class DropImageWidget(CardWidget):
         layout.addWidget(self.icon, 0, Qt.AlignmentFlag.AlignCenter)
         layout.addSpacing(10)
         layout.addWidget(self.label, 0, Qt.AlignmentFlag.AlignCenter)
+        apply_accessible_metadata(self, "图片拖拽上传区域", self.label.text())
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:

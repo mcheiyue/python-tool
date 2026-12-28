@@ -10,6 +10,7 @@ from app.container import AppContainer
 from ui.widgets import DragDropListWidget
 from ui.widgets.enhanced_progress import EnhancedProgressBar
 from ui.threads import WorkerThread
+from ui.accessibility import apply_accessible_metadata
 from ui.design_system import Margins, Spacing, apply_log_text_style
 
 
@@ -67,12 +68,18 @@ class OfficeConvertInterface(QWidget):
         self.content_layout.setSpacing(Spacing.MD)
 
         self.list_widget = DragDropListWidget(self)
+        apply_accessible_metadata(
+            self.list_widget,
+            f"{self.page_title}文件列表" if self.page_title else "待转换文件列表",
+            self.list_widget.placeholder_text,
+        )
         self.list_widget.files_dropped.connect(self.on_files_dropped)
 
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
         self.log_text.setFont(QFont("Consolas", 10))
         apply_log_text_style(self.log_text)
+        apply_accessible_metadata(self.log_text, "转换日志", "显示 Office 文档转换的处理日志")
 
         self.content_layout.addWidget(self.list_widget, 6)
         self.content_layout.addWidget(self.log_text, 4)

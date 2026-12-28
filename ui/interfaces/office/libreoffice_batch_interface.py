@@ -12,6 +12,7 @@ from core.features.office.libreoffice_converter import LibreOfficeFormatConverte
 from app.container import AppContainer
 from ui.widgets import DragDropListWidget
 from ui.widgets.enhanced_progress import EnhancedProgressBar
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.design_system import Colors, Margins, Spacing, bind_theme_change
 from ui.threads import WorkerThread, is_busy
 
@@ -92,6 +93,7 @@ class LibreOfficeBatchInterface(QWidget):
         self.format_combo = ComboBox(self)
         self._populate_format_combo()
         self.format_combo.setCurrentIndex(0)  # 默认 PDF
+        bind_label(self.format_label, self.format_combo, description="选择 LibreOffice 批量转换的目标格式")
         
         self.format_layout.addWidget(self.format_label)
         self.format_layout.addWidget(self.format_combo)
@@ -117,11 +119,13 @@ class LibreOfficeBatchInterface(QWidget):
         # 列表与日志
         self.content_layout = QHBoxLayout()
         self.list_widget = DragDropListWidget(self)
+        apply_accessible_metadata(self.list_widget, "待转换文档列表", self.list_widget.placeholder_text)
         self.list_widget.files_dropped.connect(self.on_files_dropped)
         
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
         self.log_text.setFont(QFont("Consolas", 10))
+        apply_accessible_metadata(self.log_text, "转换日志", "显示 LibreOffice 批量转换的处理日志")
         
         self.content_layout.addWidget(self.list_widget, 6)
         self.content_layout.addWidget(self.log_text, 4)

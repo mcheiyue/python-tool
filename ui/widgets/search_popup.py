@@ -4,6 +4,7 @@ from PyQt6.QtGui import QColor, QFont, QIcon
 from qfluentwidgets import FluentIcon
 
 from core.utils.fuzzy_search import SearchResult
+from ui.accessibility import apply_accessible_metadata, set_list_item_accessible_text
 from ui.design_system import Colors, bind_theme_change
 
 class SearchResultItem(QWidget):
@@ -27,7 +28,8 @@ class SearchResultItem(QWidget):
         
         layout.addWidget(self.title_label)
         layout.addWidget(self.desc_label)
-        
+
+        apply_accessible_metadata(self, result.name, result.description)
         bind_theme_change(self, self.updateStyle)
 
     def updateStyle(self):
@@ -48,6 +50,7 @@ class SearchResultPopup(QListWidget):
         self.setMouseTracking(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        apply_accessible_metadata(self, "搜索结果列表", "使用方向键选择功能，按回车键打开")
         
         # 样式（绑定主题变更）
         bind_theme_change(self, self.updateStyle)
@@ -95,6 +98,7 @@ class SearchResultPopup(QListWidget):
             item = QListWidgetItem(self)
             # 设置数据
             item.setData(Qt.ItemDataRole.UserRole, res.name)
+            set_list_item_accessible_text(item, res.name, res.description)
             
             # 创建自定义 Widget
             icon = icons.get(res.name)

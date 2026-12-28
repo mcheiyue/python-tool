@@ -3,6 +3,7 @@ from PyQt6.QtWidgets import QListWidget, QAbstractItemView, QListWidgetItem
 from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QFont, QPainter, QColor
 from PyQt6.QtCore import pyqtSignal, Qt
 
+from ui.accessibility import apply_accessible_metadata
 from ui.design_system import Colors, bind_theme_change
 
 class DragDropListWidget(QListWidget):
@@ -17,13 +18,15 @@ class DragDropListWidget(QListWidget):
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.setFont(QFont("Microsoft YaHei UI", 10))
+        apply_accessible_metadata(self, "文件列表", self.placeholder_text)
         
         # 应用初始样式并监听主题变化（销毁时自动断开）
         bind_theme_change(self, self.updateStyleSheet)
 
     def setPlaceholderText(self, text):
         """设置占位文本"""
-        self.placeholder_text = text
+        self.placeholder_text = text or ""
+        self.setAccessibleDescription(self.placeholder_text.strip())
         self.update()
 
     def paintEvent(self, e):

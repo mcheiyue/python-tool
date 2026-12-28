@@ -10,6 +10,7 @@ from core.engines.pdf.ghostscript import GhostscriptCompressor
 from app.container import AppContainer
 from ui.widgets import DragDropListWidget, CancellableProgressWidget
 from ui.threads import WorkerThread, is_busy
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.design_system import Colors, Margins, Spacing, bind_theme_change
 
 class PDFCompressInterface(QWidget):
@@ -58,6 +59,7 @@ class PDFCompressInterface(QWidget):
         self.quality_combo = ComboBox(self)
         self.quality_combo.addItems(['/screen (屏幕 - 最小)', '/ebook (电子书 - 中等)', '/printer (打印 - 较高)', '/prepress (印前 - 最高)', '/default (默认)'])
         self.quality_combo.setCurrentIndex(2) # 默认 printer
+        bind_label(self.quality_label, self.quality_combo, description="选择 Ghostscript PDF 压缩质量预设")
         self.quality_layout.addWidget(self.quality_label)
         self.quality_layout.addWidget(self.quality_combo)
         self.quality_layout.addStretch(1)
@@ -82,11 +84,13 @@ class PDFCompressInterface(QWidget):
         # 列表与日志
         self.content_layout = QHBoxLayout()
         self.list_widget = DragDropListWidget(self)
+        apply_accessible_metadata(self.list_widget, "待压缩 PDF 文件列表", self.list_widget.placeholder_text)
         self.list_widget.files_dropped.connect(self.on_files_dropped)
         
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
         self.log_text.setFont(QFont("Consolas", 10))
+        apply_accessible_metadata(self.log_text, "压缩日志", "显示 PDF 压缩的处理日志")
         
         self.content_layout.addWidget(self.list_widget, 6)
         self.content_layout.addWidget(self.log_text, 4)

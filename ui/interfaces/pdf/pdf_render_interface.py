@@ -10,6 +10,7 @@ from core.features.pdf.pdf_page_renderer import PDFPageRenderer
 from ui.widgets import DragDropListWidget, CancellableProgressWidget
 from ui.threads import WorkerThread, is_busy
 from core.external_tools.manager import ExternalToolManager
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.design_system import Colors
 
 class PDFRenderInterface(QWidget):
@@ -47,6 +48,11 @@ class PDFRenderInterface(QWidget):
         # 增强模式提示 (默认创建 Checkbox，根据状态启用/禁用)
         self.gs_check = QCheckBox("使用增强渲染模式 (Ghostscript)", self)
         self.gs_check.setToolTip("使用 Ghostscript 引擎，支持更精确的色彩还原和文字渲染")
+        apply_accessible_metadata(
+            self.gs_check,
+            "使用增强渲染模式 (Ghostscript)",
+            "使用 Ghostscript 引擎，支持更精确的色彩还原和文字渲染",
+        )
         self.vbox.addWidget(self.gs_check)
         
         self.gs_hint = BodyLabel("提示: 安装或启用 Ghostscript 插件可开启增强模式", self)
@@ -59,11 +65,13 @@ class PDFRenderInterface(QWidget):
         # 内容区域：文件列表 + 日志
         self.content_layout = QHBoxLayout()
         self.list_widget = DragDropListWidget(self)
+        apply_accessible_metadata(self.list_widget, "待渲染 PDF 文件列表", self.list_widget.placeholder_text)
         self.list_widget.files_dropped.connect(self.on_files_dropped)
         
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
         self.log_text.setFont(QFont("Consolas", 10))
+        apply_accessible_metadata(self.log_text, "渲染日志", "显示 PDF 页面渲染的处理日志")
         
         self.content_layout.addWidget(self.list_widget, 6)
         self.content_layout.addWidget(self.log_text, 4)
@@ -79,18 +87,21 @@ class PDFRenderInterface(QWidget):
         for name in PDFPageRenderer.DPI_OPTIONS.keys():
             self.dpi_combo.addItem(name)
         self.dpi_combo.setCurrentIndex(2)  # 默认 300 DPI
+        bind_label(self.dpi_label, self.dpi_combo, description="选择 PDF 页面渲染的 DPI 清晰度")
         
         # 输出格式
         self.format_label = BodyLabel("输出格式:", self)
         self.format_combo = ComboBox(self)
         self.format_combo.addItems(['PNG', 'JPG', 'JPEG', 'WebP'])
         self.format_combo.setCurrentIndex(0)  # 默认 PNG
+        bind_label(self.format_label, self.format_combo, description="选择渲染输出的图片格式")
         
         # 页面范围
         self.range_label = BodyLabel("页面范围:", self)
         self.range_combo = ComboBox(self)
         self.range_combo.addItems(['全部页面', '指定范围'])
         self.range_combo.currentTextChanged.connect(self.on_range_changed)
+        bind_label(self.range_label, self.range_combo, description="选择渲染全部页面或指定页码范围")
         
         self.start_page_spin = SpinBox(self)
         self.start_page_spin.setMinimum(1)
@@ -99,6 +110,7 @@ class PDFRenderInterface(QWidget):
         self.start_page_spin.setPrefix("从第 ")
         self.start_page_spin.setSuffix(" 页")
         self.start_page_spin.setEnabled(False)
+        apply_accessible_metadata(self.start_page_spin, "起始页码", "指定渲染的起始页码")
         
         self.end_page_spin = SpinBox(self)
         self.end_page_spin.setMinimum(1)
@@ -107,6 +119,7 @@ class PDFRenderInterface(QWidget):
         self.end_page_spin.setPrefix("到第 ")
         self.end_page_spin.setSuffix(" 页")
         self.end_page_spin.setEnabled(False)
+        apply_accessible_metadata(self.end_page_spin, "结束页码", "指定渲染的结束页码")
         
         # 添加到网格布局
         self.settings_layout.addWidget(self.dpi_label, 0, 0)
@@ -131,6 +144,7 @@ class PDFRenderInterface(QWidget):
         self.bottom_layout = QHBoxLayout()
         self.out_label = BodyLabel("输出目录:", self)
         self.out_edit = LineEdit(self)
+        bind_label(self.out_label, self.out_edit, description="指定渲染图片的保存目录")
         self.browse_btn = PushButton(FIF.FOLDER, "浏览", self)
         self.browse_btn.clicked.connect(self.browse_output)
         
