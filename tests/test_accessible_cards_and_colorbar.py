@@ -1,5 +1,6 @@
 """Tests for AccessibleClickableCard, card subclasses, ColorInterface browse button, and ColorBar."""
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -106,6 +107,7 @@ class TestAccessibleClickableCard:
             unfocused_img = card.grab().toImage()
             assert not _has_color_pixels(unfocused_img, expected_ring_hex)
 
+            card.activateWindow()
             card.setFocus()
             QApplication.processEvents()
             focused_img = card.grab().toImage()
@@ -128,6 +130,7 @@ class TestFeatureCardAndCategoryHomePage:
             assert card.accessibleName() == "PDF 合并"
             assert "合并多个 PDF 文件" in card.accessibleDescription()
 
+            card.activateWindow()
             card.setFocus()
             QApplication.processEvents()
             assert _has_color_pixels(card.grab().toImage(), Colors.FOCUS_RING_LIGHT)
@@ -239,7 +242,8 @@ class TestDropImageWidget:
         )
         with qtbot.waitSignal(widget.image_dropped, timeout=500) as blocker:
             widget.dropEvent(drop_event)
-        assert blocker.args == [str(img_file)]
+        assert len(blocker.args) == 1
+        assert Path(blocker.args[0]) == img_file
 
 
 class TestColorInterfaceBrowseButton:
@@ -294,6 +298,7 @@ class TestColorBar:
         assert bar.focusPolicy() == Qt.FocusPolicy.StrongFocus
         assert bar.focused_index == -1
 
+        bar.activateWindow()
         bar.setFocus()
         QApplication.processEvents()
         assert bar.focused_index == 0
