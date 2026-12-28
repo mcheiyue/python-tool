@@ -4,6 +4,7 @@ import html2text
 from typing import Optional
 
 from core.external_tools.manager import ExternalToolManager
+from core.utils.subprocess_paths import normalize_subprocess_path
 
 class MarkdownConverter:
     """
@@ -225,13 +226,16 @@ class MarkdownConverter:
             return False
 
         import subprocess
-        # 基础命令: pandoc input.md -o output.html --standalone --metadata title="Title"
+        safe_input_path = normalize_subprocess_path(input_path)
+        safe_output_path = normalize_subprocess_path(output_path)
+        # 基础命令: pandoc -o output.html --standalone --metadata title="Title" -- input.md
         cmd = [
             pandoc_path,
-            input_path,
-            "-o", output_path,
+            "-o", safe_output_path,
             "--standalone", # 生成完整 HTML
-            "--metadata", f"title={os.path.basename(input_path)}"
+            "--metadata", f"title={os.path.basename(safe_input_path)}",
+            "--",
+            safe_input_path,
         ]
 
         try:
@@ -250,15 +254,18 @@ class MarkdownConverter:
             return False
 
         import subprocess
-        # 基础命令: pandoc input.html -o output.md
+        safe_input_path = normalize_subprocess_path(input_path)
+        safe_output_path = normalize_subprocess_path(output_path)
+        # 基础命令: pandoc -f html -t gfm -o output.md --wrap=none -- input.html
         # 可以添加 -f html -t markdown_strict 或 gfm
         cmd = [
             pandoc_path,
-            input_path,
             "-f", "html",
             "-t", "gfm", # GitHub Flavored Markdown
-            "-o", output_path,
-            "--wrap=none" # 不自动换行
+            "-o", safe_output_path,
+            "--wrap=none", # 不自动换行
+            "--",
+            safe_input_path,
         ]
 
         try:

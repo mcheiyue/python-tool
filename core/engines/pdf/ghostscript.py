@@ -1,5 +1,6 @@
 import os
 import subprocess
+from core.utils.subprocess_paths import normalize_subprocess_path
 from .base import BasePdfCompressor
 
 def _decode_stderr(data: bytes) -> str:
@@ -50,16 +51,20 @@ class GhostscriptCompressor(BasePdfCompressor):
                 output_path = os.path.join(output_dir, f"{name_root}_compressed.pdf")
 
                 # 构建 Ghostscript 命令
+                safe_input_path = normalize_subprocess_path(path)
+                safe_output_path = normalize_subprocess_path(output_path)
                 cmd = [
                     gs_path,
+                    "-dSAFER",
                     "-sDEVICE=pdfwrite",
                     "-dCompatibilityLevel=1.4",
                     f"-dPDFSETTINGS={quality}",
                     "-dNOPAUSE",
                     "-dQUIET",
                     "-dBATCH",
-                    f"-sOutputFile={output_path}",
-                    path
+                    f"-sOutputFile={safe_output_path}",
+                    "--",
+                    safe_input_path,
                 ]
 
                 # 执行命令 (Windows 下隐藏控制台窗口，添加超时控制)

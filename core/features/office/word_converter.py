@@ -3,6 +3,10 @@ import shutil
 from typing import Optional
 
 from core.external_tools.manager import ExternalToolManager
+from core.utils.subprocess_paths import (
+    normalize_optional_subprocess_path,
+    normalize_subprocess_path,
+)
 # 注意: core/engines/office/word.py 可能已经有部分功能，这里主要通过 Pandoc 实现双向转换
 
 try:
@@ -174,20 +178,23 @@ class WordConverter:
             return False
             
         import subprocess
-        # 基础命令: pandoc input.docx -o output.md
+        safe_input_path = normalize_subprocess_path(input_path)
+        safe_output_path = normalize_subprocess_path(output_path)
+        # 优化：提取图片到 output_path 同级目录的 media 文件夹
+        media_dir = normalize_subprocess_path(
+            os.path.join(os.path.dirname(safe_output_path), "media")
+        )
+        # 基础命令: pandoc -f docx -t gfm -o output.md --wrap=none --extract-media=... -- input.docx
         cmd = [
             pandoc_path,
-            input_path,
             "-f", "docx",
             "-t", "gfm", # GitHub Flavored Markdown
-            "-o", output_path,
+            "-o", safe_output_path,
             "--wrap=none", # 不自动换行
-            "--extract-media=." # 提取图片到当前目录 (需要处理路径问题，这里暂时简化)
+            f"--extract-media={media_dir}",
+            "--",
+            safe_input_path,
         ]
-        
-        # 优化：提取图片到 output_path 同级目录的 media 文件夹
-        media_dir = os.path.join(os.path.dirname(output_path), "media")
-        cmd[-1] = f"--extract-media={media_dir}"
         
         try:
             subprocess.run(cmd, check=True, capture_output=True)
@@ -211,17 +218,21 @@ class WordConverter:
             return False
             
         import subprocess
-        # 基础命令: pandoc input.md -o output.docx
+        safe_input_path = normalize_subprocess_path(input_path)
+        safe_output_path = normalize_subprocess_path(output_path)
+        safe_reference_doc = normalize_optional_subprocess_path(reference_doc)
+        # 基础命令: pandoc -f markdown -o output.docx -- input.md
         cmd = [
             pandoc_path,
-            input_path,
             "-f", "markdown", # 或 gfm
-            "-o", output_path
+            "-o", safe_output_path,
         ]
         
         # 如果有参考文档 (用于样式)
-        if reference_doc and os.path.exists(reference_doc):
-            cmd.append(f"--reference-doc={reference_doc}")
+        if safe_reference_doc and os.path.exists(safe_reference_doc):
+            cmd.append(f"--reference-doc={safe_reference_doc}")
+
+        cmd.extend(["--", safe_input_path])
         
         try:
             subprocess.run(cmd, check=True, capture_output=True)

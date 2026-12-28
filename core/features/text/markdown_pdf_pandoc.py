@@ -9,6 +9,10 @@ from typing import List, Optional
 
 from core.external_tools.manager import ExternalToolManager
 from core.utils.logger import AppLogger, timed_operation
+from core.utils.subprocess_paths import (
+    normalize_optional_subprocess_path,
+    normalize_subprocess_path,
+)
 
 
 class PandocMarkdownToPdf:
@@ -143,11 +147,14 @@ class PandocMarkdownToPdf:
             log(f"错误: 找不到 PDF 引擎 '{pdf_engine}'。请安装 TeX Live (包含 xelatex) 或 wkhtmltopdf，或者在设置中选择已安装的引擎。")
             return False
         
-        # 构建命令
+        safe_input_path = normalize_subprocess_path(input_path)
+        safe_output_path = normalize_subprocess_path(output_path)
+        safe_template = normalize_optional_subprocess_path(template)
+
+        # 构建命令（所有选项前置，'--' 后仅放位置输入路径）
         cmd = [
             pandoc_path,
-            input_path,
-            "-o", output_path,
+            "-o", safe_output_path,
             f"--pdf-engine={pdf_engine}",
             "--standalone",  # 生成完整文档
         ]
@@ -185,12 +192,14 @@ class PandocMarkdownToPdf:
             cmd.extend(["-V", "geometry:margin=1in"])
         
         # 自定义模板
-        if template and os.path.exists(template):
-            cmd.extend(["--template", template])
+        if safe_template and os.path.exists(safe_template):
+            cmd.extend(["--template", safe_template])
         
-        # 元数据
+        # 元数据与位置输入文件
         cmd.extend([
-            "--metadata", f"title={os.path.splitext(os.path.basename(input_path))[0]}"
+            "--metadata", f"title={os.path.splitext(os.path.basename(safe_input_path))[0]}",
+            "--",
+            safe_input_path,
         ])
         
         try:
