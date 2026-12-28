@@ -33,6 +33,8 @@ class UILazyLoader(QWidget):
         self._is_loading = False
         self._real_interface = None
         self._error_message = None
+        self._pending_focus = False
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         
         # 初始化加载界面
         self._init_loading_ui()
@@ -157,8 +159,23 @@ class UILazyLoader(QWidget):
         self._error_message = None
         self._load_target_interface()
 
+    def focus_target(self):
+        """将焦点转移到已加载的真实界面，或先聚焦占位容器并在加载完成后转移。"""
+        if self._is_loaded and self._real_interface is not None:
+            self._pending_focus = False
+            if self._real_interface.focusPolicy() == Qt.FocusPolicy.NoFocus:
+                self._real_interface.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+            self._real_interface.setFocus(Qt.FocusReason.OtherFocusReason)
+        else:
+            self._pending_focus = True
+            if self.focusPolicy() == Qt.FocusPolicy.NoFocus:
+                self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
+
     def _replace_ui(self):
         """将当前布局替换为目标界面的布局"""
+        should_focus = self._pending_focus or self.hasFocus()
+
         # 移除加载组件
         self.loading_ring.deleteLater()
         self.loading_label.deleteLater()
@@ -180,6 +197,14 @@ class UILazyLoader(QWidget):
         # 同步 objectName，确保主题切换等功能正常工作
         if self._real_interface.objectName():
             self.setObjectName(self._real_interface.objectName())
+
+        if should_focus and self._real_interface is not None:
+            self._pending_focus = False
+            if self.isVisible():
+                self._real_interface.show()
+            if self._real_interface.focusPolicy() == Qt.FocusPolicy.NoFocus:
+                self._real_interface.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+            self._real_interface.setFocus(Qt.FocusReason.OtherFocusReason)
         
         # 如果目标界面有特定的方法需要暴露，这里可能需要做代理
         # 目前主要用于显示，基本够用

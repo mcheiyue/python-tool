@@ -8,7 +8,12 @@ from qfluentwidgets import (FluentWindow, NavigationItemPosition,
 
 from core.utils.fuzzy_search import FuzzySearchEngine
 from ui.accessibility import apply_accessible_metadata
-from ui.navigation_extras import NavigationSearchLineEdit, SearchController, refresh_navigation_icons
+from ui.navigation_extras import (
+    NavigationSearchLineEdit,
+    SearchController,
+    focus_interface_widget,
+    refresh_navigation_icons,
+)
 
 from core.utils.lazy_loader import UILazyLoader
 from core.utils.resource_path import get_resource_path
@@ -58,6 +63,20 @@ class MainWindow(FluentWindow):
         if mode == NavigationDisplayMode.EXPAND or mode == NavigationDisplayMode.MENU:
             self.search_box.show()
         else:
+            search_controller = getattr(self, "search_controller", None)
+            if search_controller is not None and search_controller.search_popup.isVisible():
+                search_controller.search_popup.hide()
+            focus_widget = QApplication.focusWidget()
+            search_has_focus = (
+                self.search_box.hasFocus()
+                or (
+                    focus_widget is not None
+                    and isinstance(self.search_box, QWidget)
+                    and self.search_box.isAncestorOf(focus_widget)
+                )
+            )
+            if search_has_focus:
+                focus_interface_widget(self.stackedWidget.currentWidget())
             self.search_box.hide()
 
     def initWindow(self):
