@@ -13,7 +13,7 @@ import sys
 import types
 from types import SimpleNamespace
 
-from PyQt6.QtCore import QEvent, QPoint, Qt
+from PyQt6.QtCore import QCoreApplication, QEvent, QPoint, Qt
 from PyQt6.QtGui import QIcon, QKeyEvent
 from PyQt6.QtWidgets import QApplication, QPushButton, QStackedWidget, QVBoxLayout, QWidget
 from qfluentwidgets import NavigationDisplayMode, Theme, setTheme
@@ -122,6 +122,13 @@ def _send_key(target, key):
     QApplication.processEvents()
 
 
+def _cleanup_widgets(*widgets):
+    for widget in widgets:
+        widget.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QApplication.processEvents()
+
+
 def _activate(mode):
     nav = _NavStub(mode)
     box = _BoxStub()
@@ -165,8 +172,7 @@ def test_search_popup_uses_non_activating_tool_flags_and_visible_focus_style(qap
         assert "outline: none" not in dark_qss
         assert Colors.FOCUS_RING_DARK in dark_qss
     finally:
-        popup.deleteLater()
-        QApplication.processEvents()
+        _cleanup_widgets(popup)
         setTheme(Theme.LIGHT)
         QApplication.processEvents()
 
@@ -191,8 +197,7 @@ def test_search_popup_does_not_steal_focus_and_uses_global_coordinates(qapp):
         assert popup.pos() == expected_pos
     finally:
         host.controller.search_popup.hide()
-        host.deleteLater()
-        QApplication.processEvents()
+        _cleanup_widgets(host)
 
 
 def test_arrow_keys_navigate_results_and_return_activates_current_item(qapp):
@@ -234,8 +239,7 @@ def test_arrow_keys_navigate_results_and_return_activates_current_item(qapp):
         assert host.navigationInterface.panel.collapsed is True
     finally:
         host.controller.search_popup.hide()
-        host.deleteLater()
-        QApplication.processEvents()
+        _cleanup_widgets(host)
 
 
 def test_return_falls_back_to_first_item_when_no_current_item(qapp):
@@ -258,8 +262,7 @@ def test_return_falls_back_to_first_item_when_no_current_item(qapp):
         assert host.switched_to == [pages["PDF 合并"]]
     finally:
         host.controller.search_popup.hide()
-        host.deleteLater()
-        QApplication.processEvents()
+        _cleanup_widgets(host)
 
 
 def test_escape_closes_popup_and_restores_focus_to_search_box(qapp):
@@ -280,8 +283,7 @@ def test_escape_closes_popup_and_restores_focus_to_search_box(qapp):
         assert host.focusWidget() is host.search_box
     finally:
         host.controller.search_popup.hide()
-        host.deleteLater()
-        QApplication.processEvents()
+        _cleanup_widgets(host)
 
 
 def test_focus_out_outside_search_and_popup_hides_popup(qapp):
@@ -308,8 +310,7 @@ def test_focus_out_outside_search_and_popup_hides_popup(qapp):
         assert popup.isVisible() is False
     finally:
         host.controller.search_popup.hide()
-        host.deleteLater()
-        QApplication.processEvents()
+        _cleanup_widgets(host)
 
 
 def test_result_click_transfers_focus_before_panel_collapse(qapp):
@@ -337,8 +338,7 @@ def test_result_click_transfers_focus_before_panel_collapse(qapp):
         assert host.focusWidget() is target_page
     finally:
         host.controller.search_popup.hide()
-        host.deleteLater()
-        QApplication.processEvents()
+        _cleanup_widgets(host)
 
 
 def test_lazy_loader_receives_focus_and_transfers_to_real_interface(qapp, monkeypatch):
@@ -379,8 +379,7 @@ def test_lazy_loader_receives_focus_and_transfers_to_real_interface(qapp, monkey
         assert host.focusWidget() is loader._real_interface
     finally:
         host.controller.search_popup.hide()
-        host.deleteLater()
-        QApplication.processEvents()
+        _cleanup_widgets(host)
 
 
 def test_main_window_display_mode_changed_moves_focus_from_search_box(qapp):
@@ -421,7 +420,5 @@ def test_main_window_display_mode_changed_moves_focus_from_search_box(qapp):
         assert host.focusWidget() is page
     finally:
         popup.hide()
-        popup.deleteLater()
-        host.deleteLater()
-        QApplication.processEvents()
+        _cleanup_widgets(popup, host)
 
