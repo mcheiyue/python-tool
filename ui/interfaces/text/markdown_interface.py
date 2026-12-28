@@ -16,6 +16,7 @@ from qfluentwidgets import (SubtitleLabel, BodyLabel, PrimaryPushButton, TextEdi
                             CaptionLabel, InfoBarPosition)
 
 from core.plugins import PluginManager
+from core.features.text.html_sanitizer import sanitize_markdown_html
 from core.utils.md_normalizer import normalize_markdown
 from core.utils.docx_processor import DocxProcessor
 from ui.threads import WorkerThread
@@ -275,7 +276,9 @@ class MarkdownInterface(QWidget):
             extensions.append('markdown.extensions.codehilite')
         
         try:
-            html_content = markdown.markdown(text, extensions=extensions)
+            html_content = sanitize_markdown_html(
+                markdown.markdown(text, extensions=extensions)
+            )
             
             # 注入数学公式脚本 (通过能力获取)
             math_plugin = self.plugin_manager.get_preferred_plugin("math_render", self.config)
@@ -437,7 +440,9 @@ class MarkdownInterface(QWidget):
                         if hl_plugin:
                             extensions.append('markdown.extensions.codehilite')
                             
-                        html = markdown.markdown(text, extensions=extensions)
+                        html = sanitize_markdown_html(
+                            markdown.markdown(text, extensions=extensions)
+                        )
                         temp_browser.setHtml(f"<html><head>{css}</head><body>{html}</body></html>")
                         temp_browser.print(printer)
                         temp_browser.deleteLater()

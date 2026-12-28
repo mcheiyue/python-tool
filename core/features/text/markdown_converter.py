@@ -1,9 +1,14 @@
+import html
 import os
 import markdown
 import html2text
 from typing import Optional
 
 from core.external_tools.manager import ExternalToolManager
+from core.features.text.html_sanitizer import (
+    sanitize_markdown_html,
+    sanitize_pandoc_html_document,
+)
 from core.utils.subprocess_paths import normalize_subprocess_path
 
 class MarkdownConverter:
@@ -159,7 +164,9 @@ class MarkdownConverter:
                 'markdown.extensions.fenced_code'
             ]
             
-            html_body = markdown.markdown(text, extensions=extensions)
+            html_body = sanitize_markdown_html(
+                markdown.markdown(text, extensions=extensions)
+            )
             
             # 简单的 HTML 模板
             css_style = ""
@@ -177,12 +184,13 @@ class MarkdownConverter:
                 </style>
                 """
                 
+            safe_title = html.escape(os.path.basename(input_path), quote=True)
             full_html = f"""
             <!DOCTYPE html>
             <html>
             <head>
                 <meta charset="utf-8">
-                <title>{os.path.basename(input_path)}</title>
+                <title>{safe_title}</title>
                 {css_style}
             </head>
             <body>
@@ -240,6 +248,11 @@ class MarkdownConverter:
 
         try:
             subprocess.run(cmd, check=True, capture_output=True)
+            with open(safe_output_path, 'r', encoding='utf-8') as f:
+                raw_html = f.read()
+            sanitized_html = sanitize_pandoc_html_document(raw_html)
+            with open(safe_output_path, 'w', encoding='utf-8') as f:
+                f.write(sanitized_html)
             return True
         except subprocess.CalledProcessError as e:
             log(f"Pandoc Error: {e.stderr.decode('utf-8', errors='ignore')}")
