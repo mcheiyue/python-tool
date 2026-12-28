@@ -1,5 +1,5 @@
 import os
-from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QListWidgetItem
+from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog
 from PyQt6.QtGui import QFont
 from PyQt6.QtCore import Qt
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, IconWidget,
@@ -110,29 +110,14 @@ class OfficeConvertInterface(QWidget):
 
     def _get_all_paths(self) -> list:
         """从列表控件获取所有文件路径（单一数据源）"""
-        paths = []
-        for i in range(self.list_widget.count()):
-            item = self.list_widget.item(i)
-            path = item.data(Qt.ItemDataRole.UserRole)
-            if path:
-                paths.append(path)
-        return paths
+        return self.list_widget.get_files()
 
     def add_files(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "选文件", "", self.file_filter)
         if paths: self.on_files_dropped(paths)
 
     def on_files_dropped(self, paths):
-        current_paths = self._get_all_paths()
-        count = 0
-        for p in paths:
-            if p not in current_paths:
-                ext = os.path.splitext(p)[1].lower()
-                if ext in self.allowed_exts:
-                    item = QListWidgetItem(os.path.basename(p))
-                    item.setData(Qt.ItemDataRole.UserRole, p)
-                    self.list_widget.addItem(item)
-                    count += 1
+        count = self.list_widget.add_files(paths, extensions=self.allowed_exts)
         if count > 0:
             total = self.list_widget.count()
             self.tip.setText(f"已选 {total} 个文件")

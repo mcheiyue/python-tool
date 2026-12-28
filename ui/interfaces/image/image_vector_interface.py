@@ -141,20 +141,27 @@ class ImageVectorInterface(QWidget):
         self.del_action.triggered.connect(self.remove_selection)
         self.addAction(self.del_action)
 
-        self.files = []
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(2)
         self._log_bridged.connect(self.log_text.append)
         self._finished_bridged.connect(self.on_one_finished)
 
+    @property
+    def files(self) -> list:
+        return self.list_widget.get_files()
+
+    @files.setter
+    def files(self, paths):
+        self.list_widget.clear()
+        if paths:
+            self.list_widget.add_files(paths)
+
     def remove_selection(self):
         # 从后往前删
         rows = sorted([item.row() for item in self.list_widget.selectedIndexes()], reverse=True)
         for row in rows:
-            if row < len(self.files):
-                self.files.pop(row)
-                self.list_widget.takeItem(row)
-        if not self.files:
+            self.list_widget.takeItem(row)
+        if self.list_widget.count() == 0:
             self.start_btn.setEnabled(False)
 
     def add_files(self):
@@ -162,14 +169,11 @@ class ImageVectorInterface(QWidget):
         if paths: self.on_files_dropped(paths)
 
     def on_files_dropped(self, paths):
-        for p in paths:
-            if p not in self.files:
-                self.files.append(p)
-                self.list_widget.addItem(os.path.basename(p))
-        if self.files: self.start_btn.setEnabled(self.pool.waitForDone(0))
+        self.list_widget.add_files(paths)
+        if self.list_widget.count() > 0:
+            self.start_btn.setEnabled(self.pool.waitForDone(0))
 
     def clear_files(self):
-        self.files = []
         self.list_widget.clear()
         self.log_text.clear()
         self.start_btn.setEnabled(False)
@@ -177,7 +181,8 @@ class ImageVectorInterface(QWidget):
     def start_conversion(self):
         if task_registry.registry.closing or not self.pool.waitForDone(0):
             return
-        if not self.files: return
+        files = self.list_widget.get_files()
+        if not files: return
         self.start_btn.setEnabled(False)
         self.log_text.append("开始转换任务...")
         
@@ -188,12 +193,12 @@ class ImageVectorInterface(QWidget):
             'filter_speckle': self.speckle_slider.value()
         }
 
-        self.total = len(self.files)
+        self.total = len(files)
         self.finished_count = 0
         self.success_count = 0
         self.last_output = None
 
-        for input_path in self.files:
+        for input_path in files:
             output_path = os.path.splitext(input_path)[0] + ".svg"
             task_kwargs = {
                 "on_log": self._log_bridged.emit,

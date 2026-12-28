@@ -122,7 +122,6 @@ class DocToDocxInterface(QWidget):
         
         self.vbox.addLayout(self.bottom_layout)
 
-        self.files = []
         self.converter = AppContainer().doc_to_docx_converter
         self.thread = None
 
@@ -145,20 +144,12 @@ class DocToDocxInterface(QWidget):
         if paths: self.on_files_dropped(paths)
 
     def on_files_dropped(self, paths):
-        count = 0
-        for p in paths:
-            if p not in self.files:
-                ext = os.path.splitext(p)[1].lower()
-                if ext == '.doc':
-                    self.files.append(p)
-                    self.list_widget.addItem(os.path.basename(p))
-                    count += 1
+        count = self.list_widget.add_files(paths, extensions=('.doc',))
         if count > 0:
-            self.tip.setText(f"已选 {len(self.files)} 个文件")
+            self.tip.setText(f"已选 {self.list_widget.count()} 个文件")
             self.start_btn.setEnabled(True)
 
     def clear_files(self):
-        self.files = []
         self.list_widget.clear()
         self.tip.setText("请添加 .doc 文件 (支持拖拽)...")
         self.start_btn.setEnabled(False)
@@ -174,7 +165,8 @@ class DocToDocxInterface(QWidget):
         self.start_btn.setText(f"处理中... ({curr}/{total})")
 
     def start_conversion(self):
-        if not self.files: return
+        files = self.list_widget.get_files()
+        if not files: return
 
         # 确定输出目录
         output_dir = None
@@ -186,7 +178,7 @@ class DocToDocxInterface(QWidget):
 
         # 检查文件冲突 (覆盖前咨询)
         conflicts = []
-        for path in self.files:
+        for path in files:
             abs_path = os.path.abspath(path)
             
             if output_dir:
@@ -222,7 +214,7 @@ class DocToDocxInterface(QWidget):
         self.log_text.clear()
         
         self.thread = WorkerThread(
-            self.converter.convert, self.files, output_dir,
+            self.converter.convert, files, output_dir,
             on_log=self._log_bridged.emit,
             on_progress=self._progress_bridged.emit,
             on_finished=self._finished_bridged.emit,

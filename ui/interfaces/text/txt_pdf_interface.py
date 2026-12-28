@@ -1,6 +1,6 @@
 import os
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, PrimaryPushButton, PushButton,
                             TextEdit, LineEdit, InfoBar, FluentIcon as FIF)
 
@@ -71,7 +71,6 @@ class TxtPdfInterface(QWidget):
         
         self.vbox.addLayout(self.bottom_layout)
 
-        self.files = []
         self.thread = None
         self._log_bridged.connect(self.log_text.append)
         self._progress_bridged.connect(self.update_progress)
@@ -82,13 +81,12 @@ class TxtPdfInterface(QWidget):
         if paths: self.on_files_dropped(paths)
 
     def on_files_dropped(self, paths):
-        for p in paths:
-            if p not in self.files:
-                self.files.append(p)
-                self.list_widget.addItem(os.path.basename(p))
+        self.list_widget.add_files(paths)
         
-        if self.files and not self.out_edit.text():
-            self.out_edit.setText(os.path.dirname(self.files[0]))
+        if self.list_widget.count() > 0 and not self.out_edit.text():
+            first_path = self.list_widget.item(0).data(Qt.ItemDataRole.UserRole)
+            if first_path:
+                self.out_edit.setText(os.path.dirname(first_path))
         self.check_state()
 
     def browse_output(self):
@@ -98,13 +96,12 @@ class TxtPdfInterface(QWidget):
             self.check_state()
 
     def clear_files(self):
-        self.files = []
         self.list_widget.clear()
         self.log_text.clear()
         self.check_state()
 
     def check_state(self):
-        self.start_btn.setEnabled(not is_busy(self) and bool(self.files) and bool(self.out_edit.text()))
+        self.start_btn.setEnabled(not is_busy(self) and self.list_widget.count() > 0 and bool(self.out_edit.text()))
     
     def on_cancel_task(self):
         """处理取消任务请求"""
@@ -114,15 +111,16 @@ class TxtPdfInterface(QWidget):
 
     def start_conversion(self):
         out_dir = self.out_edit.text()
-        if not self.files or not out_dir: return
+        files = self.list_widget.get_files()
+        if not files or not out_dir: return
         
         self.start_btn.setEnabled(False)
         self.log_text.clear()
-        self.progress.start(len(self.files))
+        self.progress.start(len(files))
         self.progress.show()
         
         self.thread = WorkerThread(
-            self.converter.convert, self.files, out_dir,
+            self.converter.convert, files, out_dir,
             on_log=self._log_bridged.emit,
             on_progress=self._progress_bridged.emit,
             on_finished=self._finished_bridged.emit,

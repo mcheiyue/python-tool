@@ -82,7 +82,6 @@ class ImagePdfInterface(QWidget):
         self.bottom_layout.addWidget(self.start_btn)
         self.vbox.addLayout(self.bottom_layout)
 
-        self.files = []
         self.thread = None
         
         # 连接日志信号
@@ -99,20 +98,18 @@ class ImagePdfInterface(QWidget):
         if paths: self.on_files_dropped(paths)
 
     def on_files_dropped(self, paths):
-        for p in paths:
-            if p not in self.files:
-                self.files.append(p)
-                self.list_widget.addItem(os.path.basename(p))
-        if self.files: self.start_btn.setEnabled(True)
+        self.list_widget.add_files(paths)
+        if self.list_widget.count() > 0:
+            self.start_btn.setEnabled(True)
 
     def clear_files(self):
-        self.files = []
         self.list_widget.clear()
         self.log_text.clear()
         self.start_btn.setEnabled(False)
 
     def start_conversion(self):
-        if not self.files: return
+        files = self.list_widget.get_files()
+        if not files: return
         
         merge_mode = self.merge_radio.isChecked()
         
@@ -134,7 +131,7 @@ class ImagePdfInterface(QWidget):
         self.log_text.append("开始转换任务...")
         
         self.thread = WorkerThread(
-            self.converter.convert, self.files, output_path, merge_mode,
+            self.converter.convert, files, output_path, merge_mode,
             on_log=self._log_bridged.emit,
             on_finished=self._finished_bridged.emit,
         )

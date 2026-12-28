@@ -125,7 +125,6 @@ class WatermarkRemoveInterface(QWidget):
         self.vbox.addLayout(self.content_layout)
         
         # 初始化状态
-        self.files = []
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(2)
         
@@ -141,22 +140,20 @@ class WatermarkRemoveInterface(QWidget):
             self.on_files_dropped(paths)
 
     def on_files_dropped(self, paths):
-        for p in paths:
-            if p not in self.files:
-                self.files.append(p)
-                self.list_widget.addItem(os.path.basename(p))
+        self.list_widget.add_files(paths)
         
-        if self.files:
+        if self.list_widget.count() > 0:
             self.start_btn.setEnabled(self.pool.waitForDone(0))
             # 自动选择第一个文件预览
-            if self.list_widget.count() > 0:
-                self.list_widget.setCurrentRow(0)
-                self.update_preview(self.files[0])
+            self.list_widget.setCurrentRow(0)
+            first_path = self.list_widget.item(0).data(Qt.ItemDataRole.UserRole)
+            if first_path:
+                self.update_preview(first_path)
 
     def on_item_clicked(self, item):
-        row = self.list_widget.row(item)
-        if 0 <= row < len(self.files):
-            self.update_preview(self.files[row])
+        path = item.data(Qt.ItemDataRole.UserRole)
+        if path:
+            self.update_preview(path)
 
     def update_preview(self, path):
         # 显示原图
@@ -189,7 +186,6 @@ class WatermarkRemoveInterface(QWidget):
                 self.log_text.append(f"预览失败: {str(e)}")
 
     def clear_files(self):
-        self.files = []
         self.list_widget.clear()
         self.log_text.clear()
         self.start_btn.setEnabled(False)
@@ -199,16 +195,17 @@ class WatermarkRemoveInterface(QWidget):
     def start_processing(self):
         if task_registry.registry.closing or not self.pool.waitForDone(0):
             return
-        if not self.files:
+        files = self.list_widget.get_files()
+        if not files:
             return
             
         self.start_btn.setEnabled(False)
-        self.total_count = len(self.files)
+        self.total_count = len(files)
         self.finished_count = 0
         self.success_count = 0
         self.log_text.append("开始处理任务...")
         
-        for path in self.files:
+        for path in files:
             task_kwargs = {
                 "on_log": self._log_bridged.emit,
                 "on_finished": self._finished_bridged.emit,

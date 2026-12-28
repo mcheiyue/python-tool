@@ -142,7 +142,6 @@ class LibreOfficeBatchInterface(QWidget):
         self.vbox.addLayout(self.bottom_layout)
         
         # 初始化
-        self.files = []
         self.converter = LibreOfficeFormatConverter()
         self.thread = None
         self._status_worker = None
@@ -262,14 +261,7 @@ class LibreOfficeBatchInterface(QWidget):
         # 添加额外的输入格式
         supported_exts.update(['.rtf'])
         
-        count = 0
-        for p in paths:
-            if p not in self.files:
-                ext = os.path.splitext(p)[1].lower()
-                if ext in supported_exts:
-                    self.files.append(p)
-                    self.list_widget.addItem(os.path.basename(p))
-                    count += 1
+        count = self.list_widget.add_files(paths, extensions=supported_exts)
         
         if count > 0:
             self.append_log(f"📁 已添加 {count} 个文件")
@@ -278,14 +270,13 @@ class LibreOfficeBatchInterface(QWidget):
     
     def clear_files(self):
         """清空文件列表"""
-        self.files = []
         self.list_widget.clear()
         self.log_text.clear()
         self.check_state()
     
     def check_state(self):
         """检查状态并更新按钮"""
-        has_files = len(self.files) > 0
+        has_files = self.list_widget.count() > 0
         has_lo = self.lo_tool and self.lo_tool.is_available()
         self.start_btn.setEnabled(not is_busy(self) and has_files and has_lo)
     
@@ -305,7 +296,8 @@ class LibreOfficeBatchInterface(QWidget):
         """开始转换"""
         # UI 状态先在主线程读齐，避免异步回调时控件已被改
         output_format = self._get_selected_format()
-        file_count = len(self.files)
+        files = self.list_widget.get_files()
+        file_count = len(files)
 
         self.start_btn.setEnabled(False)
         self.add_btn.setEnabled(False)
@@ -327,7 +319,7 @@ class LibreOfficeBatchInterface(QWidget):
             self.append_log("")
 
             self.thread = WorkerThread(
-                self.converter.convert_batch, self.files, output_format,
+                self.converter.convert_batch, files, output_format,
                 on_log=self._log_bridged.emit,
                 on_progress=self._progress_bridged.emit,
                 on_finished=self._finished_bridged.emit,

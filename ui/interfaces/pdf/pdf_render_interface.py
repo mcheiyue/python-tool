@@ -1,7 +1,7 @@
 import os
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QGridLayout, QCheckBox
 from PyQt6.QtGui import QFont
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, PrimaryPushButton, PushButton,
                             TextEdit, LineEdit, InfoBar, FluentIcon as FIF,
                             ComboBox, SpinBox)
@@ -153,7 +153,6 @@ class PDFRenderInterface(QWidget):
         self.vbox.addLayout(self.bottom_layout)
 
         # 初始化状态
-        self.files = []
         self.thread = None
         self._log_bridged.connect(self.log_text.append)
         self._finished_bridged.connect(self.on_finished)
@@ -190,14 +189,13 @@ class PDFRenderInterface(QWidget):
 
     def on_files_dropped(self, paths):
         """处理拖放的文件"""
-        for p in paths:
-            if p.lower().endswith('.pdf') and p not in self.files:
-                self.files.append(p)
-                self.list_widget.addItem(os.path.basename(p))
+        self.list_widget.add_files(paths, extensions=('.pdf',))
         
         # 自动设置输出目录
-        if self.files and not self.out_edit.text():
-            self.out_edit.setText(os.path.dirname(self.files[0]))
+        if self.list_widget.count() > 0 and not self.out_edit.text():
+            first_path = self.list_widget.item(0).data(Qt.ItemDataRole.UserRole)
+            if first_path:
+                self.out_edit.setText(os.path.dirname(first_path))
         self.check_state()
 
     def browse_output(self):
@@ -209,14 +207,13 @@ class PDFRenderInterface(QWidget):
 
     def clear_files(self):
         """清空文件列表"""
-        self.files = []
         self.list_widget.clear()
         self.log_text.clear()
         self.check_state()
 
     def check_state(self):
         """检查按钮状态"""
-        self.start_btn.setEnabled(not is_busy(self) and bool(self.files) and bool(self.out_edit.text()))
+        self.start_btn.setEnabled(not is_busy(self) and self.list_widget.count() > 0 and bool(self.out_edit.text()))
     
     def on_cancel_task(self):
         """处理取消任务请求"""
@@ -227,7 +224,8 @@ class PDFRenderInterface(QWidget):
     def start_render(self):
         """开始渲染"""
         out_dir = self.out_edit.text()
-        if not self.files or not out_dir:
+        files = self.list_widget.get_files()
+        if not files or not out_dir:
             return
         
         # 获取设置
@@ -244,14 +242,14 @@ class PDFRenderInterface(QWidget):
         
         self.start_btn.setEnabled(False)
         self.log_text.clear()
-        self.progress.start(len(self.files))
+        self.progress.start(len(files))
         self.progress.show()
         
         # 创建并启动线程
         use_gs = self.gs_check.isChecked() if self.gs_check else False
 
         self.thread = WorkerThread(
-            self.renderer.render_all, self.files, out_dir, dpi, output_format, page_range,
+            self.renderer.render_all, files, out_dir, dpi, output_format, page_range,
             use_ghostscript=use_gs,
             on_log=self._log_bridged.emit,
             on_progress=self._progress_bridged.emit,
