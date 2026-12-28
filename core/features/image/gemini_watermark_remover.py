@@ -73,72 +73,89 @@ class GeminiWatermarkRemover:
             "height": logo_size
         }
         
+    def _has_transparency(self, image: Image.Image) -> bool:
+        """Check whether an image carries transparency data"""
+        bands = image.getbands()
+        return "A" in bands or "a" in bands or "transparency" in image.info
+
     def remove_watermark(self, image_data: np.ndarray, alpha_map: np.ndarray, position: dict) -> np.ndarray:
         """Remove watermark using reverse alpha blending"""
         x = position["x"]
         y = position["y"]
         w = position["width"]
         h = position["height"]
-        
+
+        if w <= 0 or h <= 0:
+            return image_data
+
         # Extract watermark region
         region = image_data[y:y+h, x:x+w].astype(np.float32)
-        
-        # Prepare alpha map (broadcast to match channels if needed)
+
+        # Prepare alpha map (broadcast across RGB channels)
         # alpha_map shape: (h, w), region shape: (h, w, 3) or (h, w, 4)
-        alpha = alpha_map.copy()
-        
-        # Create masks
-        # Skip very small alpha values (noise)
-        mask_threshold = alpha >= ALPHA_THRESHOLD
-        
+        mask_threshold = (alpha_map >= ALPHA_THRESHOLD)[:, :, np.newaxis]
+
         # Limit alpha value to avoid division by near-zero
-        alpha = np.minimum(alpha, MAX_ALPHA)
+        alpha = np.minimum(alpha_map, MAX_ALPHA)[:, :, np.newaxis]
         one_minus_alpha = 1.0 - alpha
-        
-        # Expand dims for broadcasting
-        alpha_expanded = alpha[:, :, np.newaxis]
-        one_minus_alpha_expanded = one_minus_alpha[:, :, np.newaxis]
-        
-        # Process RGB channels only
-        for c in range(3):
-            # Reverse alpha blending formula:
-            # original = (watermarked - alpha * logo) / (1 - alpha)
-            original = (region[:, :, c] - alpha * LOGO_VALUE) / one_minus_alpha
-            
-            # Apply only where alpha >= threshold
-            # Use np.where to update only necessary pixels
-            region[:, :, c] = np.where(
-                mask_threshold,
-                np.clip(original, 0, 255),  # Clip to valid range
-                region[:, :, c]
-            )
-            
+
+        # Vectorized reverse alpha blending across RGB channels only:
+        # original = (watermarked - alpha * logo) / (1 - alpha)
+        rgb = region[:, :, :3]
+        original = (rgb - alpha * LOGO_VALUE) / one_minus_alpha
+        region[:, :, :3] = np.where(
+            mask_threshold,
+            np.clip(original, 0, 255),  # Clip to valid range
+            rgb,
+        )
+
         # Update original image data
         image_data[y:y+h, x:x+w] = region.astype(np.uint8)
-        
+
         return image_data
 
     def process_image_data(self, image: Image.Image) -> Image.Image:
         """Process PIL Image object and return a new Image object (for preview)"""
-        # Convert to RGBA for processing
-        img_rgba = image.convert("RGBA")
-        width, height = img_rgba.size
-        
+        if image.mode in ("RGB", "RGBA"):
+            result = image.copy()
+        else:
+            target_mode = "RGBA" if self._has_transparency(image) else "RGB"
+            result = image.convert(target_mode)
+
+        width, height = result.size
+
         # Detect config
         config = self.detect_watermark_config(width, height)
         position = self.calculate_watermark_position(width, height, config)
-        
-        # Get alpha map
+
+        x = position["x"]
+        y = position["y"]
+        w = position["width"]
+        h = position["height"]
+
+        # Clamp watermark box to image bounds to safely handle small images
+        x1 = max(0, x)
+        y1 = max(0, y)
+        x2 = min(width, x + w)
+        y2 = min(height, y + h)
+        if x1 >= x2 or y1 >= y2:
+            return result
+
+        # Get alpha map and slice to the clamped region
         alpha_map = self.get_alpha_map(config["logoSize"])
-        
-        # Convert to numpy array
-        image_data = np.array(img_rgba)
-        
-        # Remove watermark
-        processed_data = self.remove_watermark(image_data, alpha_map, position)
-        
-        # Convert back to PIL Image
-        return Image.fromarray(processed_data)
+        alpha_slice = alpha_map[y1 - y:y2 - y, x1 - x:x2 - x]
+
+        # Crop only the watermark patch, process in NumPy, and paste back
+        patch = result.crop((x1, y1, x2, y2))
+        patch_data = np.array(patch)
+        processed_patch = self.remove_watermark(
+            patch_data,
+            alpha_slice,
+            {"x": 0, "y": 0, "width": x2 - x1, "height": y2 - y1},
+        )
+        result.paste(Image.fromarray(processed_patch), (x1, y1))
+
+        return result
 
     def process_image(self, input_path: str, output_path: str = None, *, on_log=None, on_finished=None) -> bool:
         """处理图片文件"""
@@ -163,15 +180,9 @@ class GeminiWatermarkRemover:
                     save_kwargs['quality'] = 95
                     save_kwargs['subsampling'] = 0
                 
-                # Convert back to original mode if it wasn't RGBA
-                if img.mode != 'RGBA' and processed_img.mode == 'RGBA':
-                    if img.mode == 'RGB':
-                        # Compose with white background if removing alpha
-                        bg = Image.new('RGB', processed_img.size, (255, 255, 255))
-                        bg.paste(processed_img, mask=processed_img.split()[3])
-                        processed_img = bg
-                    else:
-                        processed_img = processed_img.convert(img.mode)
+                # Convert back to original mode only when processing changed it
+                if processed_img.mode != img.mode:
+                    processed_img = processed_img.convert(img.mode)
                         
                 processed_img.save(output_path, format=img.format, **save_kwargs)
                 
