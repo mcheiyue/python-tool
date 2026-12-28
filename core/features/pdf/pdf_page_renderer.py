@@ -10,6 +10,7 @@ import platform
 from pypdf import PdfReader
 
 from core.external_tools.manager import ExternalToolManager
+from core.utils.subprocess_paths import normalize_subprocess_path
 
 try:
     import pymupdf as fitz
@@ -134,6 +135,9 @@ class PDFPageRenderer:
         if fmt == 'webp':
             real_output = output_path + ".png"
 
+        safe_pdf_path = normalize_subprocess_path(pdf_path)
+        safe_real_output = normalize_subprocess_path(real_output)
+
         # 构建命令
         # -dFirstPage=N -dLastPage=N (GS 页码从 1 开始)
         gs_page = page_num + 1
@@ -147,8 +151,9 @@ class PDFPageRenderer:
             f"-dLastPage={gs_page}",
             f"-sDEVICE={device}",
             f"-r{dpi}",
-            f"-sOutputFile={real_output}",
-            pdf_path
+            f"-sOutputFile={safe_real_output}",
+            "--",
+            safe_pdf_path,
         ]
         
         try:
