@@ -1,4 +1,5 @@
 import os
+from PyQt6 import sip
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QApplication
 from PyQt6.QtGui import QFont
 from PyQt6.QtCore import QSettings # Keep QSettings for backward compatibility if needed, but we prefer ConfigLoader
@@ -116,6 +117,8 @@ class PDFCompressInterface(QWidget):
         self.compressor = GhostscriptCompressor()
         self.thread = None
         self._status_worker = None
+        self._gs_available = False
+        self._status_generation = 0
         self._status_tone = "busy"
         bind_theme_change(self, self._apply_status_icon_theme, apply_now=False)
         
@@ -128,19 +131,30 @@ class PDFCompressInterface(QWidget):
 
     def check_gs_status(self):
         """异步检测 GS 状态：解压/版本探测可达秒级，不能卡住 UI 线程"""
+        self._status_generation += 1
+        generation = self._status_generation
+        self._gs_available = False
+
         if not self.gs_tool:
-             self._set_status_error("内部错误: 未找到组件管理器")
-             return
+            self._set_status_error("内部错误: 未找到组件管理器")
+            self.check_state()
+            return
 
         self._set_status_busy("正在准备 Ghostscript…")
+        self.check_state()
 
-        def _apply(status):
+        def _apply(status, request=generation):
+            if request != self._status_generation or sip.isdeleted(self):
+                return
             if not status or status.get("disabled"):
+                self._gs_available = False
                 self._set_status_error("Ghostscript 组件已禁用 (点击管理启用)", show_btn=True)
             elif status.get("installed"):
+                self._gs_available = True
                 source = "便携版" if status.get("source") == "portable" else "系统版"
                 self._set_status_ready(f"Ghostscript 已就绪 ({source})")
             else:
+                self._gs_available = False
                 self._set_status_error("缺少 Ghostscript 组件 (点击管理安装)", show_btn=True)
             self.check_state()
 
@@ -209,8 +223,7 @@ class PDFCompressInterface(QWidget):
 
     def check_state(self):
         has_files = self.list_widget.count() > 0
-        has_gs = self.gs_tool and self.gs_tool.is_available()
-        self.start_btn.setEnabled(not is_busy(self) and has_files and has_gs)
+        self.start_btn.setEnabled(not is_busy(self) and has_files and self._gs_available)
 
     def append_log(self, text):
         self.log_text.append(text)
@@ -233,11 +246,19 @@ class PDFCompressInterface(QWidget):
         files = self.list_widget.get_files()
         file_count = len(files)
 
+        self._status_generation += 1
+        generation = self._status_generation
         self.start_btn.setEnabled(False)
         self._set_status_busy("正在准备 Ghostscript…")
 
-        def _ready(status):
-            gs_path = (status or {}).get("path")
+        def _ready(status, request=generation):
+            if request != self._status_generation or sip.isdeleted(self):
+                return
+            is_ready = bool(
+                status and status.get("installed") and not status.get("disabled")
+            )
+            self._gs_available = is_ready
+            gs_path = (status or {}).get("path") if is_ready else None
             if not gs_path or not os.path.exists(gs_path):
                 InfoBar.error("错误", "无法找到 Ghostscript 可执行文件", parent=self)
                 self.check_gs_status()  # Re-check
@@ -257,6 +278,11 @@ class PDFCompressInterface(QWidget):
         """界面显示时刷新状态"""
         self.check_gs_status()
         super().showEvent(event)
+
+    def closeEvent(self, event):
+        """关闭时使尚未返回的异步状态回调失效"""
+        self._status_generation += 1
+        super().closeEvent(event)
 
     def on_finished(self, success, fail):
         self.start_btn.setEnabled(True)

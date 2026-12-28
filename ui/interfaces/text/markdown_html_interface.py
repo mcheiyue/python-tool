@@ -1,5 +1,6 @@
 import os
 from functools import partial
+from PyQt6 import sip
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel, 
                            QPushButton, QFileDialog, QCheckBox)
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -22,6 +23,9 @@ class MarkdownHtmlInterface(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.converter = MarkdownConverter()
+        self._pandoc_available = False
+        self._pandoc_status_generation = 0
+        self._status_worker = None
         self.init_ui()
         self.connect_signals()
         
@@ -213,18 +217,46 @@ class MarkdownHtmlInterface(QWidget):
     def on_log(self, msg):
         print(f"[MarkdownHtml] {msg}")
 
+    def closeEvent(self, event):
+        """关闭时使尚未返回的异步状态回调失效"""
+        self._pandoc_status_generation += 1
+        super().closeEvent(event)
+
     def on_tool_status_changed(self, name):
         """工具状态变更"""
         if name == "pandoc":
             self.update_pandoc_ui()
-            
-    def update_pandoc_ui(self):
-        """更新 Pandoc UI 状态"""
-        # 注意: 这里需要确保 converter.is_pandoc_available() 已经是实时检查了
-        is_available = self.converter.is_pandoc_available()
+
+    def _apply_pandoc_status(self, is_available: bool):
+        """应用已解析的 Pandoc 可用状态"""
+        self._pandoc_available = is_available
         self.use_pandoc_check.setEnabled(is_available)
         if not is_available:
             self.use_pandoc_check.setChecked(False)
             self.use_pandoc_check.setText("使用 Pandoc 引擎 (未启用或未安装)")
         else:
             self.use_pandoc_check.setText("使用 Pandoc 引擎 (支持高级排版，需安装 Pandoc)")
+
+    def update_pandoc_ui(self):
+        """异步更新 Pandoc UI 状态，避免阻塞主线程"""
+        self._pandoc_status_generation += 1
+        generation = self._pandoc_status_generation
+        self._pandoc_available = False
+        self.use_pandoc_check.setEnabled(False)
+        self.use_pandoc_check.setChecked(False)
+        self.use_pandoc_check.setText("使用 Pandoc 引擎 (检测中...)")
+
+        pandoc_tool = getattr(self.converter, "pandoc_tool", None)
+        if pandoc_tool is None:
+            self._apply_pandoc_status(False)
+            return
+
+        def _apply(status, request=generation):
+            if request != self._pandoc_status_generation or sip.isdeleted(self):
+                return
+            is_available = bool(
+                status and status.get("installed") and not status.get("disabled")
+            )
+            self._apply_pandoc_status(is_available)
+
+        self._status_worker = pandoc_tool.refresh_status_async(_apply)
