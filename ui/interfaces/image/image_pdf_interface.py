@@ -9,7 +9,7 @@ from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, RadioButton,
 from core.features.pdf.image_to_pdf_converter import ImageToPdfConverter
 from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.widgets import DragDropListWidget
-from ui.threads import WorkerThread
+from ui.threads import WorkerThread, is_busy
 
 class ImagePdfInterface(QWidget):
     # 桥接信号：转换回调在工作线程触发，经此排队回主线程
@@ -57,16 +57,34 @@ class ImagePdfInterface(QWidget):
 
         # 文件列表
         self.content_layout = QHBoxLayout()
-        self.list_widget = DragDropListWidget(self)
+        self.list_widget = DragDropListWidget(self, enable_reorder=True)
         apply_accessible_metadata(self.list_widget, "待转换图片列表", self.list_widget.placeholder_text)
         self.list_widget.files_dropped.connect(self.on_files_dropped)
+        self.list_widget.list_changed.connect(self._update_controls_state)
+
+        self.reorder_toolbar = self.list_widget.reorder_toolbar
+        self.up_btn = self.reorder_toolbar.up_btn
+        self.down_btn = self.reorder_toolbar.down_btn
+        self.remove_btn = self.reorder_toolbar.remove_btn
+
+        self.list_panel_layout = QVBoxLayout()
+        self.list_panel_layout.setContentsMargins(0, 0, 0, 0)
+        self.list_panel_layout.setSpacing(8)
+
+        self.list_header_layout = QHBoxLayout()
+        self.list_header_label = BodyLabel("待转换图片", self)
+        self.list_header_layout.addWidget(self.list_header_label)
+        self.list_header_layout.addStretch(1)
+        self.list_header_layout.addWidget(self.reorder_toolbar)
+        self.list_panel_layout.addLayout(self.list_header_layout)
+        self.list_panel_layout.addWidget(self.list_widget, 1)
         
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
         self.log_text.setFont(QFont("Consolas", 10))
         apply_accessible_metadata(self.log_text, "转换日志", "显示图片转 PDF 的处理日志")
         
-        self.content_layout.addWidget(self.list_widget, 6)
+        self.content_layout.addLayout(self.list_panel_layout, 6)
         self.content_layout.addWidget(self.log_text, 4)
         self.vbox.addLayout(self.content_layout)
 
@@ -93,7 +111,11 @@ class ImagePdfInterface(QWidget):
         self._log_bridged.connect(self.log_text.append)
         self._finished_bridged.connect(self.on_finished)
 
+    def _update_controls_state(self):
+        self.start_btn.setEnabled(not is_busy(self) and self.list_widget.count() > 0)
+
     def add_files(self):
+        if is_busy(self): return
         paths, _ = QFileDialog.getOpenFileNames(
             self, 
             "选择图片", 
@@ -103,16 +125,18 @@ class ImagePdfInterface(QWidget):
         if paths: self.on_files_dropped(paths)
 
     def on_files_dropped(self, paths):
+        if is_busy(self): return
         self.list_widget.add_files(paths)
-        if self.list_widget.count() > 0:
-            self.start_btn.setEnabled(True)
+        self._update_controls_state()
 
     def clear_files(self):
+        if is_busy(self): return
         self.list_widget.clear()
         self.log_text.clear()
-        self.start_btn.setEnabled(False)
+        self._update_controls_state()
 
     def start_conversion(self):
+        if is_busy(self): return
         files = self.list_widget.get_files()
         if not files: return
         
@@ -133,6 +157,14 @@ class ImagePdfInterface(QWidget):
             if not output_path: return
 
         self.start_btn.setEnabled(False)
+        for control in (
+            self.list_widget,
+            self.add_btn,
+            self.clear_btn,
+            self.merge_radio,
+            self.single_radio,
+        ):
+            control.setEnabled(False)
         self.log_text.append("开始转换任务...")
         
         self.thread = WorkerThread(
@@ -144,7 +176,15 @@ class ImagePdfInterface(QWidget):
         self.thread.start()
 
     def on_finished(self, success, msg):
-        self.start_btn.setEnabled(True)
         self.thread = None
+        for control in (
+            self.list_widget,
+            self.add_btn,
+            self.clear_btn,
+            self.merge_radio,
+            self.single_radio,
+        ):
+            control.setEnabled(True)
+        self._update_controls_state()
         if success: InfoBar.success("完成", msg, parent=self)
         else: InfoBar.error("错误", msg, parent=self)
