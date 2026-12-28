@@ -8,7 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from core.features.text.html_sanitizer import sanitize_markdown_html
+from core.features.text.html_sanitizer import (
+    sanitize_markdown_html,
+    sanitize_pandoc_html_document,
+)
 from core.features.text.markdown_converter import MarkdownConverter
 
 
@@ -339,4 +342,204 @@ def test_markdown_interface_preview_and_light_export_sanitize_html(qtbot, tmp_pa
     assert "javascript:" not in export_html
     assert "<h1>预览标题</h1>" in export_html
     assert 'src="images/a.png"' in export_html
+
+
+def test_sanitize_markdown_html_allows_details_and_summary():
+    raw = (
+        '<details open onclick="alert(1)">'
+        '<summary onmouseover="alert(1)">展开详情</summary>'
+        "<p>折叠内容</p>"
+        "</details>"
+    )
+    cleaned = sanitize_markdown_html(raw)
+
+    assert '<details open="">' in cleaned
+    assert "<summary>展开详情</summary>" in cleaned
+    assert "<p>折叠内容</p>" in cleaned
+    assert "onclick" not in cleaned
+    assert "onmouseover" not in cleaned
+
+
+def test_sanitize_markdown_html_task_list_checkbox_only():
+    raw = (
+        '<ul class="task-list">'
+        '<li><label><input type="checkbox" checked="" disabled="" />已完成</label></li>'
+        '<li><input type="CHECKBOX" class="task-list-item-checkbox" onclick="alert(1)" value="v" name="n" />待办</li>'
+        '<li><input type="text" value="secret" /></li>'
+        '<li><input type="password" /></li>'
+        '<li><input type="submit" value="go" /></li>'
+        "<li><input /></li>"
+        "</ul>"
+    )
+    cleaned = sanitize_markdown_html(raw)
+
+    assert '<input type="checkbox" checked="" disabled="">' in cleaned
+    assert '<input type="checkbox" class="task-list-item-checkbox">' in cleaned
+    assert "已完成" in cleaned and "待办" in cleaned
+    assert "onclick" not in cleaned
+    assert 'type="text"' not in cleaned
+    assert 'type="password"' not in cleaned
+    assert 'type="submit"' not in cleaned
+    assert "<input>" not in cleaned
+    assert cleaned.count("<input") == 2
+
+
+def test_sanitize_markdown_html_safe_data_images_only():
+    raw = (
+        '<img src="data:image/png;base64,iVBORw0KGgo=" alt="png">'
+        '<img src="data:image/jpeg;base64,/9j/4AAQ=" alt="jpeg">'
+        '<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="gif">'
+        '<img src="data:image/webp;base64,UklGRh4AAABXRUJQVlA4" alt="webp">'
+        '<img src="DATA:IMAGE/PNG;BASE64,iVBORw0KGgo=" alt="upper-png">'
+        '<img src="data:image/svg+xml;base64,PHN2Zz4=" alt="svg-b64">'
+        '<img src="data:image/svg+xml,<svg onload=alert(1)>" alt="svg-raw">'
+        '<img src="data:text/html;base64,PHNjcmlwdD4=" alt="html-b64">'
+        '<img src="data:image/png,not-base64" alt="raw-png">'
+        '<a href="data:image/png;base64,iVBORw0KGgo=">data-img-link</a>'
+        '<a href="data:text/html,<script>alert(1)</script>">data-html-link</a>'
+        '<a href="da&#9;ta:text/html,boom">obfuscated-data-link</a>'
+    )
+    cleaned = sanitize_markdown_html(raw)
+
+    assert 'src="data:image/png;base64,iVBORw0KGgo="' in cleaned
+    assert 'src="data:image/jpeg;base64,/9j/4AAQ="' in cleaned
+    assert 'src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"' in cleaned
+    assert 'src="data:image/webp;base64,UklGRh4AAABXRUJQVlA4"' in cleaned
+    assert 'src="DATA:IMAGE/PNG;BASE64,iVBORw0KGgo="' in cleaned
+
+    assert "image/svg+xml" not in cleaned
+    assert "data:text/html" not in cleaned
+    assert "data:image/png,not-base64" not in cleaned
+    assert 'href="data:' not in cleaned
+    assert "obfuscated-data-link</a>" in cleaned
+
+
+def test_sanitize_markdown_html_strips_style_attr_and_tag():
+    raw = (
+        '<p style="color:red;background:url(https://evil.example/leak)">保留文字</p>'
+        "<style>body { display: none; }</style>"
+    )
+    cleaned = sanitize_markdown_html(raw)
+
+    assert "style=" not in cleaned
+    assert "<style" not in cleaned
+    assert "display: none" not in cleaned
+    assert "<p>保留文字</p>" in cleaned
+
+
+def test_md_to_html_pandoc_sanitizes_xss_and_preserves_structure(tmp_path, monkeypatch):
+    class _StubPandocTool:
+        def check_installed(self):
+            return True
+
+        def get_path(self):
+            return "/usr/bin/pandoc"
+
+    converter = MarkdownConverter()
+    converter.pandoc_tool = _StubPandocTool()
+
+    src = tmp_path / "pandoc_doc.md"
+    src.write_text("# 标题\n", encoding="utf-8")
+
+    fake_pandoc_html = (
+        "<!DOCTYPE html>\n"
+        '<html xmlns="http://www.w3.org/1999/xhtml" lang="" xml:lang="">\n'
+        "<head>\n"
+        '  <meta charset="utf-8" />\n'
+        '  <meta name="generator" content="pandoc" />\n'
+        '  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />\n'
+        '  <meta http-equiv="refresh" content="0;url=javascript:alert(1)" />\n'
+        '  <title>note<title-marker>"q".md</title>\n'
+        "  <style>\n"
+        "    code{white-space: pre-wrap;}\n"
+        "  </style>\n"
+        '  <script>alert("head-xss")</script>\n'
+        "</head>\n"
+        '<body onload="alert(1)">\n'
+        '<header id="title-block-header">\n'
+        '<h1 class="title">文档标题</h1>\n'
+        "</header>\n"
+        '<script>alert("body-xss")</script>\n'
+        '<iframe src="https://evil.example"></iframe>\n'
+        '<p style="color:red">安全正文</p>\n'
+        "<style>.injected { display: none; }</style>\n"
+        '<img src="images/pic.png" onerror="alert(1)" alt="pic" />\n'
+        '<img src="data:image/png;base64,iVBORw0KGgo=" alt="inline-png" />\n'
+        '<img src="data:image/svg+xml;base64,PHN2Zz4=" alt="svg-xss" />\n'
+        '<a href="javascript:alert(1)">bad-js</a>\n'
+        '<a href="data:image/png;base64,iVBORw0KGgo=">bad-data-link</a>\n'
+        '<details open><summary>折叠标题</summary><p>折叠正文</p></details>\n'
+        '<ul class="task-list">\n'
+        '<li><label><input type="checkbox" checked="" disabled="" />已完成</label></li>\n'
+        '<li><input type="text" value="blocked" /></li>\n'
+        "</ul>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+
+    def _fake_subprocess_run(cmd, check=True, capture_output=True):
+        out_idx = cmd.index("-o") + 1
+        out_path = cmd[out_idx]
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(fake_pandoc_html)
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr("subprocess.run", _fake_subprocess_run)
+
+    events = _run(
+        converter.convert_markdown_to_html,
+        files=[str(src)],
+        output_dir=str(tmp_path),
+        use_pandoc=True,
+    )
+
+    assert events["finished"] == [(1, 0)]
+    out_html = (tmp_path / "pandoc_doc.html").read_text(encoding="utf-8")
+
+    # 保留 Pandoc 完整文档结构与安全 <head> 元素
+    assert "<!DOCTYPE html>" in out_html
+    assert '<meta charset="utf-8" />' in out_html
+    assert '<meta name="generator" content="pandoc" />' in out_html
+    assert "code{white-space: pre-wrap;}" in out_html
+    assert "<title>note&lt;title-marker&gt;&quot;q&quot;.md</title>" in out_html
+    assert '<header id="title-block-header">' in out_html
+    assert '<h1 class="title">文档标题</h1>' in out_html
+
+    # 剥离 <head> 与 <body> 中的所有 XSS 载荷与危险属性
+    assert "<script" not in out_html
+    assert "head-xss" not in out_html
+    assert "body-xss" not in out_html
+    assert "http-equiv" not in out_html
+    assert "onload" not in out_html
+    assert "onerror" not in out_html
+    assert "<iframe" not in out_html
+    assert "javascript:" not in out_html
+    assert "image/svg+xml" not in out_html
+    assert 'href="data:' not in out_html
+    assert 'style="color:red"' not in out_html
+    assert ".injected" not in out_html
+    assert 'type="text"' not in out_html
+
+    # 保留合法 Markdown 元素
+    assert "<p>安全正文</p>" in out_html
+    assert 'src="images/pic.png"' in out_html
+    assert 'src="data:image/png;base64,iVBORw0KGgo="' in out_html
+    assert '<details open="">' in out_html
+    assert "<summary>折叠标题</summary>" in out_html
+    assert '<input type="checkbox" checked="" disabled="">' in out_html
+
+
+def test_sanitize_pandoc_html_document_idempotent_title_and_fragment_fallback():
+    already_escaped = (
+        "<!DOCTYPE html><html><head>"
+        "<title>a&lt;b&gt;&quot;c&quot;.md</title>"
+        "</head><body><p>ok</p></body></html>"
+    )
+    cleaned = sanitize_pandoc_html_document(already_escaped)
+    assert "<title>a&lt;b&gt;&quot;c&quot;.md</title>" in cleaned
+    assert "&amp;lt;" not in cleaned
+
+    fragment = "<script>alert(1)</script><p>frag</p>"
+    assert sanitize_pandoc_html_document(fragment) == "<p>frag</p>"
+
 

@@ -5,7 +5,10 @@ import html2text
 from typing import Optional
 
 from core.external_tools.manager import ExternalToolManager
-from core.features.text.html_sanitizer import sanitize_markdown_html
+from core.features.text.html_sanitizer import (
+    sanitize_markdown_html,
+    sanitize_pandoc_html_document,
+)
 from core.utils.subprocess_paths import normalize_subprocess_path
 
 class MarkdownConverter:
@@ -245,6 +248,11 @@ class MarkdownConverter:
 
         try:
             subprocess.run(cmd, check=True, capture_output=True)
+            with open(output_path, 'r', encoding='utf-8') as f:
+                raw_html = f.read()
+            sanitized_html = sanitize_pandoc_html_document(raw_html)
+            with open(output_path, 'w', encoding='utf-8') as f:
+                f.write(sanitized_html)
             return True
         except subprocess.CalledProcessError as e:
             log(f"Pandoc Error: {e.stderr.decode('utf-8', errors='ignore')}")
