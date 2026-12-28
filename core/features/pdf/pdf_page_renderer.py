@@ -7,6 +7,8 @@ from typing import List, Optional, Tuple
 import subprocess
 import platform
 
+from pypdf import PdfReader
+
 from core.external_tools.manager import ExternalToolManager
 
 try:
@@ -49,23 +51,11 @@ class PDFPageRenderer:
         return self.gs_tool.check_installed() and not self.gs_tool.is_disabled
 
     def _count_pages_with_ghostscript(self, pdf_path: str) -> int:
-        gs_path = self.gs_tool.get_path()
-        if not gs_path:
-            return 0
-        # PostScript 字符串里反斜杠是转义符，Windows 路径必须先加倍，否则 GS 报 ioerror
-        escaped = pdf_path.replace("\\", "\\\\")
-        cmd = [gs_path, "-q", "-dNODISPLAY", "-dNOSAFER", "-c",
-               f"({escaped}) (r) file runpdfbegin pdfpagecount = quit"]
-        startupinfo = None
-        if platform.system() == "Windows":
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        """在 PyMuPDF 不可用时使用 pypdf 统计 PDF 页数，避免通过 Ghostscript -c 执行 PostScript。"""
         try:
-            result = subprocess.run(
-                cmd, capture_output=True, timeout=60, startupinfo=startupinfo
-            )
-            return int((result.stdout or b"").decode("ascii", errors="ignore").strip() or 0)
-        except (OSError, ValueError, subprocess.SubprocessError):
+            with open(pdf_path, "rb") as stream:
+                return len(PdfReader(stream).pages)
+        except Exception:
             return 0
     
     def stop(self):

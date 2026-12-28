@@ -616,6 +616,78 @@ def test_ghostscript_page_count_handles_windows_path(monkeypatch, tmp_path):
     assert renderer._count_pages_with_ghostscript(str(source)) == 4
 
 
+def test_page_count_fallback_handles_special_chars_without_subprocess(monkeypatch, tmp_path):
+    import os
+    from core.features.pdf import pdf_page_renderer
+
+    def fail_if_subprocess_run(*args, **kwargs):
+        cmd = args[0] if args else kwargs.get("args", [])
+        assert "-dNOSAFER" not in cmd
+        raise AssertionError("page counting must not invoke subprocess.run")
+
+    monkeypatch.setattr(pdf_page_renderer.subprocess, "run", fail_if_subprocess_run)
+
+    renderer = pdf_page_renderer.PDFPageRenderer()
+
+    sub = tmp_path / "dir (1)"
+    sub.mkdir()
+    tricky_pdf = sub / "doc) pop (99999) (.pdf"
+    _make_pdf(tricky_pdf, 3)
+    assert renderer._count_pages_with_ghostscript(str(tricky_pdf)) == 3
+
+    if os.name != "nt":
+        backslash_pdf = tmp_path / r"bad\name) (1).pdf"
+        _make_pdf(backslash_pdf, 2)
+        assert renderer._count_pages_with_ghostscript(str(backslash_pdf)) == 2
+
+    injected_dummy = tmp_path / "doc) pop (99999) print flush quit (.pdf"
+    injected_dummy.write_bytes(b"not a valid pdf")
+    assert renderer._count_pages_with_ghostscript(str(injected_dummy)) == 0
+
+    missing_win_path = r"C:\nonexistent\doc) pop (99999) (.pdf"
+    assert renderer._count_pages_with_ghostscript(missing_win_path) == 0
+
+
+def test_page_count_fallback_returns_zero_for_encrypted_and_invalid_pdf(monkeypatch, tmp_path):
+    from core.features.pdf import pdf_page_renderer
+
+    monkeypatch.setattr(
+        pdf_page_renderer.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("page counting must not invoke subprocess.run")
+        ),
+    )
+
+    encrypted = tmp_path / "encrypted.pdf"
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    writer.encrypt("secret")
+    with encrypted.open("wb") as stream:
+        writer.write(stream)
+
+    corrupt = tmp_path / "corrupt.pdf"
+    corrupt.write_bytes(b"%PDF-1.4\ncorrupted")
+
+    renderer = pdf_page_renderer.PDFPageRenderer()
+    assert renderer._count_pages_with_ghostscript(str(encrypted)) == 0
+    assert renderer._count_pages_with_ghostscript(str(corrupt)) == 0
+
+    monkeypatch.setattr(pdf_page_renderer, "PYMUPDF_AVAILABLE", False)
+    monkeypatch.setattr(pdf_page_renderer, "fitz", None)
+    monkeypatch.setattr(renderer, "is_gs_available", lambda: True)
+
+    result = {}
+    renderer.render_all(
+        [str(encrypted), str(corrupt)],
+        str(tmp_path / "out"),
+        dpi=72,
+        use_ghostscript=True,
+        on_finished=lambda ok, fail: result.update(ok=ok, fail=fail),
+    )
+    assert result == {"ok": 0, "fail": 2}
+
+
 def test_cli_pdf_render_auto_falls_back_when_pymupdf_missing(monkeypatch, tmp_path):
     from core.features.pdf import pdf_page_renderer
 
