@@ -110,8 +110,8 @@ def test_uses_cached_libs_dir_without_install(tool_env, monkeypatch):
 
 
 def _write_manifest(tmp_path, tool_name, sha256):
-    plugins = tmp_path / "plugins"
-    plugins.mkdir(exist_ok=True)
+    plugins = tmp_path / "_no_internal" / "plugins"
+    plugins.mkdir(parents=True, exist_ok=True)
     (plugins / "manifest.json").write_text(
         json.dumps({tool_name: {"url": "https://example.invalid/x.zip", "sha256": sha256}}),
         encoding="utf-8",
@@ -435,11 +435,15 @@ def pandoc_env(tmp_path, monkeypatch):
 
 def test_discovers_from_preplaced_zip(pandoc_env):
     """plugins/<tool>.zip（预置官方包）走真 extract_zip，命中 portable。"""
+    import hashlib
+
     tool, tmp_path = pandoc_env
     plugins = tmp_path / "plugins"
     plugins.mkdir()
-    with zipfile.ZipFile(plugins / "pandoc.zip", "w") as zf:
+    zip_path = plugins / "pandoc.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
         zf.writestr("pandoc/pandoc.exe", b"official-binary")
+    _write_manifest(tmp_path, "pandoc", hashlib.sha256(zip_path.read_bytes()).hexdigest())
 
     assert tool.check_installed() is True
     assert tool.get_source() == "portable"
@@ -484,9 +488,14 @@ class TestToolInstallWorker:
         from core.external_tools.base import _ToolInstallWorker
         from core.tools.package_store import PackageStore
 
+        import hashlib
+
         tool, root = pandoc_env
         (root / "plugins").mkdir()
-        _make_preplaced_zip(root / "plugins" / "pandoc.zip", {"pandoc/pandoc.exe": b"installed executable"})
+        zip_path = _make_preplaced_zip(
+            root / "plugins" / "pandoc.zip", {"pandoc/pandoc.exe": b"installed executable"}
+        )
+        _write_manifest(root, "pandoc", hashlib.sha256(zip_path.read_bytes()).hexdigest())
         config = _FakeConfig()
         config.set("app.plugin_mode", "persistent" if persistent else "temporary")
         monkeypatch.setattr("config.loader.ConfigLoader", lambda: config)

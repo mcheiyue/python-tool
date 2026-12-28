@@ -63,7 +63,10 @@ def test_http_error_not_retried(tmp_path):
     resp = _FakeResponse(b"not found", status=404)
     dl = Downloader(fetch=_fetcher(resp))
     with pytest.raises(DownloadError, match="HTTP 404"):
-        dl.download("https://example.invalid/x.zip", str(tmp_path / "x.zip"))
+        dl.download(
+            "https://example.invalid/x.zip", str(tmp_path / "x.zip"),
+            expected_sha256=GOOD_SHA,
+        )
     assert not (tmp_path / "x.zip.part").exists()
 
 
@@ -76,8 +79,11 @@ def test_network_error_retries_then_fails(tmp_path):
 
     dl = Downloader(fetch=flaky, chunk_size=1024)
     with pytest.raises(DownloadError, match="无法连接"):
-        dl.download("https://example.invalid/x.zip", str(tmp_path / "x.zip"),
-                    retries=1)
+        dl.download(
+            "https://example.invalid/x.zip", str(tmp_path / "x.zip"),
+            expected_sha256=GOOD_SHA,
+            retries=1,
+        )
     assert len(calls) == 2  # 初次 + 1 次重试
     assert not (tmp_path / "x.zip.part").exists()
 
@@ -109,4 +115,52 @@ def test_http_error_from_urlopen_raises_http_error(tmp_path):
 
     dl = Downloader(fetch=raising)
     with pytest.raises(DownloadError, match="HTTP 403"):
-        dl.download("https://example.invalid/x.zip", str(tmp_path / "x.zip"))
+        dl.download(
+            "https://example.invalid/x.zip", str(tmp_path / "x.zip"),
+            expected_sha256=GOOD_SHA,
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_hash",
+    [None, "", "   ", "not-a-sha256", "a" * 63, "a" * 65, "g" * 64, 12345],
+)
+def test_missing_or_malformed_sha256_fails_closed_before_fetch(tmp_path, bad_hash):
+    called = []
+
+    def unexpected_fetch(url, timeout):
+        called.append(url)
+        return _FakeResponse(DATA)
+
+    dl = Downloader(fetch=unexpected_fetch)
+    dest = tmp_path / "tool.zip"
+    with pytest.raises(DownloadError, match="sha256") as exc_info:
+        dl.download(
+            "https://example.invalid/tool.zip", str(dest),
+            expected_sha256=bad_hash,
+            retries=2,
+        )
+    assert exc_info.value.retryable is False
+    assert called == []
+    assert not dest.exists()
+    assert not (tmp_path / "tool.zip.part").exists()
+
+
+@pytest.mark.parametrize("bad_hash", [None, "", "not-a-sha256"])
+def test_download_once_also_rejects_missing_or_malformed_sha256(tmp_path, bad_hash):
+    called = []
+
+    def unexpected_fetch(url, timeout):
+        called.append(url)
+        return _FakeResponse(DATA)
+
+    dl = Downloader(fetch=unexpected_fetch)
+    part = tmp_path / "tool.zip.part"
+    with pytest.raises(DownloadError, match="sha256") as exc_info:
+        dl._download_once(
+            "https://example.invalid/tool.zip", str(part),
+            bad_hash, None, None, 10,
+        )
+    assert exc_info.value.retryable is False
+    assert called == []
+    assert not part.exists()

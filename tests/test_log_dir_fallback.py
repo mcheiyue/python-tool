@@ -165,3 +165,190 @@ def test_logger_uses_user_directory_when_primary_resolution_fails(monkeypatch, t
         handler.handle(logging.LogRecord("audit", logging.INFO, "", 0, "kept", (), None))
 
     assert (tmp_path / "OfficeToolkit" / "logs" / "fallback.log").read_text(encoding="utf-8").strip() == "kept"
+
+
+def test_user_data_dir_uses_xdg_or_home_when_localappdata_unset(monkeypatch, tmp_path):
+    """POSIX 下未设置 LOCALAPPDATA 时不得回退到 tempfile.gettempdir()。"""
+    import os
+    import stat
+    import sys
+    import tempfile
+
+    if os.name == "nt":
+        return
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    fake_tmp = tmp_path / "shared_tmp"
+    fake_tmp.mkdir()
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("TMPDIR", str(fake_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+
+    user_dir = resource_path.get_user_data_dir()
+    if sys.platform == "darwin":
+        assert user_dir == fake_home / "Library" / "Application Support" / "OfficeToolkit"
+    else:
+        assert user_dir == fake_home / ".local" / "share" / "OfficeToolkit"
+    assert str(fake_tmp) not in str(user_dir)
+
+    # XDG_DATA_HOME 为绝对路径时生效，为相对路径时忽略
+    if sys.platform != "darwin":
+        xdg_abs = tmp_path / "xdg_data"
+        monkeypatch.setenv("XDG_DATA_HOME", str(xdg_abs))
+        assert resource_path.get_user_data_dir() == xdg_abs / "OfficeToolkit"
+
+        monkeypatch.setenv("XDG_DATA_HOME", "relative/path")
+        assert resource_path.get_user_data_dir() == fake_home / ".local" / "share" / "OfficeToolkit"
+
+    # 只读程序目录回退到用户私有目录，且以 0o700 创建
+    ro_app = tmp_path / "ro_app"
+    ro_app.mkdir()
+    monkeypatch.setattr(resource_path, "get_app_root", lambda: str(ro_app))
+    _deny_writes_under(monkeypatch, ro_app)
+
+    data_root = resource_path.get_data_root()
+    assert data_root == user_dir
+    assert stat.S_IMODE(os.lstat(data_root).st_mode) == 0o700
+
+
+def test_data_root_and_log_dir_reject_symlink_and_world_writable_dirs(monkeypatch, tmp_path):
+    """POSIX 下拒绝符号链接和 0o777/0o775 目录，回退到 0o700 私有临时子目录而非共享 tmp 根目录。"""
+    import os
+    import stat
+    import tempfile
+
+    if os.name == "nt":
+        return
+
+    ro_app = tmp_path / "ro_app"
+    ro_app.mkdir()
+    monkeypatch.setattr(resource_path, "get_app_root", lambda: str(ro_app))
+    _deny_writes_under(monkeypatch, ro_app)
+    monkeypatch.setattr(resource_path, "_PRIVATE_DATA_FALLBACK", None)
+    monkeypatch.setattr(resource_path, "_PRIVATE_LOG_FALLBACK", None)
+
+    # 1. 预创建 0o777 用户数据目录 -> 必须拒绝
+    unsafe_base = tmp_path / "unsafe_local"
+    unsafe_dir = unsafe_base / "OfficeToolkit"
+    unsafe_dir.mkdir(parents=True)
+    os.chmod(unsafe_dir, 0o777)
+    monkeypatch.setenv("LOCALAPPDATA", str(unsafe_base))
+
+    data_root = resource_path.get_data_root()
+    log_dir = resource_path.get_log_dir()
+    assert data_root != unsafe_dir
+    assert data_root != pathlib.Path(tempfile.gettempdir())
+    assert data_root.name.startswith("OfficeToolkit_")
+    assert stat.S_IMODE(os.lstat(data_root).st_mode) == 0o700
+    assert log_dir != unsafe_dir / "logs"
+    assert log_dir != pathlib.Path(tempfile.gettempdir())
+    assert log_dir.name.startswith("OfficeToolkit_logs_")
+    assert stat.S_IMODE(os.lstat(log_dir).st_mode) == 0o700
+
+    # 2. 预创建符号链接用户数据目录 -> 必须拒绝
+    monkeypatch.setattr(resource_path, "_PRIVATE_DATA_FALLBACK", None)
+    monkeypatch.setattr(resource_path, "_PRIVATE_LOG_FALLBACK", None)
+    symlink_base = tmp_path / "symlink_local"
+    symlink_base.mkdir()
+    real_target = tmp_path / "real_target"
+    real_target.mkdir()
+    os.symlink(real_target, symlink_base / "OfficeToolkit")
+    monkeypatch.setenv("LOCALAPPDATA", str(symlink_base))
+
+    data_root_2 = resource_path.get_data_root()
+    log_dir_2 = resource_path.get_log_dir()
+    assert data_root_2 != symlink_base / "OfficeToolkit"
+    assert data_root_2 != real_target
+    assert data_root_2 != pathlib.Path(tempfile.gettempdir())
+    assert stat.S_IMODE(os.lstat(data_root_2).st_mode) == 0o700
+    assert log_dir_2 != symlink_base / "OfficeToolkit" / "logs"
+    assert log_dir_2 != pathlib.Path(tempfile.gettempdir())
+
+
+def test_planted_tmpdir_binary_not_executed_when_localappdata_unset(monkeypatch, tmp_path):
+    """在 TMPDIR/OfficeToolkit/libs/ghostscript 植入可执行文件时，绝不会被发现或执行。"""
+    import os
+    import tempfile
+    from core.external_tools.ghostscript_tool import GhostscriptTool
+
+    if os.name == "nt":
+        return
+
+    ro_app = tmp_path / "ro_app"
+    ro_app.mkdir()
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    shared_tmp = tmp_path / "shared_tmp"
+    planted_dir = shared_tmp / "OfficeToolkit" / "libs" / "ghostscript"
+    planted_dir.mkdir(parents=True)
+    marker = tmp_path / "pwned.txt"
+    planted_gs = planted_dir / "gs"
+    planted_gs.write_text(f"#!/bin/sh\necho PWNED > {marker}\necho 10.0.0\n", encoding="utf-8")
+    os.chmod(planted_gs, 0o755)
+
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("TMPDIR", str(shared_tmp))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    monkeypatch.setattr(resource_path, "get_app_root", lambda: str(ro_app))
+    monkeypatch.setattr(
+        resource_path, "get_resource_path", lambda rel: str(ro_app / rel)
+    )
+    monkeypatch.setattr("core.external_tools.base.shutil.which", lambda name: None)
+    _deny_writes_under(monkeypatch, ro_app)
+
+    tool = GhostscriptTool()
+    tool.clear_cache()
+    assert tool.check_installed() is False
+    assert tool.get_path() is None
+    assert not marker.exists()
+    assert str(shared_tmp) not in str(resource_path.get_data_root())
+
+
+def test_foreign_owned_directory_rejected_on_posix(monkeypatch, tmp_path):
+    """POSIX 下归属其他用户的目录必须被拒绝。"""
+    import os
+
+    if os.name == "nt":
+        return
+
+    foreign_dir = tmp_path / "foreign"
+    foreign_dir.mkdir()
+    os.chmod(foreign_dir, 0o700)
+    monkeypatch.setattr(os, "geteuid", lambda: os.lstat(foreign_dir).st_uid + 1)
+
+    assert resource_path._is_writable(foreign_dir, private=True) is False
+
+
+def test_data_root_raises_permission_error_and_log_dir_does_not_crash_when_mkdtemp_fails(
+    monkeypatch, tmp_path
+):
+    """当所有持久化与私有临时目录都不可用时，get_data_root 显式抛 PermissionError，get_log_dir 不崩。"""
+    import tempfile
+    import pytest
+
+    ro_app = tmp_path / "ro_app"
+    ro_app.mkdir()
+    ro_user = tmp_path / "ro_user"
+    ro_user.mkdir()
+    monkeypatch.setattr(resource_path, "get_app_root", lambda: str(ro_app))
+    monkeypatch.setenv("LOCALAPPDATA", str(ro_user))
+    monkeypatch.setattr(resource_path, "_PRIVATE_DATA_FALLBACK", None)
+    monkeypatch.setattr(resource_path, "_PRIVATE_LOG_FALLBACK", None)
+    monkeypatch.setattr(resource_path, "_is_writable", lambda *a, **kw: False)
+    monkeypatch.setattr(
+        tempfile,
+        "mkdtemp",
+        lambda *a, **kw: (_ for _ in ()).throw(PermissionError("tmp denied")),
+    )
+
+    with pytest.raises(PermissionError):
+        resource_path.get_data_root()
+
+    # get_log_dir 不得抛异常，且不得返回裸 tempfile.gettempdir()
+    log_dir = resource_path.get_log_dir()
+    assert log_dir != pathlib.Path(tempfile.gettempdir())
