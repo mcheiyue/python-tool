@@ -8,6 +8,7 @@
 import os
 import atexit
 import shutil
+import threading
 import zipfile
 import tempfile
 
@@ -21,20 +22,47 @@ class SecurityError(Exception):
 
 class BundleLoader:
     _instance = None
+    _instance_lock = threading.Lock()
     _temp_dirs = []
 
     def __new__(cls):
         if cls._instance is None:
-            cls._instance = super(BundleLoader, cls).__new__(cls)
-            cls._instance._init()
+            with cls._instance_lock:
+                if cls._instance is None:
+                    instance = super(BundleLoader, cls).__new__(cls)
+                    instance._init()
+                    cls._instance = instance
         return cls._instance
 
     def _init(self):
         """初始化清理机制"""
         self.logger = AppLogger()
+        self._temp_dirs = []
+        self._temp_dirs_lock = threading.Lock()
+        self._publish_locks_guard = threading.Lock()
+        self._publish_locks = {}
         atexit.register(self.cleanup)
         self._clean_stale_temps()
         self.logger.info("BundleLoader 初始化完成")
+
+    def _track_temp_dir(self, path: str):
+        with self._temp_dirs_lock:
+            self._temp_dirs.append(path)
+
+    def _untrack_temp_dir(self, path: str):
+        with self._temp_dirs_lock:
+            try:
+                self._temp_dirs.remove(path)
+            except ValueError:
+                pass
+
+    def _get_publish_lock(self, subdir: str) -> threading.Lock:
+        with self._publish_locks_guard:
+            lock = self._publish_locks.get(subdir)
+            if lock is None:
+                lock = threading.Lock()
+                self._publish_locks[subdir] = lock
+            return lock
 
     def _clean_stale_temps(self):
         """只清理能确认所属进程已经退出的目录，保留活动和无法识别的会话。"""
@@ -76,13 +104,15 @@ class BundleLoader:
 
     def cleanup(self):
         """清理本次会话的临时目录"""
-        for d in self._temp_dirs:
+        with self._temp_dirs_lock:
+            dirs = list(self._temp_dirs)
+            self._temp_dirs.clear()
+        for d in dirs:
             try:
                 if os.path.exists(d):
                     shutil.rmtree(d, ignore_errors=True)
             except Exception:
                 pass
-        self._temp_dirs.clear()
 
     def _validate_member_paths(self, names, target_base):
         """路径审查：所有成员必须落在 target_base 内。"""
@@ -128,7 +158,7 @@ class BundleLoader:
                            or any(character in subdir for character in "/\\:")):
             raise ValueError("持久安装必须提供单个工具目录名")
         staging = tempfile.mkdtemp(prefix=f"session_{os.getpid()}_", dir=self._temp_root())
-        self._temp_dirs.append(staging)
+        self._track_temp_dir(staging)
         try:
             with zipfile.ZipFile(zip_path) as zf:
                 self._safe_extract_zip(zf, staging)
@@ -141,25 +171,29 @@ class BundleLoader:
 
             target_base = os.path.join(base, "libs", subdir)
             previous = None
-            if os.path.exists(target_base):
-                previous = tempfile.mkdtemp(prefix=f"previous_{os.getpid()}_", dir=self._temp_root())
-                self._temp_dirs.append(previous)
-                os.rmdir(previous)
-                os.replace(target_base, previous)
-            try:
-                os.replace(staging, target_base)
-            except OSError:
-                if previous is not None:
-                    os.replace(previous, target_base)
-                raise
+            with self._get_publish_lock(subdir):
+                if os.path.exists(target_base):
+                    previous = tempfile.mkdtemp(prefix=f"previous_{os.getpid()}_", dir=self._temp_root())
+                    self._track_temp_dir(previous)
+                    os.rmdir(previous)
+                    os.replace(target_base, previous)
+                try:
+                    os.replace(staging, target_base)
+                except OSError:
+                    if previous is not None:
+                        os.replace(previous, target_base)
+                        self._untrack_temp_dir(previous)
+                    raise
             if previous is not None:
                 shutil.rmtree(previous, ignore_errors=True)
-            self._temp_dirs.remove(staging)
+                if not os.path.exists(previous):
+                    self._untrack_temp_dir(previous)
+            self._untrack_temp_dir(staging)
             return target_base
         except Exception:
             shutil.rmtree(staging, ignore_errors=True)
             if not os.path.exists(staging):
-                self._temp_dirs.remove(staging)
+                self._untrack_temp_dir(staging)
             raise
 
     @staticmethod

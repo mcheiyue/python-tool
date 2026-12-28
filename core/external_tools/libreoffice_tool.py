@@ -38,8 +38,9 @@ class LibreOfficeTool(ExternalTool):
         发现链：便携目录 → 上游包装配（预置 zip/manifest）→ PATH → 平台固定路径。
         步骤 1-3 在基类 ExternalTool._resolve_executable；步骤 4 为 LO 特有。
         """
-        if self._cache is not None:
-            return self._cache
+        with self._get_lock():
+            if self._cache is not None:
+                return self._cache
 
         result = {
             "found": False,
@@ -71,7 +72,8 @@ class LibreOfficeTool(ExternalTool):
                 version=self.probe_version(path),
             )
 
-        self._cache = result
+        with self._get_lock():
+            self._cache = result
         return result
 
     def _search_system_paths(self):

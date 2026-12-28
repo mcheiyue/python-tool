@@ -37,8 +37,9 @@ class GhostscriptTool(ExternalTool):
         发现链：便携目录 → 上游包装配（预置 zip/manifest）→ PATH → Windows 版本目录扫描。
         步骤 1-3 在基类 ExternalTool._resolve_executable；步骤 4 为 gs 特有。
         """
-        if self._cache is not None:
-            return self._cache
+        with self._get_lock():
+            if self._cache is not None:
+                return self._cache
 
         result = {
             "found": False,
@@ -72,7 +73,8 @@ class GhostscriptTool(ExternalTool):
             if scanned:
                 exe_path, version = scanned
                 result.update(found=True, path=exe_path, source="system", version=version)
-                self._cache = result
+                with self._get_lock():
+                    self._cache = result
                 return result
 
         if path:
@@ -83,7 +85,8 @@ class GhostscriptTool(ExternalTool):
                 version=self.probe_version(path),
             )
 
-        self._cache = result
+        with self._get_lock():
+            self._cache = result
         return result
 
     def _scan_windows_gs(self):
@@ -139,7 +142,7 @@ class GhostscriptTool(ExternalTool):
     def uninstall(self) -> bool:
         """卸载便携版 Ghostscript (删除目录)"""
         # 1. 确保已获取最新状态
-        self._cache = None
+        self.clear_cache()
         if not self.check_installed():
             return False
             
@@ -166,7 +169,7 @@ class GhostscriptTool(ExternalTool):
         try:
             # 5. 删除目录
             shutil.rmtree(install_dir)
-            self._cache = None
+            self.clear_cache()
             return True
         except Exception as e:
             print(f"Ghostscript uninstall failed: {e}")

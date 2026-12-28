@@ -600,3 +600,161 @@ def test_resolver_restarts_for_request_added_after_result(qtbot, tool_env, monke
     finally:
         release.set()
         assert tool._resolver.wait(3000)
+
+
+class TestConcurrentExternalTools:
+    """工具级锁与非阻塞 I/O 并发回归测试。"""
+
+    def test_per_tool_locks_replace_global_resolve_lock(self):
+        import core.external_tools.base as base_mod
+
+        assert not hasattr(base_mod, "_RESOLVE_LOCK")
+        gs = GhostscriptTool()
+        pandoc = PandocTool()
+        lo = LibreOfficeTool()
+        locks = {id(gs._get_lock()), id(pandoc._get_lock()), id(lo._get_lock())}
+        assert len(locks) == 3
+
+    def test_unrelated_tools_probe_version_concurrently(self, qtbot, tmp_path, monkeypatch):
+        """两个独立工具的 refresh_status_async 必须并发执行 probe_version，不得串行阻塞。"""
+        from threading import Barrier
+
+        monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+        monkeypatch.setattr(
+            "core.utils.resource_path.get_resource_path",
+            lambda rel: str(tmp_path / "_no_internal" / rel),
+        )
+        monkeypatch.setattr("core.external_tools.base.shutil.which", lambda name: None)
+        monkeypatch.delenv("GS_LIB", raising=False)
+
+        _make_extracted_gs(tmp_path)
+        pandoc_dir = tmp_path / "libs" / "pandoc"
+        pandoc_dir.mkdir(parents=True)
+        (pandoc_dir / "pandoc.exe").write_bytes(b"fake-pandoc")
+
+        gs = GhostscriptTool()
+        pandoc = PandocTool()
+        gs.clear_cache()
+        pandoc.clear_cache()
+
+        barrier = Barrier(2)
+        probe_delay = 0.2
+
+        def slow_probe(version):
+            def _probe(_path):
+                # 若两个工具被全局锁串行化，Barrier(2) 会直接超时失败
+                barrier.wait(timeout=3)
+                time.sleep(probe_delay)
+                return version
+            return _probe
+
+        monkeypatch.setattr(gs, "probe_version", slow_probe("10.03.1"))
+        monkeypatch.setattr(pandoc, "probe_version", slow_probe("3.12.1"))
+
+        results = {}
+        start = time.monotonic()
+        try:
+            gs.refresh_status_async(lambda status: results.__setitem__("ghostscript", status))
+            pandoc.refresh_status_async(lambda status: results.__setitem__("pandoc", status))
+            qtbot.waitUntil(lambda: len(results) == 2, timeout=4000)
+            elapsed = time.monotonic() - start
+
+            assert results["ghostscript"]["installed"] is True
+            assert results["ghostscript"]["version"] == "10.03.1"
+            assert results["pandoc"]["installed"] is True
+            assert results["pandoc"]["version"] == "3.12.1"
+            # 两个 0.2s 探测并行完成应明显小于串行耗时（0.4s+）
+            assert elapsed < probe_delay * 1.9 + 1.0
+        finally:
+            if getattr(gs, "_resolver", None):
+                assert gs._resolver.wait(3000)
+            if getattr(pandoc, "_resolver", None):
+                assert pandoc._resolver.wait(3000)
+            gs.clear_cache()
+            pandoc.clear_cache()
+            os.environ.pop("GS_LIB", None)
+
+    def test_slow_install_download_does_not_block_other_tool_status_refresh(
+        self, qtbot, tmp_path, monkeypatch
+    ):
+        """一个工具正在慢速下载安装包时，另一个工具的状态刷新必须立即完成。"""
+        import hashlib
+        import io
+        from threading import Event
+        from core.external_tools.base import _ToolInstallWorker
+        from core.tools.downloader import Downloader
+
+        monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+        monkeypatch.setattr(
+            "core.utils.resource_path.get_resource_path",
+            lambda rel: str(tmp_path / "_no_internal" / rel),
+        )
+        monkeypatch.setattr("core.external_tools.base.shutil.which", lambda name: None)
+        monkeypatch.delenv("GS_LIB", raising=False)
+
+        # Ghostscript 已就绪
+        _make_extracted_gs(tmp_path)
+
+        # Pandoc 走 manifest 下载链路
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr("pandoc-3.12.1/pandoc.exe", b"downloaded-pandoc")
+        payload = buf.getvalue()
+        _write_manifest(tmp_path, "pandoc", hashlib.sha256(payload).hexdigest())
+
+        config = _FakeConfig()
+        config.set("app.plugin_mode", "persistent")
+        monkeypatch.setattr("config.loader.ConfigLoader", lambda: config)
+
+        download_started = Event()
+        release_download = Event()
+
+        def blocking_download(self, url, dest_path, expected_sha256=None,
+                              on_progress=None, should_cancel=None, **kwargs):
+            download_started.set()
+            assert release_download.wait(timeout=5), "下载等待释放超时"
+            with open(dest_path, "wb") as fh:
+                fh.write(payload)
+            if on_progress is not None:
+                on_progress(len(payload), len(payload))
+            return dest_path
+
+        monkeypatch.setattr(Downloader, "download", blocking_download)
+
+        pandoc = PandocTool()
+        gs = GhostscriptTool()
+        pandoc.clear_cache()
+        gs.clear_cache()
+        monkeypatch.setattr(pandoc, "probe_version", lambda _p: "3.12.1")
+        monkeypatch.setattr(gs, "probe_version", lambda _p: "10.03.1")
+
+        install_done = []
+        gs_status = []
+        worker = _ToolInstallWorker(pandoc)
+        worker.signals.finished.connect(lambda ok, ver: install_done.append((ok, ver)))
+
+        try:
+            worker.start()
+            assert download_started.wait(timeout=3)
+
+            # Pandoc 仍阻塞在下载中，此时刷新 Ghostscript 状态必须立即完成
+            gs.refresh_status_async(gs_status.append)
+            qtbot.waitUntil(lambda: bool(gs_status), timeout=2000)
+
+            assert not release_download.is_set()
+            assert gs_status[0]["installed"] is True
+            assert gs_status[0]["version"] == "10.03.1"
+
+            # 释放 Pandoc 下载，确认安装正常完成
+            release_download.set()
+            qtbot.waitUntil(lambda: bool(install_done), timeout=3000)
+            assert install_done == [(True, "3.12.1")]
+        finally:
+            release_download.set()
+            assert worker.wait(3000)
+            if getattr(gs, "_resolver", None):
+                assert gs._resolver.wait(3000)
+            pandoc.clear_cache()
+            gs.clear_cache()
+            os.environ.pop("GS_LIB", None)
+
