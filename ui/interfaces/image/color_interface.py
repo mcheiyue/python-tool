@@ -33,6 +33,12 @@ class ColorInterface(QWidget):
 
         # 设置栏
         self.settings_layout = QHBoxLayout()
+        self.browse_btn = PushButton("选择图片", self)
+        self.browse_btn.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.browse_btn.setAccessibleName("选择图片")
+        self.browse_btn.setAccessibleDescription("打开文件对话框选择要提取色调的图片")
+        self.browse_btn.clicked.connect(self.drop_area.open_file_dialog)
+
         self.slider_label = BodyLabel("提取数量: 8")
         self.slider = Slider(Qt.Orientation.Horizontal)
         self.slider.setRange(2, 20)
@@ -41,6 +47,8 @@ class ColorInterface(QWidget):
         bind_label(self.slider_label, self.slider, name="提取数量", description="调整要提取的主色调数量 (2-20)")
         self.slider.valueChanged.connect(lambda v: self.slider_label.setText(f"提取数量: {v}"))
         
+        self.settings_layout.addWidget(self.browse_btn)
+        self.settings_layout.addSpacing(12)
         self.settings_layout.addWidget(self.slider_label)
         self.settings_layout.addWidget(self.slider)
         self.settings_layout.addStretch(1)
@@ -83,6 +91,7 @@ class ColorInterface(QWidget):
     def start_extraction(self, path):
         n_colors = self.slider.value()
         self.drop_area.setEnabled(False)
+        self.browse_btn.setEnabled(False)
         self.clear_results()
         self.export_btn.hide()
 
@@ -110,6 +119,7 @@ class ColorInterface(QWidget):
 
     def on_finished(self, results, error):
         self.drop_area.setEnabled(True)
+        self.browse_btn.setEnabled(True)
         self.clear_results()
         
         if error:

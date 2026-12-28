@@ -1,17 +1,19 @@
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QVBoxLayout, QLabel, QGraphicsDropShadowEffect
-from qfluentwidgets import CardWidget, isDarkTheme, qconfig
+from qfluentwidgets import isDarkTheme
+
+from ui.design_system import bind_theme_change
+from .accessible_card import AccessibleClickableCard
 
 from ui.accessibility import apply_accessible_metadata
 
 
-class FeatureCard(CardWidget):
+class FeatureCard(AccessibleClickableCard):
     """功能卡片组件
     
-    包含图标、标题和描述，支持 hover 悬浮效果
+    包含图标、标题和描述，支持 hover 悬浮效果与键盘聚焦操作
     """
-    clicked = pyqtSignal()
     
     def __init__(self, icon_path: str, title: str, description: str, parent=None):
         super().__init__(parent)
@@ -22,8 +24,11 @@ class FeatureCard(CardWidget):
         self._init_ui()
         self._init_animation()
         
+        desc_hint = f"{self.description_text}，按 Enter 或 Space 打开" if self.description_text else f"打开 {self.title_text}"
+        apply_accessible_metadata(self, self.title_text, desc_hint)
+        
         # 监听主题变化
-        qconfig.themeChanged.connect(self._update_theme)
+        bind_theme_change(self, self._update_theme, apply_now=False)
         
     def _init_ui(self):
         """初始化 UI"""
@@ -114,7 +119,6 @@ class FeatureCard(CardWidget):
                 border-radius: 8px;
             }
         """)
-        apply_accessible_metadata(self, self.title_text, self.description_text)
         
     def _update_theme(self):
         """更新主题：重新加载图标、更新文字颜色和边框样式"""
@@ -185,10 +189,3 @@ class FeatureCard(CardWidget):
         self.shadow.setBlurRadius(15)
         self.shadow.setColor(QColor(0, 0, 0, 60))
         self.shadow.setOffset(0, 2)
-    
-    def mousePressEvent(self, event):
-
-        """鼠标点击事件"""
-        super().mousePressEvent(event)
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit()

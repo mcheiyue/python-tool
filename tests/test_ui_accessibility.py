@@ -332,7 +332,7 @@ def test_custom_interactive_cards_and_drop_zone_expose_accessible_metadata(qapp)
         assert "拖拽图片" in drop_image.accessibleDescription()
 
         assert feature_card.accessibleName() == "PDF 合并"
-        assert feature_card.accessibleDescription() == "将多个 PDF 文件合并为一个"
+        assert "将多个 PDF 文件合并为一个" in feature_card.accessibleDescription()
     finally:
         color_card.deleteLater()
         drop_image.deleteLater()

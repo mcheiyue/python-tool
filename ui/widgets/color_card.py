@@ -1,11 +1,13 @@
 from PyQt6.QtWidgets import QVBoxLayout, QApplication, QLabel
 from PyQt6.QtCore import Qt
-from qfluentwidgets import CardWidget, StrongBodyLabel, BodyLabel, InfoBar
+from qfluentwidgets import StrongBodyLabel, BodyLabel, InfoBar
 
 from ui.accessibility import apply_accessible_metadata
 from ui.design_system import Colors, bind_theme_change
+from .accessible_card import AccessibleClickableCard
 
-class ColorCard(CardWidget):
+
+class ColorCard(AccessibleClickableCard):
     def __init__(self, color_data, parent=None):
         super().__init__(parent)
         self.setFixedSize(160, 180)
@@ -33,12 +35,13 @@ class ColorCard(CardWidget):
         layout.addWidget(self.hex_label)
         layout.addWidget(self.prop_label)
         
-        self.setToolTip("点击复制 Hex 代码")
+        self.setToolTip("点击或按 Enter/Space 复制 Hex 代码")
         apply_accessible_metadata(
             self,
-            f"颜色 {self.hex_code} ({prop:.1f}%)",
-            "点击复制该颜色的 Hex 代码到剪贴板",
+            f"颜色 {self.hex_code}，占比 {prop:.1f}%",
+            f"按 Enter 或 Space 复制 Hex 颜色代码 {self.hex_code}",
         )
+        self.clicked.connect(self.copy_hex)
         bind_theme_change(self, self.updateStyle)
 
     def updateStyle(self):
@@ -61,6 +64,6 @@ class ColorCard(CardWidget):
             f"background-color: {self.hex_code}; border: 1px solid {border}; border-radius: 6px;"
         )
 
-    def mousePressEvent(self, event):
+    def copy_hex(self):
         QApplication.clipboard().setText(self.hex_code)
         InfoBar.success("已复制", f"Hex 代码 {self.hex_code} 已复制到剪贴板", duration=1500, parent=self.window())
