@@ -108,7 +108,6 @@ class PDFCompressInterface(QWidget):
         self.vbox.addLayout(self.bottom_layout)
 
         # 初始化
-        self.files = []
         # 使用新的引擎
         self.compressor = GhostscriptCompressor()
         self.thread = None
@@ -182,24 +181,16 @@ class PDFCompressInterface(QWidget):
         if paths: self.on_files_dropped(paths)
 
     def on_files_dropped(self, paths):
-        count = 0
-        for p in paths:
-            if p not in self.files:
-                ext = os.path.splitext(p)[1].lower()
-                if ext == '.pdf':
-                    self.files.append(p)
-                    self.list_widget.addItem(os.path.basename(p))
-                    count += 1
+        self.list_widget.add_files(paths, extensions=('.pdf',))
         self.check_state()
 
     def clear_files(self):
-        self.files = []
         self.list_widget.clear()
         self.log_text.clear()
         self.check_state()
 
     def check_state(self):
-        has_files = len(self.files) > 0
+        has_files = self.list_widget.count() > 0
         has_gs = self.gs_tool and self.gs_tool.is_available()
         self.start_btn.setEnabled(not is_busy(self) and has_files and has_gs)
 
@@ -221,7 +212,8 @@ class PDFCompressInterface(QWidget):
     def start_compression(self):
         # UI 状态先在主线程读齐，避免异步回调时控件已被改
         quality = self.quality_combo.currentText().split(' ')[0]
-        file_count = len(self.files)
+        files = self.list_widget.get_files()
+        file_count = len(files)
 
         self.start_btn.setEnabled(False)
         self._set_status_busy("正在准备 Ghostscript…")
@@ -237,7 +229,7 @@ class PDFCompressInterface(QWidget):
             self.progress.show()
 
             self.thread = WorkerThread(
-                self.compressor.compress, self.files, quality, gs_path=gs_path
+                self.compressor.compress, files, quality, gs_path=gs_path
             )
             self.thread.start()
 

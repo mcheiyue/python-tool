@@ -144,7 +144,6 @@ class MarkdownPdfBatchInterface(QWidget):
         self.vbox.addLayout(self.bottom_layout)
 
         # 初始化
-        self.files = []
         self.converter = PandocMarkdownToPdf()
         self.thread = None
         self._status_worker = None
@@ -227,18 +226,13 @@ class MarkdownPdfBatchInterface(QWidget):
             self.on_files_dropped(paths)
 
     def on_files_dropped(self, paths):
-        count = 0
-        for p in paths:
-            if p not in self.files:
-                ext = os.path.splitext(p)[1].lower()
-                if ext in ['.md', '.markdown']:
-                    self.files.append(p)
-                    self.list_widget.addItem(os.path.basename(p))
-                    count += 1
+        self.list_widget.add_files(paths, extensions=('.md', '.markdown'))
         
         # 自动设置输出目录
-        if self.files and not self.out_edit.text():
-            self.out_edit.setText(os.path.dirname(self.files[0]))
+        if self.list_widget.count() > 0 and not self.out_edit.text():
+            first_path = self.list_widget.item(0).data(Qt.ItemDataRole.UserRole)
+            if first_path:
+                self.out_edit.setText(os.path.dirname(first_path))
         self.check_state()
 
     def browse_output(self):
@@ -249,13 +243,12 @@ class MarkdownPdfBatchInterface(QWidget):
             self.check_state()
 
     def clear_files(self):
-        self.files = []
         self.list_widget.clear()
         self.log_text.clear()
         self.check_state()
 
     def check_state(self):
-        has_files = len(self.files) > 0
+        has_files = self.list_widget.count() > 0
         has_pandoc = self.pandoc_tool and self.pandoc_tool.is_available()
         has_output = bool(self.out_edit.text())
         # 必须同时满足: 有文件 + Pandoc可用 + 输出路径 + 有PDF引擎
@@ -271,7 +264,8 @@ class MarkdownPdfBatchInterface(QWidget):
 
     def start_conversion(self):
         out_dir = self.out_edit.text()
-        if not self.files or not out_dir:
+        files = self.list_widget.get_files()
+        if not files or not out_dir:
             return
 
         # UI 状态先在主线程读齐，避免异步回调时控件已被改
@@ -296,7 +290,7 @@ class MarkdownPdfBatchInterface(QWidget):
             # 创建并启动线程
             self.thread = WorkerThread(
                 self.converter.convert_batch,
-                files=self.files,
+                files=files,
                 output_dir=out_dir,
                 enable_math=enable_math,
                 enable_highlight=enable_highlight,

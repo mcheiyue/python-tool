@@ -131,7 +131,7 @@ class MarkdownHtmlInterface(QWidget):
             valid_exts = ('.html', '.htm')
             
         # 检查并移除不符合当前模式的文件
-        current_files = self.file_list.get_files()
+        current_files = self.file_list.get_files(existing_only=True)
         invalid_files = [f for f in current_files if not f.lower().endswith(valid_exts)]
         
         if invalid_files:
@@ -139,23 +139,13 @@ class MarkdownHtmlInterface(QWidget):
             self.file_list.clear()
             valid_files = [f for f in current_files if f.lower().endswith(valid_exts)]
             if valid_files:
-                self.file_list.add_files(valid_files)
+                self.file_list.add_files(valid_files, check_exists=True)
             
     def add_dropped_files(self, files: list):
         """处理拖拽添加的文件"""
         is_md_to_html = self.mode_combo.currentIndex() == 0
-        valid_files = []
-        
-        for f in files:
-            if is_md_to_html:
-                if f.lower().endswith(('.md', '.markdown')):
-                    valid_files.append(f)
-            else:
-                if f.lower().endswith(('.html', '.htm')):
-                    valid_files.append(f)
-                    
-        if valid_files:
-            self.file_list.add_files(valid_files)
+        valid_exts = ('.md', '.markdown') if is_md_to_html else ('.html', '.htm')
+        self.file_list.add_files(files, extensions=valid_exts, check_exists=True)
             
     def add_files(self):
         is_md_to_html = self.mode_combo.currentIndex() == 0
@@ -169,10 +159,10 @@ class MarkdownHtmlInterface(QWidget):
             )
             
         if files:
-            self.file_list.add_files(files)
+            self.file_list.add_files(files, check_exists=True)
             
     def start_convert(self):
-        files = self.file_list.get_files()
+        files = self.file_list.get_files(existing_only=True)
         if not files:
             self.status_label.setText("请先添加文件")
             return

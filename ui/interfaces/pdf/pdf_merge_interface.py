@@ -1,6 +1,6 @@
 import os
 import subprocess
-from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QListWidgetItem
+from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog
 from PyQt6.QtGui import QFont, QAction, QKeySequence
 from PyQt6.QtCore import QTimer, Qt, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, PrimaryPushButton, PushButton,
@@ -163,24 +163,11 @@ class PDFMergeInterface(QWidget):
 
     def _get_all_paths(self) -> list:
         """从列表控件获取所有文件路径"""
-        paths = []
-        for i in range(self.list_widget.count()):
-            item = self.list_widget.item(i)
-            path = item.data(Qt.ItemDataRole.UserRole)
-            if path:
-                paths.append(path)
-        return paths
+        return self.list_widget.get_files()
 
     def on_files_dropped(self, paths):
         if is_busy(self): return
-        current_paths = self._get_all_paths()
-        for p in paths:
-            if p not in current_paths:
-                ext = os.path.splitext(p)[1].lower()
-                if ext == '.pdf':
-                    item = QListWidgetItem(os.path.basename(p))
-                    item.setData(Qt.ItemDataRole.UserRole, p)
-                    self.list_widget.addItem(item)
+        self.list_widget.add_files(paths, extensions=('.pdf',))
         self.check_state()
 
     def clear_files(self):

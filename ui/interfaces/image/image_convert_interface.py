@@ -1,7 +1,7 @@
 import os
 import subprocess
 from concurrent.futures import CancelledError
-from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFileDialog, QListWidgetItem
+from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFileDialog
 from PyQt6.QtGui import QFont, QAction, QKeySequence
 from PyQt6.QtCore import Qt, QTimer, QThreadPool, QRunnable, QObject, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, ComboBox, Slider,
@@ -196,13 +196,7 @@ class ImageConvertInterface(QWidget):
 
     def _get_all_paths(self) -> list:
         """从列表控件获取所有文件路径"""
-        paths = []
-        for i in range(self.list_widget.count()):
-            item = self.list_widget.item(i)
-            path = item.data(Qt.ItemDataRole.UserRole)
-            if path:
-                paths.append(path)
-        return paths
+        return self.list_widget.get_files()
 
     def remove_selection(self):
         # 从后往前删
@@ -217,12 +211,7 @@ class ImageConvertInterface(QWidget):
         if paths: self.on_files_dropped(paths)
 
     def on_files_dropped(self, paths):
-        current_paths = self._get_all_paths()
-        for p in paths:
-            if p not in current_paths:
-                item = QListWidgetItem(os.path.basename(p))
-                item.setData(Qt.ItemDataRole.UserRole, p)
-                self.list_widget.addItem(item)
+        self.list_widget.add_files(paths)
         if self.list_widget.count() > 0:
             self.start_btn.setEnabled(self.thread_pool.waitForDone(0))
 

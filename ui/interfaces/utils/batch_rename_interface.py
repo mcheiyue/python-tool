@@ -149,6 +149,7 @@ class BatchRenameInterface(QWidget):
         
         # 初始化
         self.files = []
+        self._file_set = set()
         self.rename_plan = []
         self.renamer = BatchRenamer()
         self.thread = None
@@ -214,7 +215,8 @@ class BatchRenameInterface(QWidget):
         """处理添加的文件"""
         count = 0
         for p in paths:
-            if p not in self.files and os.path.isfile(p):
+            if p not in self._file_set and os.path.isfile(p):
+                self._file_set.add(p)
                 self.files.append(p)
                 count += 1
         
@@ -226,6 +228,7 @@ class BatchRenameInterface(QWidget):
     def clear_files(self):
         """清空文件列表"""
         self.files = []
+        self._file_set.clear()
         self.rename_plan = []
         self.table.setRowCount(0)
         self.preview_btn.setEnabled(False)

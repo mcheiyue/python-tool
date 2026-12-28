@@ -1,7 +1,7 @@
 import os
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog
 from PyQt6.QtGui import QFont
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, PrimaryPushButton, PushButton,
                             TextEdit, LineEdit, InfoBar, FluentIcon as FIF)
 
@@ -75,7 +75,6 @@ class PDFImageExtractInterface(QWidget):
         
         self.vbox.addLayout(self.bottom_layout)
 
-        self.files = []
         self.thread = None
         self._log_bridged.connect(self.log_text.append)
         self._progress_bridged.connect(self.update_progress)
@@ -87,13 +86,12 @@ class PDFImageExtractInterface(QWidget):
 
     def on_files_dropped(self, paths):
         if is_busy(self): return
-        for p in paths:
-            if p.lower().endswith('.pdf') and p not in self.files:
-                self.files.append(p)
-                self.list_widget.addItem(os.path.basename(p))
+        self.list_widget.add_files(paths, extensions=('.pdf',))
         
-        if self.files and not self.out_edit.text():
-            self.out_edit.setText(os.path.dirname(self.files[0]))
+        if self.list_widget.count() > 0 and not self.out_edit.text():
+            first_path = self.list_widget.item(0).data(Qt.ItemDataRole.UserRole)
+            if first_path:
+                self.out_edit.setText(os.path.dirname(first_path))
         self.check_state()
 
     def browse_output(self):
@@ -104,13 +102,12 @@ class PDFImageExtractInterface(QWidget):
 
     def clear_files(self):
         if is_busy(self): return
-        self.files = []
         self.list_widget.clear()
         self.log_text.clear()
         self.check_state()
 
     def check_state(self):
-        self.start_btn.setEnabled(not is_busy(self) and bool(self.files) and bool(self.out_edit.text()))
+        self.start_btn.setEnabled(not is_busy(self) and self.list_widget.count() > 0 and bool(self.out_edit.text()))
     
     def on_cancel_task(self):
         """处理取消任务请求"""
@@ -121,17 +118,18 @@ class PDFImageExtractInterface(QWidget):
     def start_extract(self):
         if is_busy(self): return
         out_dir = self.out_edit.text()
-        if not self.files or not out_dir: return
+        files = self.list_widget.get_files()
+        if not files or not out_dir: return
         
         self.start_btn.setEnabled(False)
         for control in (self.list_widget, self.add_btn, self.clear_btn, self.out_edit, self.browse_btn):
             control.setEnabled(False)
         self.log_text.clear()
-        self.progress.start(len(self.files))
+        self.progress.start(len(files))
         self.progress.show()
         
         thread = WorkerThread(
-            self.extractor.extract, list(self.files), out_dir,
+            self.extractor.extract, files, out_dir,
             on_log=self._log_bridged.emit,
             on_progress=self._progress_bridged.emit,
             should_cancel=lambda: thread.is_cancelled,
