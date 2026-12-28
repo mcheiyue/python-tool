@@ -10,6 +10,7 @@ from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, IconWidget,
 from app.container import AppContainer
 from core.external_tools.base import ExternalTool
 from config.loader import ConfigLoader
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.design_system import Colors, Margins, Spacing, bind_theme_change
 
 class SettingsInterface(QWidget):
@@ -36,6 +37,7 @@ class SettingsInterface(QWidget):
         self.combo = ComboBox(self)
         self.combo.addItems(["跟随系统", "浅色模式", "深色模式"])
         self.combo.setFixedWidth(150)
+        bind_label(self.label, self.combo, description="选择应用的外观主题模式")
         
         # Load saved theme
         self.settings = QSettings("AI_Office_Tool", "Config")
@@ -71,6 +73,7 @@ class SettingsInterface(QWidget):
         self.plugin_combo.addItems(["临时模式", "持久模式 (推荐)"])
         self.plugin_combo.setFixedWidth(150)
         self.plugin_combo.setToolTip("临时模式：退出后清理插件文件（更干净）\n持久模式：保留插件文件（启动更快，默认）")
+        bind_label(self.plugin_label, self.plugin_combo, description="选择外部工具插件的解压加载模式")
 
         # Load plugin mode
         config = ConfigLoader()
@@ -272,6 +275,11 @@ class SettingsInterface(QWidget):
             # Refresh Button (only useful when checking for installation)
             refresh_btn = ToolButton(FIF.SYNC, self)
             refresh_btn.setToolTip("重新检测")
+            apply_accessible_metadata(
+                refresh_btn,
+                f"重新检测 {status['display_name']}",
+                f"重新检测外部工具 {status['display_name']} 的安装状态",
+            )
             refresh_btn.clicked.connect(lambda: self._refresh_single_tool(status["name"]))
             layout.addWidget(refresh_btn)
         

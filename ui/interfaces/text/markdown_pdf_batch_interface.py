@@ -15,6 +15,7 @@ from app.container import AppContainer
 from ui.widgets import DragDropListWidget
 from ui.widgets.enhanced_progress import EnhancedProgressBar
 from ui.threads import WorkerThread, is_busy
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.design_system import Colors, Margins, Spacing, bind_theme_change
 
 
@@ -71,6 +72,7 @@ class MarkdownPdfBatchInterface(QWidget):
         self.engine_combo = ComboBox(self)
         self.engine_combo.addItems(['xelatex (推荐 - 支持中文)', 'pdflatex', 'lualatex', 'wkhtmltopdf'])
         self._detect_and_set_default_engine()
+        bind_label(self.engine_label, self.engine_combo, description="选择 Pandoc 生成 PDF 所使用的排版引擎")
         self.engine_layout.addWidget(self.engine_label)
         self.engine_layout.addWidget(self.engine_combo)
         self.engine_layout.addStretch(1)
@@ -80,10 +82,12 @@ class MarkdownPdfBatchInterface(QWidget):
         self.math_check = QCheckBox("启用数学公式 (MathJax)", self)
         self.math_check.setChecked(True)
         self.math_check.setToolTip("支持行内公式 $...$ 和块级公式 $$...$$")
+        apply_accessible_metadata(self.math_check, "启用数学公式 (MathJax)", "支持行内公式和块级公式渲染")
         
         self.highlight_check = QCheckBox("启用代码高亮", self)
         self.highlight_check.setChecked(True)
         self.highlight_check.setToolTip("使用 Tango 风格语法高亮")
+        apply_accessible_metadata(self.highlight_check, "启用代码高亮", "使用 Tango 风格语法高亮")
         
         self.options_layout.addWidget(self.math_check)
         self.options_layout.addWidget(self.highlight_check)
@@ -111,11 +115,13 @@ class MarkdownPdfBatchInterface(QWidget):
         # 列表与日志
         self.content_layout = QHBoxLayout()
         self.list_widget = DragDropListWidget(self)
+        apply_accessible_metadata(self.list_widget, "待转换 Markdown 文件列表", self.list_widget.placeholder_text)
         self.list_widget.files_dropped.connect(self.on_files_dropped)
         
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
         self.log_text.setFont(QFont("Consolas", 10))
+        apply_accessible_metadata(self.log_text, "转换日志", "显示 Markdown 批量转 PDF 的处理日志")
         
         self.content_layout.addWidget(self.list_widget, 6)
         self.content_layout.addWidget(self.log_text, 4)
@@ -125,6 +131,7 @@ class MarkdownPdfBatchInterface(QWidget):
         self.bottom_layout = QHBoxLayout()
         self.out_label = BodyLabel("输出目录:", self)
         self.out_edit = LineEdit(self)
+        bind_label(self.out_label, self.out_edit, description="指定输出 PDF 文件的保存目录")
         self.browse_btn = PushButton(FIF.FOLDER, "浏览", self)
         self.browse_btn.clicked.connect(self.browse_output)
         

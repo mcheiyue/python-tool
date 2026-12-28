@@ -7,6 +7,7 @@ from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, RadioButton,
                             FluentIcon as FIF)
 
 from core.features.pdf.image_to_pdf_converter import ImageToPdfConverter
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.widgets import DragDropListWidget
 from ui.threads import WorkerThread
 
@@ -41,6 +42,8 @@ class ImagePdfInterface(QWidget):
         self.merge_radio = RadioButton("合并为一个 PDF", self)
         self.single_radio = RadioButton("每张图生成一个 PDF", self)
         self.merge_radio.setChecked(True)
+        bind_label(self.mode_label, self.merge_radio, name="合并为一个 PDF", description="将列表中的所有图片合并为单个 PDF 文档")
+        apply_accessible_metadata(self.single_radio, "每张图生成一个 PDF", "将每张图片分别导出为独立的 PDF 文档")
         
         self.mode_group = QButtonGroup(self)
         self.mode_group.addButton(self.merge_radio)
@@ -55,11 +58,13 @@ class ImagePdfInterface(QWidget):
         # 文件列表
         self.content_layout = QHBoxLayout()
         self.list_widget = DragDropListWidget(self)
+        apply_accessible_metadata(self.list_widget, "待转换图片列表", self.list_widget.placeholder_text)
         self.list_widget.files_dropped.connect(self.on_files_dropped)
         
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
         self.log_text.setFont(QFont("Consolas", 10))
+        apply_accessible_metadata(self.log_text, "转换日志", "显示图片转 PDF 的处理日志")
         
         self.content_layout.addWidget(self.list_widget, 6)
         self.content_layout.addWidget(self.log_text, 4)

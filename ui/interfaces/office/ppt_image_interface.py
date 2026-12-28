@@ -7,6 +7,7 @@ from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, ComboBox,
                             FluentIcon as FIF)
 
 from core.features.office.ppt_image_exporter import PPTImageExporter
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.widgets import DragDropListWidget
 from ui.threads import WorkerThread, is_busy
 
@@ -42,6 +43,7 @@ class PPTImageInterface(QWidget):
         self.format_combo = ComboBox(self)
         self.format_combo.addItems(['PNG', 'JPG', 'BMP'])
         self.format_combo.setCurrentText('PNG')
+        bind_label(self.format_label, self.format_combo, description="选择导出的图片格式")
         
         self.settings_layout.addWidget(self.format_label, 0, 0)
         self.settings_layout.addWidget(self.format_combo, 0, 1)
@@ -52,11 +54,13 @@ class PPTImageInterface(QWidget):
         # 文件列表
         self.content_layout = QHBoxLayout()
         self.list_widget = DragDropListWidget(self)
+        apply_accessible_metadata(self.list_widget, "待导出 PPT 文件列表", self.list_widget.placeholder_text)
         self.list_widget.files_dropped.connect(self.on_files_dropped)
         
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
         self.log_text.setFont(QFont("Consolas", 10))
+        apply_accessible_metadata(self.log_text, "导出日志", "显示 PPT 转图片的处理日志")
         
         self.content_layout.addWidget(self.list_widget, 6)
         self.content_layout.addWidget(self.log_text, 4)
@@ -67,6 +71,7 @@ class PPTImageInterface(QWidget):
         
         self.out_label = BodyLabel("输出目录:", self)
         self.out_edit = LineEdit(self)
+        bind_label(self.out_label, self.out_edit, description="指定导出的图片保存目录")
         self.browse_btn = PushButton(FIF.FOLDER, "浏览", self)
         self.browse_btn.clicked.connect(self.browse_output)
         

@@ -5,6 +5,7 @@ from qfluentwidgets import (SubtitleLabel, BodyLabel, PrimaryPushButton, PushBut
                             TextEdit, LineEdit, InfoBar, FluentIcon as FIF)
 
 from core.features.text.txt_converter import TxtConverter
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.widgets import DragDropListWidget, CancellableProgressWidget
 from ui.threads import WorkerThread, is_busy
 
@@ -31,10 +32,12 @@ class TxtPdfInterface(QWidget):
         # 列表与日志
         self.content_layout = QHBoxLayout()
         self.list_widget = DragDropListWidget(self)
+        apply_accessible_metadata(self.list_widget, "待转换 TXT 文件列表", self.list_widget.placeholder_text)
         self.list_widget.files_dropped.connect(self.on_files_dropped)
         
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
+        apply_accessible_metadata(self.log_text, "转换日志", "显示 TXT 转 PDF 的处理日志")
         self.content_layout.addWidget(self.list_widget, 6)
         self.content_layout.addWidget(self.log_text, 4)
         self.vbox.addLayout(self.content_layout)
@@ -49,6 +52,7 @@ class TxtPdfInterface(QWidget):
         self.bottom_layout = QHBoxLayout()
         self.out_label = BodyLabel("输出目录:", self)
         self.out_edit = LineEdit(self)
+        bind_label(self.out_label, self.out_edit, description="指定输出 PDF 文件的保存目录")
         self.browse_btn = PushButton(FIF.FOLDER, "浏览", self)
         self.browse_btn.clicked.connect(self.browse_output)
         

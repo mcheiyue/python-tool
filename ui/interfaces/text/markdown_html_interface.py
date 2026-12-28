@@ -9,6 +9,7 @@ from qfluentwidgets import (CardWidget, PushButton, PrimaryPushButton,
 from core.features.text.markdown_converter import MarkdownConverter
 from ui.widgets.drag_drop_list import DragDropListWidget
 from core.external_tools.manager import ExternalToolManager
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.threads import WorkerThread
 
 class MarkdownHtmlInterface(QWidget):
@@ -45,10 +46,12 @@ class MarkdownHtmlInterface(QWidget):
         
         # 2. 模式选择
         mode_layout = QHBoxLayout()
-        mode_layout.addWidget(QLabel("转换模式:"))
+        self.mode_label = QLabel("转换模式:", self)
+        mode_layout.addWidget(self.mode_label)
         self.mode_combo = ComboBox()
         self.mode_combo.addItems(["Markdown 转 HTML", "HTML 转 Markdown"])
         self.mode_combo.setFixedWidth(200)
+        bind_label(self.mode_label, self.mode_combo, description="选择 Markdown 与 HTML 的转换方向")
         mode_layout.addWidget(self.mode_combo)
         mode_layout.addStretch()
         main_layout.addLayout(mode_layout)
@@ -71,6 +74,7 @@ class MarkdownHtmlInterface(QWidget):
         # 文件列表
         self.file_list = DragDropListWidget(self)
         self.file_list.setPlaceholderText("拖拽 Markdown/HTML 文件到此处")
+        apply_accessible_metadata(self.file_list, "待转换文档列表", self.file_list.placeholder_text)
         list_layout.addWidget(self.file_list)
         
         main_layout.addWidget(list_card)
@@ -82,12 +86,14 @@ class MarkdownHtmlInterface(QWidget):
         
         # Pandoc 选项
         self.use_pandoc_check = QCheckBox("使用 Pandoc 引擎 (支持高级排版，需安装 Pandoc)", self)
+        apply_accessible_metadata(self.use_pandoc_check, "使用 Pandoc 引擎", "启用 Pandoc 进行高级排版转换")
         self.update_pandoc_ui() # 初始化状态
         options_layout.addWidget(self.use_pandoc_check)
         
         # MD->HTML 样式选项
         self.include_css_check = QCheckBox("内置 CSS 样式 (仅 MD 转 HTML 有效)", self)
         self.include_css_check.setChecked(True)
+        apply_accessible_metadata(self.include_css_check, "内置 CSS 样式", "仅在 Markdown 转 HTML 时嵌入默认样式")
         options_layout.addWidget(self.include_css_check)
         
         main_layout.addWidget(options_card)

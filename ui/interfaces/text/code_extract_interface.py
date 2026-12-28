@@ -6,6 +6,7 @@ from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PushButton,
                             FluentIcon as FIF)
 
 from core.features.text.code_extractor import CodeExtractor
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.threads import WorkerThread
 
 class CodeExtractInterface(QWidget):
@@ -36,6 +37,7 @@ class CodeExtractInterface(QWidget):
         # 根目录
         self.dir_label = BodyLabel("项目根目录:", self)
         self.dir_edit = LineEdit(self)
+        bind_label(self.dir_label, self.dir_edit, description="选择要遍历提取代码的项目根目录")
         self.dir_btn = PushButton(FIF.FOLDER, "浏览", self)
         self.dir_btn.clicked.connect(self.browse_dir)
 
@@ -44,10 +46,12 @@ class CodeExtractInterface(QWidget):
         self.ext_edit = LineEdit(self)
         self.ext_edit.setPlaceholderText("例如: .py, .java, .cpp (逗号分隔)")
         self.ext_edit.setText(".py, .java, .c, .cpp, .h, .js, .ts, .html, .css") # 默认
+        bind_label(self.ext_label, self.ext_edit, description="输入需要提取的文件扩展名，以逗号分隔")
 
         # 输出文件
         self.out_label = BodyLabel("保存到文件:", self)
         self.out_edit = LineEdit(self)
+        bind_label(self.out_label, self.out_edit, description="指定代码提取结果的保存文件路径")
         self.out_btn = PushButton(FIF.SAVE, "浏览", self)
         self.out_btn.clicked.connect(self.browse_output)
 
@@ -67,6 +71,7 @@ class CodeExtractInterface(QWidget):
         # 日志
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
+        apply_accessible_metadata(self.log_text, "提取日志", "显示代码提取的处理日志")
         self.vbox.addWidget(self.log_text)
 
         self._log_bridged.connect(self.log_text.append)

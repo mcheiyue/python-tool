@@ -2,6 +2,7 @@ from PyQt6.QtWidgets import QVBoxLayout, QApplication, QLabel
 from PyQt6.QtCore import Qt
 from qfluentwidgets import StrongBodyLabel, BodyLabel, InfoBar
 
+from ui.accessibility import apply_accessible_metadata
 from ui.design_system import Colors, bind_theme_change
 from .accessible_card import AccessibleClickableCard
 
@@ -35,7 +36,8 @@ class ColorCard(AccessibleClickableCard):
         layout.addWidget(self.prop_label)
         
         self.setToolTip("点击或按 Enter/Space 复制 Hex 代码")
-        self.set_accessible_info(
+        apply_accessible_metadata(
+            self,
             f"颜色 {self.hex_code}，占比 {prop:.1f}%",
             f"按 Enter 或 Space 复制 Hex 颜色代码 {self.hex_code}",
         )

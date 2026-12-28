@@ -3,6 +3,7 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from qfluentwidgets import SubtitleLabel, BodyLabel, Slider, InfoBar, PushButton, CardWidget
 
 from core.features.image.color_extractor import ColorExtractor
+from ui.accessibility import bind_label
 from ui.widgets import DropImageWidget, ColorCard, ColorBar
 from ui.threads import WorkerThread
 from functools import partial
@@ -43,6 +44,7 @@ class ColorInterface(QWidget):
         self.slider.setRange(2, 20)
         self.slider.setValue(8)
         self.slider.setFixedWidth(200)
+        bind_label(self.slider_label, self.slider, name="提取数量", description="调整要提取的主色调数量 (2-20)")
         self.slider.valueChanged.connect(lambda v: self.slider_label.setText(f"提取数量: {v}"))
         
         self.settings_layout.addWidget(self.browse_btn)

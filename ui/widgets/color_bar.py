@@ -3,6 +3,7 @@ from PyQt6.QtGui import QPainter, QColor, QBrush, QPen, QImage
 from PyQt6.QtCore import Qt, QRect, QSize
 from qfluentwidgets import InfoBar
 
+from ui.accessibility import apply_accessible_metadata
 from ui.design_system import adaptive_outline_colors
 
 
@@ -19,9 +20,6 @@ class ColorBar(QWidget):
         self.setMouseTracking(True)
         self.hovered_index = -1
         self.focused_index = -1
-        self.setAccessibleDescription(
-            "使用左右方向键、Home 或 End 切换色块，按 Enter 或 Space 复制当前颜色 Hex 代码"
-        )
         self._update_minimum_width()
         self._update_accessibility()
 
@@ -90,16 +88,33 @@ class ColorBar(QWidget):
                 return i
         return -1
 
+    def _build_accessible_description(self) -> str:
+        hint = "使用左右方向键、Home 或 End 切换色块，按 Enter 或 Space 复制当前颜色 Hex 代码"
+        if not self.color_data:
+            return f"暂无颜色数据；{hint}"
+        summary = "、".join(
+            f"{item['hex']} ({item['proportion'] * 100:.1f}%)"
+            for item in self.color_data
+        )
+        return f"包含 {len(self.color_data)} 种颜色: {summary}；{hint}"
+
     def _update_accessibility(self, active_index: int = -1) -> None:
+        description = self._build_accessible_description()
         if 0 <= active_index < len(self.color_data):
             color = self.color_data[active_index]
             pct = color['proportion'] * 100
-            self.setAccessibleName(
-                f"色条第 {active_index + 1}/{len(self.color_data)} 项：{color['hex']}，占比 {pct:.1f}%"
+            apply_accessible_metadata(
+                self,
+                f"色条第 {active_index + 1}/{len(self.color_data)} 项：{color['hex']}，占比 {pct:.1f}%",
+                description,
             )
             self.setToolTip(f"{color['hex']} ({pct:.1f}%)")
         else:
-            self.setAccessibleName(f"配色色条，共 {len(self.color_data)} 种颜色")
+            apply_accessible_metadata(
+                self,
+                f"配色色条，共 {len(self.color_data)} 种颜色",
+                description,
+            )
             self.setToolTip("")
 
     def _ensure_swatch_visible(self, index: int) -> None:

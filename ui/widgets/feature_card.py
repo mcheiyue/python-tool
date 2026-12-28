@@ -6,6 +6,8 @@ from qfluentwidgets import isDarkTheme
 from ui.design_system import bind_theme_change
 from .accessible_card import AccessibleClickableCard
 
+from ui.accessibility import apply_accessible_metadata
+
 
 class FeatureCard(AccessibleClickableCard):
     """功能卡片组件
@@ -23,7 +25,7 @@ class FeatureCard(AccessibleClickableCard):
         self._init_animation()
         
         desc_hint = f"{self.description_text}，按 Enter 或 Space 打开" if self.description_text else f"打开 {self.title_text}"
-        self.set_accessible_info(self.title_text, desc_hint)
+        apply_accessible_metadata(self, self.title_text, desc_hint)
         
         # 监听主题变化
         bind_theme_change(self, self._update_theme, apply_now=False)

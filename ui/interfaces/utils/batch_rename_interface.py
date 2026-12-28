@@ -12,6 +12,7 @@ from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PrimaryPushBut
 from core.features.utils import BatchRenamer
 from ui.threads import WorkerThread
 from ui.widgets.enhanced_progress import EnhancedProgressBar
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.design_system import Margins, Spacing
 
 
@@ -59,6 +60,7 @@ class BatchRenameInterface(QWidget):
         self.template_edit = LineEdit(self)
         self.template_edit.setPlaceholderText("例如: {name}_{index} 或 文件_{date}_{index3}")
         self.template_edit.setText("{name}_{index}")
+        bind_label(self.template_label, self.template_edit, description="输入批量重命名模板，支持 {name}、{index}、{date} 等变量")
         self.template_edit.textChanged.connect(self.on_template_changed)
         
         self.template_input_layout.addWidget(self.template_label)
@@ -83,6 +85,7 @@ class BatchRenameInterface(QWidget):
         self.index_edit = LineEdit(self)
         self.index_edit.setText("1")
         self.index_edit.setFixedWidth(80)
+        bind_label(self.index_label, self.index_edit, description="设置重命名序号的起始数字")
         self.index_layout.addWidget(self.index_label)
         self.index_layout.addWidget(self.index_edit)
         self.index_layout.addStretch(1)
@@ -128,6 +131,7 @@ class BatchRenameInterface(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
+        apply_accessible_metadata(self.table, "重命名预览表格", "展示原文件名、新文件名及冲突状态")
         
         self.vbox.addWidget(self.table)
         

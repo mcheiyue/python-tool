@@ -9,6 +9,7 @@ from core.features.office.word_converter import WordConverter
 from ui.widgets.drag_drop_list import DragDropListWidget
 from core.external_tools.manager import ExternalToolManager
 from ui.threads import WorkerThread
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.design_system import Colors, bind_theme_change
 
 class WordMarkdownInterface(QWidget):
@@ -55,10 +56,12 @@ class WordMarkdownInterface(QWidget):
         
         # 2. 模式选择
         mode_layout = QHBoxLayout()
-        mode_layout.addWidget(QLabel("转换模式:"))
+        self.mode_label = QLabel("转换模式:", self)
+        mode_layout.addWidget(self.mode_label)
         self.mode_combo = ComboBox()
         self.mode_combo.addItems(["Word (docx) 转 Markdown", "Markdown 转 Word (docx)"])
         self.mode_combo.setFixedWidth(250)
+        bind_label(self.mode_label, self.mode_combo, description="选择 Word 与 Markdown 的转换方向")
         mode_layout.addWidget(self.mode_combo)
         mode_layout.addStretch()
         main_layout.addLayout(mode_layout)
@@ -78,6 +81,7 @@ class WordMarkdownInterface(QWidget):
         
         self.file_list = DragDropListWidget(self)
         self.file_list.setPlaceholderText("拖拽 Word (.docx) 文件到此处")
+        apply_accessible_metadata(self.file_list, "待转换文档列表", self.file_list.placeholder_text)
         list_layout.addWidget(self.file_list)
         
         main_layout.addWidget(list_card)
@@ -88,9 +92,11 @@ class WordMarkdownInterface(QWidget):
         ref_layout = QVBoxLayout(self.ref_card)
         
         ref_header = QHBoxLayout()
-        ref_header.addWidget(QLabel("样式参考文档 (可选):"))
+        self.ref_label = QLabel("样式参考文档 (可选):", self)
+        ref_header.addWidget(self.ref_label)
         self.ref_path_edit = LineEdit()
         self.ref_path_edit.setPlaceholderText("选择一个 .docx 文件作为样式模板...")
+        bind_label(self.ref_label, self.ref_path_edit, description="选择一个 .docx 文件作为样式模板")
         self.ref_browse_btn = PushButton("浏览", self)
         
         ref_header.addWidget(self.ref_path_edit)

@@ -4,6 +4,7 @@ from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QFont
 from PyQt6.QtCore import pyqtSignal, Qt
 from qfluentwidgets import IconWidget, BodyLabel, FluentIcon as FIF
 
+from ui.accessibility import apply_accessible_metadata
 from .accessible_card import AccessibleClickableCard
 
 
@@ -27,8 +28,8 @@ class DropImageWidget(AccessibleClickableCard):
         layout.addWidget(self.icon, 0, Qt.AlignmentFlag.AlignCenter)
         layout.addSpacing(10)
         layout.addWidget(self.label, 0, Qt.AlignmentFlag.AlignCenter)
-
-        self.set_accessible_info(
+        apply_accessible_metadata(
+            self,
             "选择或拖拽图片",
             "拖拽图片到此处，或点击及按 Enter、Space 打开图片选择对话框",
         )

@@ -9,6 +9,7 @@ from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, ComboBox, Slid
                             FluentIcon as FIF)
 
 from core.features.image.image_vectorizer import ImageVectorizer
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.widgets import DragDropListWidget
 from ui.threads import PoolTask
 from core import task_registry
@@ -50,6 +51,7 @@ class ImageVectorInterface(QWidget):
         self.mode_combo = ComboBox(self)
         self.mode_combo.addItems(['spline', 'polygon', 'none'])
         self.mode_combo.setToolTip(self.mode_label.toolTip())
+        bind_label(self.mode_label, self.mode_combo, description="选择矢量路径的采样模式")
         
         # 颜色模式
         self.colormode_label = BodyLabel("颜色模式:", self)
@@ -61,6 +63,7 @@ class ImageVectorInterface(QWidget):
         self.colormode_combo = ComboBox(self)
         self.colormode_combo.addItems(['color', 'binary'])
         self.colormode_combo.setToolTip(self.colormode_label.toolTip())
+        bind_label(self.colormode_label, self.colormode_combo, description="选择输出 SVG 的颜色模式")
         
         # 细节过滤
         self.speckle_label = BodyLabel("过滤杂点:", self)
@@ -68,6 +71,7 @@ class ImageVectorInterface(QWidget):
         self.speckle_slider = Slider(Qt.Orientation.Horizontal)
         self.speckle_slider.setRange(0, 16)
         self.speckle_slider.setValue(4)
+        bind_label(self.speckle_label, self.speckle_slider, description="设置过滤噪点的像素阈值 (0-16)")
         self.speckle_val = BodyLabel("4")
         self.speckle_slider.valueChanged.connect(lambda v: self.speckle_val.setText(str(v)))
 
@@ -75,6 +79,7 @@ class ImageVectorInterface(QWidget):
         self.hierarchical_chk = CheckBox("层次化堆叠 (Hierarchical)", self)
         self.hierarchical_chk.setChecked(True)
         self.hierarchical_chk.setToolTip("选中时：不同颜色的形状会相互重叠堆积，便于后续编辑移动。\n未选中时：形状之间会进行挖空处理，像拼图一样严丝合缝。")
+        apply_accessible_metadata(self.hierarchical_chk, "层次化堆叠", "控制不同颜色的矢量形状是否相互重叠堆积")
 
         self.settings_layout.addWidget(self.mode_label, 0, 0)
         self.settings_layout.addWidget(self.mode_combo, 0, 1)
@@ -95,11 +100,13 @@ class ImageVectorInterface(QWidget):
         # 文件列表
         self.content_layout = QHBoxLayout()
         self.list_widget = DragDropListWidget(self, "拖拽 PNG/JPG 图片到此处，\n支持批量处理")
+        apply_accessible_metadata(self.list_widget, "待矢量化图片列表", self.list_widget.placeholder_text)
         self.list_widget.files_dropped.connect(self.on_files_dropped)
         
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
         self.log_text.setFont(QFont("Consolas", 10))
+        apply_accessible_metadata(self.log_text, "转换日志", "显示 PNG 转 SVG 的处理日志")
         
         self.content_layout.addWidget(self.list_widget, 6)
         self.content_layout.addWidget(self.log_text, 4)

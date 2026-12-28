@@ -21,7 +21,8 @@ from core.utils.md_normalizer import normalize_markdown
 from core.utils.docx_processor import DocxProcessor
 from ui.threads import WorkerThread
 from core.external_tools.manager import ExternalToolManager
-from ui.design_system import Colors, bind_theme_change
+from ui.accessibility import apply_accessible_metadata, bind_label
+from ui.design_system import Colors, Spacing, bind_theme_change
 
 class MarkdownInterface(QWidget):
     def __init__(self, parent=None, container=None):
@@ -45,18 +46,23 @@ class MarkdownInterface(QWidget):
         
         # 工具栏
         self.toolbar = QHBoxLayout()
+        self.toolbar.setSpacing(Spacing.SM)
         
         # 背景选择
+        self.bg_label = BodyLabel("导出背景:", self)
         self.bg_combo = ComboBox(self)
         self.bg_combo.addItems(["跟随主题", "白色背景"])
         self.bg_combo.setFixedWidth(120)
+        bind_label(self.bg_label, self.bg_combo, description="选择导出 PDF 时的背景样式")
         
         # 导出格式选择
+        self.format_label = BodyLabel("导出格式:", self)
         self.format_combo = ComboBox(self)
         self.format_combo.setFixedWidth(120)
         self.format_combo.addItem("PDF 文档", "pdf")
         self.format_combo.addItem("Word 文档", "docx")
         self.format_combo.setToolTip("选择导出的文件格式")
+        bind_label(self.format_label, self.format_combo, description="选择导出的文件格式")
         
         # 引擎状态提示
         self.engine_status_label = CaptionLabel("", self)
@@ -71,8 +77,12 @@ class MarkdownInterface(QWidget):
         self.export_btn.setToolTip("导出为选中格式 (Ctrl+S)")
         self.export_btn.clicked.connect(self.export_file)
         
+        self.toolbar.addWidget(self.bg_label)
         self.toolbar.addWidget(self.bg_combo)
+        self.toolbar.addSpacing(Spacing.SM)
+        self.toolbar.addWidget(self.format_label)
         self.toolbar.addWidget(self.format_combo)
+        self.toolbar.addSpacing(Spacing.SM)
         self.toolbar.addWidget(self.export_btn)
         self.toolbar.addWidget(self.engine_status_label) # 添加状态标签
         self.toolbar.addStretch(1)
@@ -99,6 +109,7 @@ class MarkdownInterface(QWidget):
         self.editor = TextEdit(self)
         self.editor.setPlaceholderText("在此输入 Markdown 内容...")
         self.editor.setFont(QFont("Consolas", 11))
+        apply_accessible_metadata(self.editor, "Markdown 编辑器", "输入或编辑 Markdown 源文本")
         self.editor.textChanged.connect(self.update_preview)
         
         # 预览容器
