@@ -2,9 +2,12 @@ import os
 from PyQt6.QtWidgets import QVBoxLayout, QFileDialog
 from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QFont
 from PyQt6.QtCore import pyqtSignal, Qt
-from qfluentwidgets import CardWidget, IconWidget, BodyLabel, FluentIcon as FIF
+from qfluentwidgets import IconWidget, BodyLabel, FluentIcon as FIF
 
-class DropImageWidget(CardWidget):
+from .accessible_card import AccessibleClickableCard
+
+
+class DropImageWidget(AccessibleClickableCard):
     image_dropped = pyqtSignal(str)
 
     def __init__(self, parent=None):
@@ -25,11 +28,16 @@ class DropImageWidget(CardWidget):
         layout.addSpacing(10)
         layout.addWidget(self.label, 0, Qt.AlignmentFlag.AlignCenter)
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            path, _ = QFileDialog.getOpenFileName(self, "选择图片", "", "Images (*.png *.jpg *.jpeg *.bmp)")
-            if path:
-                self.image_dropped.emit(path)
+        self.set_accessible_info(
+            "选择或拖拽图片",
+            "拖拽图片到此处，或点击及按 Enter、Space 打开图片选择对话框",
+        )
+        self.clicked.connect(self.open_file_dialog)
+
+    def open_file_dialog(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择图片", "", "Images (*.png *.jpg *.jpeg *.bmp)")
+        if path:
+            self.image_dropped.emit(path)
 
     def dragEnterEvent(self, event: QDragEnterEvent):
         if event.mimeData().hasUrls(): event.accept()
