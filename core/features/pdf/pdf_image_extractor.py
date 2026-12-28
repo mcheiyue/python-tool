@@ -1,11 +1,56 @@
 import os
+import re
 from concurrent.futures import CancelledError
+from pathlib import Path
 from pypdf import PdfReader
 
 from core.batch import run as batch_run
 from core.cancellation import check_cancelled
 from core.operation_result import OperationResult
 from core.utils.atomic_output import atomic_output
+
+_UNSAFE_FILENAME_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]")
+_SAFE_EXT_RE = re.compile(r"^[A-Za-z0-9]{1,10}$")
+
+
+def _sanitize_image_name(raw_name: str | None) -> str:
+    """将 PDF 内嵌图片名称清理为安全的单层文件名（跨 Windows 与 POSIX）。"""
+    if not raw_name:
+        return "image.bin"
+
+    # 同时剥离 POSIX '/' 与 Windows '\' 路径分隔符及所有目录层级
+    base = str(raw_name).replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if not base:
+        return "image.bin"
+
+    # 将 [A-Za-z0-9._-] 之外的不安全字符替换为 '_'
+    cleaned = _UNSAFE_FILENAME_CHARS_RE.sub("_", base)
+
+    if "." in cleaned:
+        raw_stem, raw_ext = cleaned.rsplit(".", 1)
+        stem = raw_stem.strip(". ")
+        ext = raw_ext.strip(". ")
+        if stem:
+            return f"{stem}.{ext}" if ext else stem
+        if _SAFE_EXT_RE.fullmatch(ext):
+            return f"image.{ext}"
+        return "image.bin"
+
+    stem = cleaned.strip(". ")
+    return stem or "image.bin"
+
+
+def _resolve_contained_image_path(file_out_dir: str | Path, img_name: str) -> Path:
+    """解析目标输出路径并校验其严格落在 file_out_dir 目录内。"""
+    resolved_out_dir = Path(file_out_dir).resolve()
+    resolved_img_path = Path(os.path.join(str(file_out_dir), img_name)).resolve()
+    if (
+        resolved_img_path.parent != resolved_out_dir
+        or not resolved_img_path.is_relative_to(resolved_out_dir)
+    ):
+        raise ValueError(f"图片输出路径越界: {img_name}")
+    return resolved_img_path
+
 
 class PDFImageExtractor:
     def extract(self, files, output_dir, *, on_log=None, on_progress=None, on_finished=None, should_cancel=None):
@@ -40,14 +85,15 @@ class PDFImageExtractor:
                 try:
                     for img_idx, image in enumerate(page.images):
                         check_cancelled(should_cancel)
-                        img_name = f"page{p_idx+1}_img{img_idx+1}_{image.name}"
-                        img_path = os.path.join(file_out_dir, img_name)
+                        safe_name = _sanitize_image_name(image.name)
+                        img_name = f"page{p_idx+1}_img{img_idx+1}_{safe_name}"
+                        resolved_img_path = _resolve_contained_image_path(file_out_dir, img_name)
 
-                        with atomic_output(img_path, should_cancel=should_cancel) as f_img:
+                        with atomic_output(resolved_img_path, should_cancel=should_cancel) as f_img:
                             f_img.write(image.data)
 
                         img_count += 1
-                        outputs.append(img_path)
+                        outputs.append(str(resolved_img_path))
                         log(f"  提取: {img_name}")
                 except CancelledError:
                     raise
