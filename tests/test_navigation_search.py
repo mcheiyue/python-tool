@@ -422,3 +422,46 @@ def test_main_window_display_mode_changed_moves_focus_from_search_box(qapp):
         popup.hide()
         _cleanup_widgets(popup, host)
 
+
+def test_search_on_text_changed_skips_unused_get_icon_calls(qapp):
+    results = _sample_results()
+    host = _HostWindow(results)
+    get_icon_calls = []
+
+    def _tracked_get_icon(path):
+        get_icon_calls.append(path)
+        return QIcon()
+
+    host.get_icon = _tracked_get_icon
+    try:
+        host.show()
+        for query in ("P", "PD", "PDF", "合并"):
+            host.controller.on_text_changed(query)
+            QApplication.processEvents()
+
+        assert get_icon_calls == []
+        assert host.controller.search_popup.isVisible() is True
+        assert host.controller.search_popup.count() == len(results)
+    finally:
+        host.controller.search_popup.hide()
+        _cleanup_widgets(host)
+
+
+def test_search_popup_show_results_defaults_icons_to_none(qapp):
+    results = _sample_results()
+    popup = SearchResultPopup()
+    try:
+        popup.show_results(results, parent_width=260)
+        QApplication.processEvents()
+        assert popup.isVisible() is True
+        assert popup.count() == len(results)
+
+        popup.show_results(results, None, 260)
+        QApplication.processEvents()
+        assert popup.isVisible() is True
+        assert popup.count() == len(results)
+    finally:
+        popup.hide()
+        _cleanup_widgets(popup)
+
+

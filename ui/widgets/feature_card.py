@@ -3,6 +3,7 @@ from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QVBoxLayout, QLabel, QGraphicsDropShadowEffect
 from qfluentwidgets import isDarkTheme
 
+from core.utils.icon_provider import render_themed_svg_pixmap
 from ui.design_system import bind_theme_change
 from .accessible_card import AccessibleClickableCard
 
@@ -47,27 +48,13 @@ class FeatureCard(AccessibleClickableCard):
         self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.icon_label.setScaledContents(False)
         
-        # 加载 SVG 图标
-        from PyQt6.QtSvg import QSvgRenderer
-        from PyQt6.QtGui import QPixmap, QPainter
-        from PyQt6.QtCore import QByteArray
-        
+        # 加载 SVG 图标（复用共享文本与 Pixmap 缓存）
         try:
-            with open(self.icon_path, 'r', encoding='utf-8') as f:
-                svg_content = f.read()
-            # 根据主题设置图标颜色
-            color = "#FFFFFF" if isDarkTheme() else "#000000"
-            svg_content = svg_content.replace('currentColor', color)
-            
-            # 渲染 SVG
-            renderer = QSvgRenderer(QByteArray(svg_content.encode('utf-8')))
-            pixmap = QPixmap(48, 48)
-            pixmap.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pixmap)
-            renderer.render(painter)
-            painter.end()
-            
-            self.icon_label.setPixmap(pixmap)
+            pixmap = render_themed_svg_pixmap(self.icon_path, 48, 48, self.devicePixelRatioF())
+            if not pixmap.isNull():
+                self.icon_label.setPixmap(pixmap)
+            elif self.icon_path:
+                print(f"加载图标失败: {self.icon_path}")
         except Exception as e:
             print(f"加载图标失败: {e}")
         
@@ -122,27 +109,13 @@ class FeatureCard(AccessibleClickableCard):
         
     def _update_theme(self):
         """更新主题：重新加载图标、更新文字颜色和边框样式"""
-        from PyQt6.QtSvg import QSvgRenderer
-        from PyQt6.QtGui import QPixmap, QPainter
-        from PyQt6.QtCore import QByteArray
-        
-        # 重新加载图标
+        # 重新加载图标（复用共享文本与 Pixmap 缓存）
         try:
-            with open(self.icon_path, 'r', encoding='utf-8') as f:
-                svg_content = f.read()
-            # 根据当前主题设置图标颜色
-            color = "#FFFFFF" if isDarkTheme() else "#000000"
-            svg_content = svg_content.replace('currentColor', color)
-            
-            # 渲染 SVG
-            renderer = QSvgRenderer(QByteArray(svg_content.encode('utf-8')))
-            pixmap = QPixmap(48, 48)
-            pixmap.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pixmap)
-            renderer.render(painter)
-            painter.end()
-            
-            self.icon_label.setPixmap(pixmap)
+            pixmap = render_themed_svg_pixmap(self.icon_path, 48, 48, self.devicePixelRatioF())
+            if not pixmap.isNull():
+                self.icon_label.setPixmap(pixmap)
+            elif self.icon_path:
+                print(f"更新图标失败: {self.icon_path}")
         except Exception as e:
             print(f"更新图标失败: {e}")
         
