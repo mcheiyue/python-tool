@@ -7,6 +7,7 @@ import subprocess
 import platform
 from typing import List, Optional
 
+from core.batch import run as batch_run
 from core.external_tools.manager import ExternalToolManager
 from core.utils.logger import AppLogger, timed_operation
 from core.utils.subprocess_paths import (
@@ -61,69 +62,72 @@ class PandocMarkdownToPdf:
             if on_log:
                 on_log(msg)
 
-        def progress(curr, total, message):
-            if on_progress:
-                on_progress(curr, total, message)
-
-        def finished(ok, fail):
-            if on_finished:
-                on_finished(ok, fail)
-
         if not self.is_available():
             log("❌ Pandoc 未安装或已禁用")
-            finished(0, len(files))
+            if on_finished:
+                on_finished(0, len(files))
             return
-        
+
         self._is_running = True
-        success_count = 0
-        fail_count = 0
         total = len(files)
-        
+
         log(f"开始 Markdown → PDF 转换任务，共 {total} 个文件")
         log(f"PDF 引擎: {pdf_engine}")
         self.logger.info(f"Pandoc MD→PDF: {total} files, engine={pdf_engine}")
-        
-        for i, file_path in enumerate(files):
-            if not self._is_running:
-                log("任务已停止")
-                break
-            
+
+        def worker(file_path: str):
             file_name = os.path.basename(file_path)
-            progress(i, total, f"正在处理: {file_name}")
-            
+            if output_dir:
+                out_path = os.path.join(output_dir, os.path.splitext(file_name)[0] + ".pdf")
+            else:
+                out_path = os.path.splitext(file_path)[0] + ".pdf"
+
+            last_msg = None
+
+            def item_log(msg: str):
+                nonlocal last_msg
+                last_msg = msg
+                log(msg)
+
             try:
-                # 确定输出路径
-                if output_dir:
-                    out_path = os.path.join(output_dir, os.path.splitext(file_name)[0] + ".pdf")
-                else:
-                    out_path = os.path.splitext(file_path)[0] + ".pdf"
-                
-                # 执行转换
                 success = self._convert_single(
-                    file_path, 
+                    file_path,
                     out_path,
                     enable_math,
                     enable_highlight,
                     pdf_engine,
                     template,
-                    log
+                    item_log,
                 )
-                
-                if success:
-                    success_count += 1
-                    log(f"✅ 成功: {file_name} → {os.path.basename(out_path)}")
-                    self.logger.info(f"Converted: {file_name}")
-                else:
-                    fail_count += 1
-                    
             except Exception as e:
-                fail_count += 1
-                log(f"❌ 失败 {file_name}: {str(e)}")
                 self.logger.error(f"Failed to convert {file_name}: {e}")
-        
-        self._is_running = False
-        progress(total, total, "完成")
-        finished(success_count, fail_count)
+                raise
+
+            if not success:
+                raise RuntimeError(last_msg or f"转换失败: {file_name}")
+
+            log(f"✅ 成功: {file_name} → {os.path.basename(out_path)}")
+            self.logger.info(f"Converted: {file_name}")
+
+        progress_cb = (
+            (lambda cur, tot, path: on_progress(cur, tot, f"正在处理: {os.path.basename(path)}"))
+            if on_progress
+            else None
+        )
+
+        try:
+            success_count, fail_count = batch_run(
+                files,
+                worker,
+                on_progress=progress_cb,
+                on_log=on_log,
+                should_stop=lambda: not self._is_running,
+            )
+        finally:
+            self._is_running = False
+
+        if on_finished:
+            on_finished(success_count, fail_count)
         self.logger.info(f"Pandoc MD→PDF completed: {success_count} success, {fail_count} failed")
     
     def _convert_single(

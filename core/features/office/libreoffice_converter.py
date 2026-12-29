@@ -7,14 +7,20 @@
 - 通用: 各种格式 → PDF
 """
 
-from typing import List, Optional
+import os
+from typing import Dict, List, Optional
 
+from core.batch import run as batch_run
 from core.external_tools.manager import ExternalToolManager
 from core.utils.libreoffice_batch import (
     convert_single_file_with_libreoffice,
     run_libreoffice_batch,
 )
 from core.utils.logger import AppLogger, timed_operation
+from core.utils.subprocess_paths import (
+    normalize_optional_subprocess_path,
+    normalize_subprocess_path,
+)
 
 
 class LibreOfficeFormatConverter:
@@ -100,14 +106,6 @@ class LibreOfficeFormatConverter:
             if on_log:
                 on_log(msg)
 
-        def progress(curr, total, message):
-            if on_progress:
-                on_progress(curr, total, message)
-
-        def finished(ok, fail):
-            if on_finished:
-                on_finished(ok, fail)
-
         self._is_running = True
         total = len(file_paths)
 
@@ -115,7 +113,8 @@ class LibreOfficeFormatConverter:
         if not soffice_path:
             log("❌ LibreOffice 未安装或不可用")
             self._logger.error("LibreOffice 不可用")
-            finished(0, total)
+            if on_finished:
+                on_finished(0, total)
             self._is_running = False
             return
 
@@ -141,28 +140,62 @@ class LibreOfficeFormatConverter:
             else:
                 self._logger.error(f"转换失败: {input_path} - {error_msg or '未知错误'}")
 
-        success, fail = run_libreoffice_batch(
-            file_paths,
-            soffice_path,
-            output_format,
-            output_dir,
-            format_validator=_validate_format,
-            on_log=log,
-            on_progress=progress,
-            on_item_result=_on_item_result,
-            should_stop=lambda: not self._is_running,
-            stop_message="⏹️ 任务已停止",
-        )
+        resolved_output_dir = normalize_optional_subprocess_path(output_dir)
+        grouped: Dict[str, List[str]] = {}
+        for path in file_paths:
+            target_dir = (
+                resolved_output_dir
+                if resolved_output_dir
+                else os.path.dirname(normalize_subprocess_path(path))
+            )
+            group_key = os.path.normcase(os.path.normpath(target_dir))
+            grouped.setdefault(group_key, []).append(path)
 
-        if not self._is_running:
-            self._logger.info("用户停止任务")
+        success = 0
+        fail = 0
+        completed = 0
+
+        def _forward_progress(_cur: int, _group_total: int, file_name: str) -> None:
+            nonlocal completed
+            completed += 1
+            if on_progress:
+                on_progress(completed, total, file_name)
+
+        def _process_group(group_paths: List[str]) -> None:
+            nonlocal success, fail
+            group_ok, group_fail = run_libreoffice_batch(
+                group_paths,
+                soffice_path,
+                output_format,
+                output_dir,
+                format_validator=_validate_format,
+                on_log=on_log,
+                on_progress=_forward_progress,
+                on_item_result=_on_item_result,
+                should_stop=lambda: not self._is_running,
+                stop_message="⏹️ 任务已停止",
+            )
+            success += group_ok
+            fail += group_fail
+
+        try:
+            batch_run(
+                grouped.values(),
+                _process_group,
+                on_log=on_log,
+                should_stop=lambda: not self._is_running,
+            )
+        finally:
+            if not self._is_running:
+                self._logger.info("用户停止任务")
+            self._is_running = False
 
         # 完成统计
         log("")
         log(f"✨ 转换完成！成功: {success}, 失败: {fail}")
         self._logger.info(f"批量转换完成 - 成功: {success}, 失败: {fail}")
-        finished(success, fail)
-        self._is_running = False
+        if on_finished:
+            on_finished(success, fail)
 
     def _convert_single_file(self, input_path: str, output_format: str,
                             output_dir: Optional[str], soffice_path: str) -> dict:

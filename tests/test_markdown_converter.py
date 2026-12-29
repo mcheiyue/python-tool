@@ -88,12 +88,12 @@ def test_stop_halts_batch(converter, tmp_path):
         p.write_text(f"# doc {i}", encoding="utf-8")
         files.append(str(p))
 
-    # 循环头检查 _is_running：progress 在检查之后触发，
-    # 故在 curr==0 停止时仅处理完第 0 个文件，其余跳过
+    # core/batch.py:run 使用 1-based 进度且在循环头检查 should_stop：
+    # progress 在检查之后触发，故在 curr==1 停止时仅处理完第 1 个文件，其余跳过
     events = {"finished": []}
 
     def on_progress(curr, total, msg):
-        if curr == 0:
+        if curr == 1:
             converter.stop()
 
     converter.convert_markdown_to_html(
@@ -118,7 +118,7 @@ def test_log_and_progress_callbacks(converter, tmp_path):
     )
 
     assert any("成功" in m for m in logs)
-    assert (0, 1) in progress and (1, 1) in progress
+    assert progress == [(1, 1)]
 
 
 def test_sanitize_markdown_html_strips_xss_vectors():
