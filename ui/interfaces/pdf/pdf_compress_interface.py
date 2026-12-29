@@ -2,7 +2,6 @@ import os
 from PyQt6 import sip
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QApplication
 from PyQt6.QtGui import QFont
-from PyQt6.QtCore import QSettings # Keep QSettings for backward compatibility if needed, but we prefer ConfigLoader
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PushButton,
                             PrimaryPushButton, TextEdit,
                             LineEdit, ComboBox, IconWidget, FluentIcon as FIF)

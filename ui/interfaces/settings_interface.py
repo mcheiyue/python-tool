@@ -2,7 +2,7 @@ import os
 import webbrowser
 import subprocess
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel
-from PyQt6.QtCore import QSettings, Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, IconWidget,
                              ComboBox, Theme, setTheme, FluentIcon as FIF,
                              PushButton, ToolButton, CaptionLabel,
@@ -50,8 +50,8 @@ class SettingsInterface(QWidget):
         bind_label(self.label, self.combo, description="选择应用的外观主题模式")
         
         # Load saved theme
-        self.settings = QSettings("AI_Office_Tool", "Config")
-        mode = self.settings.value("themeMode", "Auto")
+        config = ConfigLoader()
+        mode = config.get("app.theme_mode", "Auto")
         if mode == "Light":
             self.combo.setCurrentIndex(1)
         elif mode == "Dark":
@@ -86,7 +86,6 @@ class SettingsInterface(QWidget):
         bind_label(self.plugin_label, self.plugin_combo, description="选择外部工具插件的解压加载模式")
 
         # Load plugin mode
-        config = ConfigLoader()
         plugin_mode = config.get("app.plugin_mode", "persistent")
         if plugin_mode == "persistent":
             self.plugin_combo.setCurrentIndex(1)
@@ -474,13 +473,13 @@ class SettingsInterface(QWidget):
     def on_changed(self, index):
         if index == 0:
             setTheme(Theme.AUTO)
-            self.settings.setValue("themeMode", "Auto")
+            ConfigLoader().set("app.theme_mode", "Auto")
         elif index == 1:
             setTheme(Theme.LIGHT)
-            self.settings.setValue("themeMode", "Light")
+            ConfigLoader().set("app.theme_mode", "Light")
         elif index == 2:
             setTheme(Theme.DARK)
-            self.settings.setValue("themeMode", "Dark")
+            ConfigLoader().set("app.theme_mode", "Dark")
 
     def on_plugin_mode_changed(self, index):
         mode = "persistent" if index == 1 else "temporary"

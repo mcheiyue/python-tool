@@ -256,3 +256,39 @@ def test_failed_replace_does_not_pollute_shared_cache(config_env, monkeypatch):
 
     assert ConfigLoader().get("app.theme") == "Dark"
 
+
+def test_has_user_key_distinguishes_explicit_user_config_from_defaults(config_env):
+    """has_user_key 仅在用户 config.json 显式定义对应键路径时返回 True。"""
+    config_dir, user_root = config_env
+    _write(config_dir / "default.json", {"app": {"theme_mode": "Auto", "language": "zh_CN"}})
+    ConfigLoader.clear_cache()
+
+    cfg = ConfigLoader()
+    assert cfg.get("app.theme_mode") == "Auto"
+    assert cfg.has_user_key("app.theme_mode") is False
+
+    # 用户配置存在但未包含 app.theme_mode
+    _write(user_root / "config.json", {"app": {"language": "en_US"}})
+    assert cfg.has_user_key("app.theme_mode") is False
+    assert cfg.has_user_key("app.language") is True
+
+    # 通过 set 写入后视为显式定义
+    cfg.set("app.theme_mode", "Dark")
+    assert cfg.has_user_key("app.theme_mode") is True
+
+
+def test_has_user_key_handles_invalid_user_config_safely(config_env):
+    """用户 config.json 损坏或中间节点非字典时，has_user_key 安全返回 False。"""
+    config_dir, user_root = config_env
+    _write(config_dir / "default.json", {"app": {"theme_mode": "Auto"}})
+    ConfigLoader.clear_cache()
+
+    user_cfg = user_root / "config.json"
+    user_cfg.write_text("{not-valid-json", encoding="utf-8")
+    cfg = ConfigLoader()
+    assert cfg.has_user_key("app.theme_mode") is False
+
+    _write(user_cfg, {"app": "not-a-dict"})
+    assert cfg.has_user_key("app.theme_mode") is False
+
+

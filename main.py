@@ -17,6 +17,38 @@ from app.container import AppContainer
 # 导入主窗口
 from ui.main_window import MainWindow
 
+THEME_MODE_CONFIG_KEY = "app.theme_mode"
+VALID_THEME_MODES = ("Auto", "Light", "Dark")
+
+
+def resolve_startup_theme_mode(config, settings_factory=None) -> str:
+    """从 ConfigLoader 解析启动主题；用户配置缺失时执行一次性 QSettings 回退迁移。"""
+    if config.has_user_key(THEME_MODE_CONFIG_KEY):
+        theme_mode = config.get(THEME_MODE_CONFIG_KEY, "Auto")
+        return theme_mode if isinstance(theme_mode, str) and theme_mode in VALID_THEME_MODES else "Auto"
+
+    factory = settings_factory or (lambda: QSettings("AI_Office_Tool", "Config"))
+    legacy_theme = factory().value("themeMode", None)
+    if isinstance(legacy_theme, str) and legacy_theme in VALID_THEME_MODES:
+        config.set(THEME_MODE_CONFIG_KEY, legacy_theme)
+        return legacy_theme
+
+    default_theme = config.get(THEME_MODE_CONFIG_KEY, "Auto")
+    return default_theme if isinstance(default_theme, str) and default_theme in VALID_THEME_MODES else "Auto"
+
+
+def apply_startup_theme(config, settings_factory=None) -> str:
+    """解析并应用启动主题（必须在 QApplication 初始化之后调用）。"""
+    theme_mode = resolve_startup_theme_mode(config, settings_factory=settings_factory)
+    if theme_mode == "Light":
+        setTheme(Theme.LIGHT)
+    elif theme_mode == "Dark":
+        setTheme(Theme.DARK)
+    else:
+        setTheme(Theme.AUTO)
+    return theme_mode
+
+
 if __name__ == "__main__":
     # 1. 安装全局异常捕获 (Crash Handler)
     # 尽早安装，以便捕获启动过程中的错误
@@ -40,17 +72,9 @@ if __name__ == "__main__":
     # 必须先创建 QApplication 实例
     app = QApplication(sys.argv)
     
-    # 加载主题设置（使用 QSettings，与设置界面保持一致）
+    # 加载主题设置（通过 ConfigLoader 读取，缺失时一次性从 QSettings 回退迁移）
     # 注意：setTheme 必须在 QApplication 创建之后调用，否则主题设置可能被系统主题变化覆盖
-    settings = QSettings("AI_Office_Tool", "Config")
-    theme_mode = settings.value("themeMode", "Auto")
-    
-    if theme_mode == "Light":
-        setTheme(Theme.LIGHT)
-    elif theme_mode == "Dark":
-        setTheme(Theme.DARK)
-    else:
-        setTheme(Theme.AUTO)
+    apply_startup_theme(container.config)
     
     # 将容器注入主窗口
     w = MainWindow(container)
