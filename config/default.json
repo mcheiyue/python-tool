@@ -1,50 +1,10 @@
 {
     "app": {
         "theme_mode": "Auto",
-        "language": "zh_CN",
-        "version": "1.0.0",
         "plugin_mode": "persistent",
         "notification_timing": "extended"
     },
     "dependencies": {
-        "ghostscript": {
-            "path": ""
-        },
         "disabled_tools": []
-    },
-    "plugins": {
-        "enabled": {
-            "pandoc": true,
-            "mathjax": true,
-            "highlight": true
-        },
-        "settings": {
-            "pandoc": {
-                "custom_path": "",
-                "latex_engine": "xelatex"
-            },
-            "mathjax": {
-                "use_cdn": true
-            },
-            "highlight": {
-                "style": "default"
-            }
-        },
-        "preferred_plugins": {
-            "markdown_to_pdf": null,
-            "markdown_to_docx": "pandoc",
-            "html_to_docx": "pandoc",
-            "math_render": "mathjax",
-            "syntax_highlight": "highlight"
-        }
-    },
-    "pdf": {
-        "compress": {
-            "quality": "/printer",
-            "default_output_dir": "Compressed"
-        },
-        "merge": {
-            "default_output_name": "merged.pdf"
-        }
     }
 }

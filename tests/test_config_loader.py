@@ -4,6 +4,7 @@
 新增默认键不丢失、点号路径取值、缺失键回落默认值。
 """
 import json
+from pathlib import Path
 
 import pytest
 
@@ -290,5 +291,32 @@ def test_has_user_key_handles_invalid_user_config_safely(config_env):
 
     _write(user_cfg, {"app": "not-a-dict"})
     assert cfg.has_user_key("app.theme_mode") is False
+
+
+def _flatten_leaf_keys(data, prefix=""):
+    keys = set()
+    for key, value in data.items():
+        full_key = f"{prefix}.{key}" if prefix else key
+        if isinstance(value, dict) and value:
+            keys.update(_flatten_leaf_keys(value, full_key))
+        else:
+            keys.add(full_key)
+    return keys
+
+
+def test_repository_default_config_contains_only_allowed_leaf_keys():
+    """防止 config/default.json 再次引入未使用的叶子配置项或空父级分组。"""
+    default_config_path = Path(__file__).resolve().parents[1] / "config" / "default.json"
+    data = json.loads(default_config_path.read_text(encoding="utf-8"))
+
+    assert isinstance(data, dict)
+    expected_keys = {
+        "app.theme_mode",
+        "app.plugin_mode",
+        "app.notification_timing",
+        "dependencies.disabled_tools",
+    }
+    assert _flatten_leaf_keys(data) == expected_keys
+
 
 
