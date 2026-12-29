@@ -164,6 +164,110 @@ def test_color_extractor_reports_missing_image(tmp_path):
     assert results == [] and err, f"缺图应报空结果+错误：{(results, err)}"
 
 
+@pytest.mark.parametrize(
+    ("filename", "mode", "size", "color", "save_kwargs", "expected_channel"),
+    [
+        ("large.jpg", "RGB", (1600, 1200), (220, 30, 30), {"format": "JPEG", "quality": 90}, "r"),
+        ("small.jpg", "RGB", (64, 64), (30, 200, 40), {"format": "JPEG", "quality": 90}, "g"),
+        ("gray.jpg", "L", (800, 600), 180, {"format": "JPEG", "quality": 90}, "gray"),
+        ("cmyk.jpg", "CMYK", (800, 600), (0, 255, 255, 0), {"format": "JPEG", "quality": 90}, "r"),
+        ("rgb.png", "RGB", (200, 200), (30, 40, 220), {"format": "PNG"}, "b"),
+        ("alpha.png", "RGBA", (200, 200), (20, 210, 40, 180), {"format": "PNG"}, "g"),
+        ("palette.png", "P", (200, 200), None, {"format": "PNG"}, "r"),
+    ],
+)
+def test_color_extractor_supports_common_image_formats_and_modes(
+    tmp_path, filename, mode, size, color, save_kwargs, expected_channel
+):
+    path = tmp_path / filename
+    if mode == "P":
+        img = Image.new("RGB", size, (230, 20, 20)).convert("P", palette=Image.Palette.ADAPTIVE)
+    else:
+        img = Image.new(mode, size, color)
+    img.save(path, **save_kwargs)
+
+    events = []
+    logs = []
+    ColorExtractor().extract(
+        str(path),
+        n_colors=4,
+        on_log=logs.append,
+        on_finished=lambda res, err: events.append((res, err)),
+    )
+
+    assert len(events) == 1, "on_finished 必须恰好调用一次"
+    results, err = events[0]
+    assert err == "", f"{filename} 不应报错：{err}"
+    assert results, f"{filename} 必须提取出至少一种颜色"
+    assert len(results) <= 4
+    assert any("提取完成" in msg for msg in logs), f"缺少完成日志：{logs}"
+
+    for item in results:
+        assert set(item.keys()) == {"rgb", "hex", "proportion"}, f"字段契约不符：{item}"
+        r, g, b = item["rgb"]
+        assert all(isinstance(v, int) and 0 <= v <= 255 for v in (r, g, b)), f"RGB 非法：{item}"
+        assert re.fullmatch(r"#[0-9a-f]{6}", item["hex"]), f"hex 格式非法：{item}"
+        assert item["hex"] == f"#{r:02x}{g:02x}{b:02x}", f"rgb 与 hex 不一致：{item}"
+        assert 0 < item["proportion"] <= 1, f"占比越界：{item}"
+
+    top_r, top_g, top_b = results[0]["rgb"]
+    assert results[0]["proportion"] > 0.85, f"{filename} 主色占比异常：{results}"
+    if expected_channel == "r":
+        assert top_r > 180 and top_g < 80 and top_b < 80, f"{filename} 主色应偏红：{results[0]}"
+    elif expected_channel == "g":
+        assert top_g > 150 and top_r < 80 and top_b < 80, f"{filename} 主色应偏绿：{results[0]}"
+    elif expected_channel == "b":
+        assert top_b > 180 and top_r < 80 and top_g < 80, f"{filename} 主色应偏蓝：{results[0]}"
+    elif expected_channel == "gray":
+        assert abs(top_r - top_g) <= 5 and abs(top_g - top_b) <= 5 and top_r > 140, (
+            f"{filename} 主色应为浅灰：{results[0]}"
+        )
+
+
+def test_color_extractor_invokes_draft_before_resize_for_jpeg(tmp_path, monkeypatch):
+    """回归测试：确保 ColorExtractor 在 resize 前调用 img.draft('RGB', (150, 150)) 以触发 JPEG DCT 降采样。"""
+    from PIL import JpegImagePlugin
+
+    jpg_path = tmp_path / "large_4k_like.jpg"
+    Image.new("RGB", (1600, 1200), (200, 50, 50)).save(jpg_path, format="JPEG", quality=90)
+
+    call_order = []
+    draft_calls = []
+    resize_input_sizes = []
+
+    orig_draft = JpegImagePlugin.JpegImageFile.draft
+    orig_resize = Image.Image.resize
+
+    def spy_draft(self, mode, size):
+        call_order.append("draft")
+        draft_calls.append((mode, size))
+        return orig_draft(self, mode, size)
+
+    def spy_resize(self, size, *args, **kwargs):
+        call_order.append("resize")
+        resize_input_sizes.append(self.size)
+        return orig_resize(self, size, *args, **kwargs)
+
+    monkeypatch.setattr(JpegImagePlugin.JpegImageFile, "draft", spy_draft)
+    monkeypatch.setattr(Image.Image, "resize", spy_resize)
+
+    events = []
+    ColorExtractor().extract(
+        str(jpg_path), n_colors=4, on_finished=lambda res, err: events.append((res, err))
+    )
+
+    assert len(events) == 1
+    results, err = events[0]
+    assert err == "" and results
+    assert draft_calls == [("RGB", (150, 150))], f"应调用 draft('RGB', (150, 150))，实得：{draft_calls}"
+    assert call_order[:2] == ["draft", "resize"], f"draft 必须在 resize 之前调用，实得顺序：{call_order}"
+    assert resize_input_sizes, "应调用 resize"
+    decoded_w, decoded_h = resize_input_sizes[0]
+    assert decoded_w < 1600 and decoded_h < 1200, (
+        f"JPEG 在 resize 前应已完成 DCT 降采样，实得尺寸：{resize_input_sizes[0]}"
+    )
+
+
 # ---------- 13. PDFPageRenderer：多页命名 + 页范围截断 + GS 回退 ----------
 
 
