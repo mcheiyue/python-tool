@@ -4,7 +4,7 @@ import os
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, 
                              QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView)
 from PyQt6.QtGui import QFont, QColor
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PrimaryPushButton,
                             PushButton, TextEdit, LineEdit,
                             FluentIcon as FIF)
@@ -34,10 +34,20 @@ class BatchRenameInterface(QWidget):
     
     MAX_FILES = 10000      # 最大文件数
     MAX_DEPTH = 10         # 最大递归深度
+    _TEMPLATE_DEBOUNCE_MS = 150
+    _CONFLICT_COLOR = QColor("#C42B1C")
+    _READY_COLOR = QColor("#107C10")
 
     def __init__(self, parent=None):
         super().__init__(parent=parent)
         self.setObjectName("batch_rename_interface")
+
+        # 预览脏状态与防抖定时器（需在信号连接前初始化）
+        self._preview_valid = False
+        self._template_change_timer = QTimer(self)
+        self._template_change_timer.setSingleShot(True)
+        self._template_change_timer.setInterval(self._TEMPLATE_DEBOUNCE_MS)
+        self._template_change_timer.timeout.connect(self.on_template_changed)
         
         self.vbox = QVBoxLayout(self)
         self.vbox.setContentsMargins(*Margins.PAGE)
@@ -62,7 +72,7 @@ class BatchRenameInterface(QWidget):
         self.template_edit.setPlaceholderText("例如: {name}_{index} 或 文件_{date}_{index3}")
         self.template_edit.setText("{name}_{index}")
         bind_label(self.template_label, self.template_edit, description="输入批量重命名模板，支持 {name}、{index}、{date} 等变量")
-        self.template_edit.textChanged.connect(self.on_template_changed)
+        self.template_edit.textChanged.connect(self._schedule_template_changed)
         
         self.template_input_layout.addWidget(self.template_label)
         self.template_input_layout.addWidget(self.template_edit, 1)
@@ -87,6 +97,7 @@ class BatchRenameInterface(QWidget):
         self.index_edit.setText("1")
         self.index_edit.setFixedWidth(80)
         bind_label(self.index_label, self.index_edit, description="设置重命名序号的起始数字")
+        self.index_edit.textChanged.connect(self._schedule_template_changed)
         self.index_layout.addWidget(self.index_label)
         self.index_layout.addWidget(self.index_edit)
         self.index_layout.addStretch(1)
@@ -224,34 +235,74 @@ class BatchRenameInterface(QWidget):
                 count += 1
         
         if count > 0:
+            self._template_change_timer.stop()
+            self._preview_valid = False
+            self.rename_plan = []
+            self.execute_btn.setEnabled(False)
             notify_success("成功", f"已添加 {count} 个文件", parent=self)
             self.update_file_list()
             self.preview_btn.setEnabled(len(self.files) > 0)
     
     def clear_files(self):
         """清空文件列表"""
+        self._template_change_timer.stop()
+        self._preview_valid = False
         self.files = []
         self._file_set.clear()
         self.rename_plan = []
         self.table.setRowCount(0)
         self.preview_btn.setEnabled(False)
         self.execute_btn.setEnabled(False)
+
+    def _set_table_item(self, row: int, col: int, text: str, color: QColor | None = None):
+        """复用或创建单元格项，避免批量更新时重复分配 QTableWidgetItem"""
+        item = self.table.item(row, col)
+        if item is None:
+            item = QTableWidgetItem(text)
+            self.table.setItem(row, col, item)
+        else:
+            item.setText(text)
+        if color is not None:
+            item.setForeground(color)
+        else:
+            item.setData(Qt.ItemDataRole.ForegroundRole, None)
+        return item
+
+    def _schedule_template_changed(self, *_args):
+        """模板或起始序号变更时防抖触发预览失效"""
+        if not self._preview_valid or not self.files:
+            return
+        self.execute_btn.setEnabled(False)
+        self._template_change_timer.start()
     
     def update_file_list(self):
         """更新文件列表显示"""
-        self.table.setRowCount(len(self.files))
-        for i, path in enumerate(self.files):
-            self.table.setItem(i, 0, QTableWidgetItem(os.path.basename(path)))
-            self.table.setItem(i, 1, QTableWidgetItem(""))
-            self.table.setItem(i, 2, QTableWidgetItem("待预览"))
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(self.files))
+            for i, path in enumerate(self.files):
+                self._set_table_item(i, 0, os.path.basename(path))
+                self._set_table_item(i, 1, "")
+                self._set_table_item(i, 2, "待预览")
+        finally:
+            self.table.setUpdatesEnabled(True)
     
     def on_template_changed(self):
-        """模板改变时，清空预览"""
+        """模板改变时，清空预览（每次有效预览后最多重置一次）"""
+        self._template_change_timer.stop()
+        if not self._preview_valid:
+            return
+        self._preview_valid = False
+        self.rename_plan = []
+        self.execute_btn.setEnabled(False)
         if len(self.files) > 0:
-            for i in range(self.table.rowCount()):
-                self.table.setItem(i, 1, QTableWidgetItem(""))
-                self.table.setItem(i, 2, QTableWidgetItem("模板已更改，请重新预览"))
-            self.execute_btn.setEnabled(False)
+            self.table.setUpdatesEnabled(False)
+            try:
+                for i in range(self.table.rowCount()):
+                    self._set_table_item(i, 1, "")
+                    self._set_table_item(i, 2, "模板已更改，请重新预览")
+            finally:
+                self.table.setUpdatesEnabled(True)
     
     def preview_rename(self):
         """预览重命名结果"""
@@ -274,31 +325,30 @@ class BatchRenameInterface(QWidget):
             notify_error("错误", "起始序号必须是数字", parent=self)
             return
         
-        # 生成预览
+        # 取消尚未触发的防抖重置并生成预览
+        self._template_change_timer.stop()
         self.rename_plan = self.renamer.preview(self.files, template, start_index)
         
-        # 更新表格
+        # 批量更新表格
         conflict_count = 0
-        for i, plan in enumerate(self.rename_plan):
-            # 原文件名
-            self.table.setItem(i, 0, QTableWidgetItem(plan['original_name']))
-            
-            # 新文件名
-            new_name_item = QTableWidgetItem(plan['new_name'])
-            if plan['conflict']:
-                new_name_item.setForeground(QColor("#C42B1C"))  # 红色
-            self.table.setItem(i, 1, new_name_item)
-            
-            # 状态
-            if plan['conflict']:
-                status_item = QTableWidgetItem(f"⚠️ {plan['conflict_msg']}")
-                status_item.setForeground(QColor("#C42B1C"))
-                conflict_count += 1
-            else:
-                status_item = QTableWidgetItem("✅ 就绪")
-                status_item.setForeground(QColor("#107C10"))  # 绿色
-            
-            self.table.setItem(i, 2, status_item)
+        self.table.setUpdatesEnabled(False)
+        try:
+            if self.table.rowCount() != len(self.rename_plan):
+                self.table.setRowCount(len(self.rename_plan))
+            for i, plan in enumerate(self.rename_plan):
+                # 原文件名
+                self._set_table_item(i, 0, plan['original_name'])
+                
+                # 新文件名
+                if plan['conflict']:
+                    self._set_table_item(i, 1, plan['new_name'], self._CONFLICT_COLOR)
+                    self._set_table_item(i, 2, f"⚠️ {plan['conflict_msg']}", self._CONFLICT_COLOR)
+                    conflict_count += 1
+                else:
+                    self._set_table_item(i, 1, plan['new_name'])
+                    self._set_table_item(i, 2, "✅ 就绪", self._READY_COLOR)
+        finally:
+            self.table.setUpdatesEnabled(True)
         
         # 显示结果
         if conflict_count > 0:
@@ -310,6 +360,7 @@ class BatchRenameInterface(QWidget):
         else:
             notify_success("成功", "预览完成，无冲突", parent=self)
         
+        self._preview_valid = True
         self.execute_btn.setEnabled(True)
     
     def execute_rename(self):

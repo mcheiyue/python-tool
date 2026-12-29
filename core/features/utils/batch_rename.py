@@ -5,7 +5,9 @@
 import os
 import re
 from datetime import datetime
-from typing import List, Dict, Tuple
+from typing import Dict, List, Optional, Set, Tuple
+
+_ILLEGAL_CHARS_RE = re.compile(r'[<>:"/\\|?*]')
 
 
 class BatchRenamer:
@@ -21,6 +23,58 @@ class BatchRenamer:
     - {time}: 时间 (HHMMSS)
     - {datetime}: 日期时间 (YYYYMMDD_HHMMSS)
     """
+
+    def _prepare_template(self, template: str) -> Tuple[str, bool, bool, bool, bool]:
+        """预解析模板占位符并一次性完成时间变量格式化"""
+        has_name = '{name}' in template
+        has_ext = '{ext}' in template
+        has_index = '{index}' in template
+        has_index3 = '{index3}' in template
+        has_date = '{date}' in template
+        has_time = '{time}' in template
+        has_datetime = '{datetime}' in template
+
+        prepared = template
+        if has_date or has_time or has_datetime:
+            now = datetime.now()
+            if has_date:
+                prepared = prepared.replace('{date}', now.strftime('%Y%m%d'))
+            if has_time:
+                prepared = prepared.replace('{time}', now.strftime('%H%M%S'))
+            if has_datetime:
+                prepared = prepared.replace('{datetime}', now.strftime('%Y%m%d_%H%M%S'))
+
+        return prepared, has_name, has_ext, has_index, has_index3
+
+    def _apply_prepared_template(
+        self,
+        basename: str,
+        prepared_template: str,
+        has_name: bool,
+        has_ext: bool,
+        has_index: bool,
+        has_index3: bool,
+        index: int,
+    ) -> str:
+        """使用预解析后的模板上下文生成单个文件的新文件名"""
+        name, ext = os.path.splitext(basename)
+
+        result = prepared_template
+        if has_name:
+            result = result.replace('{name}', name)
+        if has_ext:
+            result = result.replace('{ext}', ext.lstrip('.'))
+        if has_index:
+            result = result.replace('{index}', f"{index:02d}")
+        if has_index3:
+            result = result.replace('{index3}', f"{index:03d}")
+
+        # 如果模板中没有扩展名，自动添加
+        if not has_ext and not result.endswith(ext):
+            result += ext
+
+        # 清理非法字符（Windows 文件名限制）
+        return _ILLEGAL_CHARS_RE.sub('_', result)
     
     def preview(self, files: List[str], template: str, start_index: int = 1) -> List[Dict]:
         """
@@ -32,10 +86,24 @@ class BatchRenamer:
         :return: 重命名计划列表
         """
         results = []
+        if not files:
+            return results
+
+        prepared_template, has_name, has_ext, has_index, has_index3 = self._prepare_template(template)
+        dir_entries_cache: Dict[str, Optional[Set[str]]] = {}
         
         for i, path in enumerate(files):
             try:
-                new_name = self._apply_template(path, template, start_index + i)
+                basename = os.path.basename(path)
+                new_name = self._apply_prepared_template(
+                    basename,
+                    prepared_template,
+                    has_name,
+                    has_ext,
+                    has_index,
+                    has_index3,
+                    start_index + i,
+                )
                 dir_path = os.path.dirname(path)
                 new_path = os.path.join(dir_path, new_name)
                 
@@ -46,13 +114,29 @@ class BatchRenamer:
                 if new_path == path:
                     conflict = True
                     conflict_msg = "与原文件名相同"
-                elif os.path.exists(new_path):
-                    conflict = True
-                    conflict_msg = "目标文件已存在"
+                else:
+                    dir_key = os.path.normcase(dir_path)
+                    if dir_key not in dir_entries_cache:
+                        try:
+                            dir_entries_cache[dir_key] = {
+                                os.path.normcase(entry)
+                                for entry in os.listdir(dir_path or ".")
+                            }
+                        except OSError:
+                            dir_entries_cache[dir_key] = None
+
+                    existing_entries = dir_entries_cache[dir_key]
+                    if existing_entries is not None and new_name not in ("", ".", ".."):
+                        if os.path.normcase(new_name) in existing_entries:
+                            conflict = True
+                            conflict_msg = "目标文件已存在"
+                    elif os.path.exists(new_path):
+                        conflict = True
+                        conflict_msg = "目标文件已存在"
                 
                 results.append({
                     'original': path,
-                    'original_name': os.path.basename(path),
+                    'original_name': basename,
                     'new_name': new_name,
                     'new_path': new_path,
                     'conflict': conflict,
@@ -125,39 +209,16 @@ class BatchRenamer:
         :param index: 当前序号
         :return: 新文件名
         """
-        # 分离文件名和扩展名
-        basename = os.path.basename(path)
-        name, ext = os.path.splitext(basename)
-        ext_clean = ext.lstrip('.')  # 移除扩展名前的点
-        
-        # 获取当前时间
-        now = datetime.now()
-        
-        # 构建替换字典
-        replacements = {
-            '{name}': name,
-            '{ext}': ext_clean,
-            '{index}': f"{index:02d}",
-            '{index3}': f"{index:03d}",
-            '{date}': now.strftime('%Y%m%d'),
-            '{time}': now.strftime('%H%M%S'),
-            '{datetime}': now.strftime('%Y%m%d_%H%M%S'),
-        }
-        
-        # 应用替换
-        result = template
-        for key, value in replacements.items():
-            result = result.replace(key, value)
-        
-        # 如果模板中没有扩展名，自动添加
-        if '{ext}' not in template and not result.endswith(ext):
-            result += ext
-        
-        # 清理非法字符（Windows 文件名限制）
-        illegal_chars = r'[<>:"/\\|?*]'
-        result = re.sub(illegal_chars, '_', result)
-        
-        return result
+        prepared_template, has_name, has_ext, has_index, has_index3 = self._prepare_template(template)
+        return self._apply_prepared_template(
+            os.path.basename(path),
+            prepared_template,
+            has_name,
+            has_ext,
+            has_index,
+            has_index3,
+            index,
+        )
     
     def validate_template(self, template: str) -> Tuple[bool, str]:
         """
