@@ -1,4 +1,3 @@
-import os
 from PIL import Image
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, 
                             QFileDialog, QLabel, QScrollArea, QFrame)
@@ -15,10 +14,24 @@ from core import task_registry
 from ui.accessibility import apply_accessible_metadata
 from ui.widgets import DragDropListWidget
 
+PREVIEW_MAX_SIZE = 300
+
+
+def _pil_to_qimage(image: Image.Image) -> QImage:
+    """将 PIL 缩略图转为持有独立像素缓冲区的 QImage，便于安全跨线程传递。"""
+    rgba = image.convert("RGBA")
+    width, height = rgba.size
+    data = rgba.tobytes("raw", "RGBA")
+    qim = QImage(data, width, height, width * 4, QImage.Format.Format_RGBA8888)
+    return qim.copy()
+
+
 class WatermarkRemoveInterface(QWidget):
     # 桥接信号：处理回调在工作线程触发，经此排队回主线程
     _log_bridged = pyqtSignal(str)
     _finished_bridged = pyqtSignal(bool, str)
+    _preview_ready_bridged = pyqtSignal(int, QImage, QImage, int, int)
+    _preview_error_bridged = pyqtSignal(int, str)
 
     def __init__(self, parent=None):
         super().__init__(parent=parent)
@@ -131,10 +144,15 @@ class WatermarkRemoveInterface(QWidget):
         # 初始化状态
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(2)
+        self.preview_pool = QThreadPool(self)
+        self.preview_pool.setMaxThreadCount(1)
+        self._preview_request_id = 0
         
         # 连接信号
         self._log_bridged.connect(self.log_text.append)
         self._finished_bridged.connect(self.on_one_finished)
+        self._preview_ready_bridged.connect(self._on_preview_ready)
+        self._preview_error_bridged.connect(self._on_preview_error)
 
     def add_files(self):
         paths, _ = QFileDialog.getOpenFileNames(
@@ -159,37 +177,74 @@ class WatermarkRemoveInterface(QWidget):
         if path:
             self.update_preview(path)
 
+    def _build_preview(self, path: str) -> tuple[QImage, QImage, int, int]:
+        """单次解码原图，全分辨率去水印后再缩略至 300x300 以内并转为独立 QImage。"""
+        with Image.open(path) as img:
+            orig_w, orig_h = img.size
+            processed_img = self.remover.process_image_data(img)
+
+            original_thumb = img.copy()
+            original_thumb.thumbnail((PREVIEW_MAX_SIZE, PREVIEW_MAX_SIZE))
+
+            processed_thumb = processed_img.copy()
+            processed_thumb.thumbnail((PREVIEW_MAX_SIZE, PREVIEW_MAX_SIZE))
+
+            return (
+                _pil_to_qimage(original_thumb),
+                _pil_to_qimage(processed_thumb),
+                orig_w,
+                orig_h,
+            )
+
+    def _run_preview_task(self, request_id: int, path: str) -> None:
+        if request_id != self._preview_request_id:
+            return
+        original_qim, processed_qim, orig_w, orig_h = self._build_preview(path)
+        if request_id != self._preview_request_id:
+            return
+        self._preview_ready_bridged.emit(
+            request_id, original_qim, processed_qim, orig_w, orig_h
+        )
+
+    def _on_preview_ready(
+        self,
+        request_id: int,
+        original_qim: QImage,
+        processed_qim: QImage,
+        orig_w: int,
+        orig_h: int,
+    ) -> None:
+        if request_id != self._preview_request_id:
+            return
+
+        self.original_image.setImage(QPixmap.fromImage(original_qim))
+        self.processed_image.setImage(QPixmap.fromImage(processed_qim))
+
+        if orig_w >= orig_h:
+            self.original_image.scaledToWidth(PREVIEW_MAX_SIZE)
+            self.processed_image.scaledToWidth(PREVIEW_MAX_SIZE)
+        else:
+            self.original_image.scaledToHeight(PREVIEW_MAX_SIZE)
+            self.processed_image.scaledToHeight(PREVIEW_MAX_SIZE)
+
+    def _on_preview_error(self, request_id: int, error_msg: str) -> None:
+        if request_id != self._preview_request_id:
+            return
+        self.log_text.append(f"预览失败: {error_msg}")
+
     def update_preview(self, path):
-        # 显示原图
-        if os.path.exists(path):
-            # 调整原图显示
-            self.original_image.setImage(path)
-            # 根据图片比例自适应
-            try:
-                with Image.open(path) as img:
-                    w, h = img.size
-                    if w >= h:
-                        self.original_image.scaledToWidth(300)
-                    else:
-                        self.original_image.scaledToHeight(300)
-                    
-                    # 生成预览
-                    processed_img = self.remover.process_image_data(img)
-                    # 将 PIL Image 转换为 QPixmap
-                    im_data = processed_img.convert("RGBA").tobytes("raw", "RGBA")
-                    qim = QImage(im_data, processed_img.size[0], processed_img.size[1], QImage.Format.Format_RGBA8888)
-                    pixmap = QPixmap.fromImage(qim)
-                    self.processed_image.setImage(pixmap)
-                    
-                    if w >= h:
-                        self.processed_image.scaledToWidth(300)
-                    else:
-                        self.processed_image.scaledToHeight(300)
-                        
-            except Exception as e:
-                self.log_text.append(f"预览失败: {str(e)}")
+        self._preview_request_id += 1
+        request_id = self._preview_request_id
+        task = PoolTask(
+            self._run_preview_task,
+            (request_id, path),
+            {},
+            on_error=lambda msg, req_id=request_id: self._preview_error_bridged.emit(req_id, msg),
+        )
+        task.start(self.preview_pool)
 
     def clear_files(self):
+        self._preview_request_id += 1
         self.list_widget.clear()
         self.log_text.clear()
         self.start_btn.setEnabled(False)
