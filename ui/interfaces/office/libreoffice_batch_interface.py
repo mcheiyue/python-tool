@@ -1,21 +1,20 @@
 """LibreOffice 批量格式转换界面"""
 
 import os
-from PyQt6 import sip
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog
 from PyQt6.QtGui import QFont
 from PyQt6.QtCore import pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PushButton, 
                             PrimaryPushButton, TextEdit,
-                            ComboBox, IconWidget, FluentIcon as FIF)
+                            ComboBox, FluentIcon as FIF)
 from ui.widgets.notifications import notify_error, notify_success, notify_warning
 
 from core.features.office.libreoffice_converter import LibreOfficeFormatConverter
 from app.container import AppContainer
-from ui.widgets import DragDropListWidget
+from ui.widgets import DragDropListWidget, ExternalToolStatusBar
 from ui.widgets.enhanced_progress import EnhancedProgressBar
 from ui.accessibility import apply_accessible_metadata, bind_label
-from ui.design_system import Colors, Margins, Spacing, bind_theme_change
+from ui.design_system import Margins, Spacing
 from ui.threads import WorkerThread, is_busy
 
 
@@ -74,20 +73,12 @@ class LibreOfficeBatchInterface(QWidget):
         self.lo_tool = AppContainer().external_tool_manager.get_tool("libreoffice")
         
         # 状态指示行
-        self.status_layout = QHBoxLayout()
-        self.status_icon = IconWidget(FIF.INFO)
-        self.status_icon.setFixedSize(18, 18)
-        self.status_label = BodyLabel("LibreOffice 状态检查中...", self)
-        
-        self.action_btn = PushButton(FIF.SETTING, "管理组件", self)
-        self.action_btn.clicked.connect(self.open_settings)
-        self.action_btn.hide()
-        
-        self.status_layout.addWidget(self.status_icon)
-        self.status_layout.addSpacing(10)
-        self.status_layout.addWidget(self.status_label)
-        self.status_layout.addStretch(1)
-        self.status_layout.addWidget(self.action_btn)
+        self.status_bar = ExternalToolStatusBar(
+            "LibreOffice",
+            lambda: self.lo_tool,
+            self,
+            ready_formatter=self._format_lo_ready,
+        )
         
         # 输出格式选择行
         self.format_layout = QHBoxLayout()
@@ -101,7 +92,7 @@ class LibreOfficeBatchInterface(QWidget):
         self.format_layout.addWidget(self.format_combo)
         self.format_layout.addStretch(1)
         
-        self.settings_layout.addLayout(self.status_layout)
+        self.settings_layout.addWidget(self.status_bar)
         self.settings_layout.addSpacing(15)
         self.settings_layout.addLayout(self.format_layout)
         
@@ -150,11 +141,7 @@ class LibreOfficeBatchInterface(QWidget):
         # 初始化
         self.converter = LibreOfficeFormatConverter()
         self.thread = None
-        self._status_worker = None
-        self._lo_available = False
-        self._status_generation = 0
-        self._status_tone = "busy"
-        bind_theme_change(self, self._apply_status_icon_theme, apply_now=False)
+        self.status_bar.availability_changed.connect(self.check_state)
         
         # 连接信号
         self._log_bridged.connect(self.append_log)
@@ -187,83 +174,31 @@ class LibreOfficeBatchInterface(QWidget):
         # 默认返回 pdf
         return 'pdf'
     
+    @property
+    def status_label(self):
+        return self.status_bar.status_label
+
+    @property
+    def _lo_available(self) -> bool:
+        return self.status_bar.is_available
+
+    @_lo_available.setter
+    def _lo_available(self, value: bool):
+        self.status_bar.is_available = value
+
+    @staticmethod
+    def _format_lo_ready(status: dict) -> str:
+        version = status.get("version") or "未知版本"
+        source = "便携版" if status.get("source") == "portable" else "系统版"
+        return f"LibreOffice 已就绪 ({source} {version})"
+
     def check_lo_status(self):
         """异步检测 LibreOffice 状态：解压/版本探测可达秒级，不能卡住 UI 线程"""
-        self._status_generation += 1
-        generation = self._status_generation
+        self.status_bar.refresh_status()
 
-        if not self.lo_tool:
-            self._lo_available = False
-            self._set_status_error("内部错误: 未找到组件管理器")
-            self.check_state()
-            return
-
-        self._set_status_busy("正在准备 LibreOffice…")
-        self.check_state()
-
-        def _apply(status, request=generation):
-            if request != self._status_generation or sip.isdeleted(self):
-                return
-            if not status or status.get("disabled"):
-                self._lo_available = False
-                self._set_status_error("LibreOffice 组件已禁用 (点击管理启用)", show_btn=True)
-            elif status.get("installed"):
-                self._lo_available = True
-                version = status.get("version") or "未知版本"
-                source = "便携版" if status.get("source") == "portable" else "系统版"
-                self._set_status_ready(f"LibreOffice 已就绪 ({source} {version})")
-            else:
-                self._lo_available = False
-                self._set_status_error("缺少 LibreOffice 组件 (点击管理安装)", show_btn=True)
-            self.check_state()
-
-        self._status_worker = self.lo_tool.refresh_status_async(_apply)
-
-    def _apply_status_icon_theme(self):
-        tone_map = {
-            "busy": Colors.text_muted,
-            "ready": Colors.success,
-            "error": Colors.error,
-        }
-        color = tone_map.get(self._status_tone, Colors.text_muted)()
-        self.status_icon.setStyleSheet(f"IconWidget {{ color: {color}; }}")
-
-    def _set_status_busy(self, text):
-        """准备中：既不是就绪也不是错误，避免把耗时解压误报成不可用"""
-        self._status_tone = "busy"
-        self.status_icon.setIcon(FIF.SYNC)
-        self._apply_status_icon_theme()
-        self.status_label.setText(text)
-        self.status_label.setTextColor(Colors.TEXT_MUTED_LIGHT, Colors.TEXT_MUTED_DARK)
-        self.action_btn.hide()
-
-    
-    def _set_status_ready(self, text):
-        """设置就绪状态"""
-        self._status_tone = "ready"
-        self.status_icon.setIcon(FIF.ACCEPT)
-        self._apply_status_icon_theme()
-        self.status_label.setText(text)
-        self.status_label.setTextColor(Colors.SUCCESS_LIGHT, Colors.SUCCESS_DARK)
-        self.action_btn.hide()
-    
-    def _set_status_error(self, text, show_btn=False):
-        """设置错误状态"""
-        self._status_tone = "error"
-        self.status_icon.setIcon(FIF.CANCEL)
-        self._apply_status_icon_theme()
-        self.status_label.setText(text)
-        self.status_label.setTextColor(Colors.ERROR_LIGHT, Colors.ERROR_DARK)
-        if show_btn:
-            self.action_btn.show()
-        else:
-            self.action_btn.hide()
-    
     def open_settings(self):
         """跳转到设置页面"""
-        window = self.window()
-        if hasattr(window, 'switch_to_settings'):
-            window.switch_to_settings()
+        self.status_bar.open_settings()
     
     def add_files(self):
         """添加文件"""
@@ -331,20 +266,11 @@ class LibreOfficeBatchInterface(QWidget):
         files = self.list_widget.get_files()
         file_count = len(files)
 
-        self._status_generation += 1
-        generation = self._status_generation
         self.start_btn.setEnabled(False)
         self.add_btn.setEnabled(False)
         self.clear_btn.setEnabled(False)
-        self._set_status_busy("正在准备 LibreOffice…")
 
-        def _ready(status, request=generation):
-            if request != self._status_generation or sip.isdeleted(self):
-                return
-            is_ready = bool(
-                status and status.get("installed") and not status.get("disabled")
-            )
-            self._lo_available = is_ready
+        def _ready(status, is_ready):
             if not is_ready:
                 notify_error("错误", "LibreOffice 不可用", parent=self)
                 self.start_btn.setEnabled(True)
@@ -367,7 +293,7 @@ class LibreOfficeBatchInterface(QWidget):
             self.thread.error.connect(lambda msg: self.on_finished(0, 1))
             self.thread.start()
 
-        self._status_worker = self.lo_tool.refresh_status_async(_ready)
+        self.status_bar.verify_ready(_ready)
     
     def on_finished(self, success, fail):
         """转换完成"""
@@ -394,5 +320,5 @@ class LibreOfficeBatchInterface(QWidget):
 
     def closeEvent(self, event):
         """关闭时使尚未返回的异步状态回调失效"""
-        self._status_generation += 1
+        self.status_bar.invalidate()
         super().closeEvent(event)
