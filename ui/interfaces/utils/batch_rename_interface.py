@@ -6,8 +6,9 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFileDialog,
 from PyQt6.QtGui import QFont, QColor
 from PyQt6.QtCore import Qt, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PrimaryPushButton,
-                            PushButton, TextEdit, InfoBar, LineEdit,
+                            PushButton, TextEdit, LineEdit,
                             FluentIcon as FIF)
+from ui.widgets.notifications import notify_error, notify_info, notify_success, notify_warning
 
 from core.features.utils import BatchRenamer
 from ui.threads import WorkerThread
@@ -199,21 +200,19 @@ class BatchRenameInterface(QWidget):
             
             # 显示警告信息
             if max_exceeded:
-                InfoBar.warning(
+                notify_warning(
                     "文件数量限制",
                     f"已达到最大文件数限制 ({self.MAX_FILES})，部分文件未添加",
-                    duration=5000,
                     parent=self
                 )
             elif depth_exceeded:
-                InfoBar.info(
+                notify_info(
                     "深度限制",
                     f"已达到最大递归深度 ({self.MAX_DEPTH} 层)，更深层级的文件未添加",
-                    duration=3000,
                     parent=self
                 )
         else:
-            InfoBar.warning("提示", "该文件夹中没有文件", parent=self)
+            notify_warning("提示", "该文件夹中没有文件", parent=self)
     
     def on_files_added(self, paths):
         """处理添加的文件"""
@@ -225,7 +224,7 @@ class BatchRenameInterface(QWidget):
                 count += 1
         
         if count > 0:
-            InfoBar.success("成功", f"已添加 {count} 个文件", duration=2000, parent=self)
+            notify_success("成功", f"已添加 {count} 个文件", parent=self)
             self.update_file_list()
             self.preview_btn.setEnabled(len(self.files) > 0)
     
@@ -257,7 +256,7 @@ class BatchRenameInterface(QWidget):
     def preview_rename(self):
         """预览重命名结果"""
         if not self.files:
-            InfoBar.warning("提示", "请先添加文件", parent=self)
+            notify_warning("提示", "请先添加文件", parent=self)
             return
         
         template = self.template_edit.text()
@@ -265,14 +264,14 @@ class BatchRenameInterface(QWidget):
         # 验证模板
         valid, msg = self.renamer.validate_template(template)
         if not valid:
-            InfoBar.error("模板错误", msg, parent=self)
+            notify_error("模板错误", msg, parent=self)
             return
         
         # 获取起始序号
         try:
             start_index = int(self.index_edit.text())
         except ValueError:
-            InfoBar.error("错误", "起始序号必须是数字", parent=self)
+            notify_error("错误", "起始序号必须是数字", parent=self)
             return
         
         # 生成预览
@@ -303,21 +302,20 @@ class BatchRenameInterface(QWidget):
         
         # 显示结果
         if conflict_count > 0:
-            InfoBar.warning(
+            notify_warning(
                 "警告", 
                 f"预览完成，发现 {conflict_count} 个冲突，这些文件将被跳过",
-                duration=3000,
                 parent=self
             )
         else:
-            InfoBar.success("成功", "预览完成，无冲突", duration=2000, parent=self)
+            notify_success("成功", "预览完成，无冲突", parent=self)
         
         self.execute_btn.setEnabled(True)
     
     def execute_rename(self):
         """执行重命名"""
         if not self.rename_plan:
-            InfoBar.warning("提示", "请先预览重命名结果", parent=self)
+            notify_warning("提示", "请先预览重命名结果", parent=self)
             return
         
         # 禁用按钮
@@ -358,8 +356,8 @@ class BatchRenameInterface(QWidget):
         self._restore_ui()
         # execute 把冲突跳过与重命名异常都记入返回值且从不抛异常，故部分失败也走本回调
         success, fail = result or (0, 0)
-        if fail > 0: InfoBar.warning("完成", f"成功 {success}, 失败 {fail}", duration=3000, parent=self)
-        else: InfoBar.success("完成", "批量重命名已完成", duration=3000, parent=self)
+        if fail > 0: notify_warning("完成", f"成功 {success}, 失败 {fail}", parent=self)
+        else: notify_success("完成", "批量重命名已完成", parent=self)
 
         # 清空列表，重新开始
         self.clear_files()
@@ -367,4 +365,4 @@ class BatchRenameInterface(QWidget):
     def on_rename_error(self, message: str):
         """重命名执行失败（WorkerThread.error）"""
         self._restore_ui()
-        InfoBar.error("失败", f"重命名出错: {message}", duration=5000, parent=self)
+        notify_error("失败", f"重命名出错: {message}", parent=self)

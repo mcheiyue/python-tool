@@ -1,10 +1,9 @@
 from PyQt6.QtWidgets import QWidget, QApplication, QScrollArea
 from PyQt6.QtGui import QPainter, QColor, QBrush, QPen, QImage
 from PyQt6.QtCore import Qt, QRect, QSize
-from qfluentwidgets import InfoBar
-
 from ui.accessibility import apply_accessible_metadata
 from ui.design_system import adaptive_outline_colors
+from ui.widgets.notifications import notify_success
 
 
 class ColorBar(QWidget):
@@ -145,10 +144,9 @@ class ColorBar(QWidget):
         if 0 <= index < len(self.color_data):
             color = self.color_data[index]
             QApplication.clipboard().setText(color['hex'])
-            InfoBar.success(
+            notify_success(
                 "已复制",
                 f"Hex 代码 {color['hex']} 已复制到剪贴板",
-                duration=1500,
                 parent=self.window(),
             )
 

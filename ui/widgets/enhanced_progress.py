@@ -4,6 +4,7 @@ from PyQt6.QtCore import Qt
 from qfluentwidgets import ProgressBar, BodyLabel, CaptionLabel
 
 from ui.design_system import Spacing, Margins, Colors
+from ui.widgets.notifications import announce_status
 
 class EnhancedProgressBar(QWidget):
     """
@@ -16,7 +17,12 @@ class EnhancedProgressBar(QWidget):
     4. 显示处理速度
     """
     
-    def __init__(self, parent=None):
+    def __init__(
+        self,
+        parent=None,
+        announce_interval_sec: float = 3.0,
+        announce_percent_step: int = 20,
+    ):
         super().__init__(parent)
         
         self.layout = QVBoxLayout(self)
@@ -45,18 +51,26 @@ class EnhancedProgressBar(QWidget):
         self._start_time = None
         self._last_update_time = None
         self._processed_count = 0
+        self._announce_interval_sec = announce_interval_sec
+        self._announce_percent_step = announce_percent_step
+        self._last_announce_time = 0.0
+        self._last_announce_percent = -1
         
     def start(self, total: int = 100):
         """开始任务"""
-        self._start_time = time.time()
-        self._last_update_time = self._start_time
+        now = time.time()
+        self._start_time = now
+        self._last_update_time = now
         self._processed_count = 0
+        self._last_announce_time = now
+        self._last_announce_percent = 0
         
         self.progress_bar.setRange(0, total)
         self.progress_bar.setValue(0)
         self.status_label.setText("开始处理...")
         self.time_label.setText("正在估算时间...")
         self.show()
+        announce_status(self, "开始处理...", assertive=False)
         
     def update_progress(self, current: int, total: int = 0, message: str = ""):
         """更新进度"""
@@ -69,9 +83,10 @@ class EnhancedProgressBar(QWidget):
             
         # 更新状态文本
         if message:
-            self.status_label.setText(f"{message} ({current}/{total})")
+            status_text = f"{message} ({current}/{total})"
         else:
-            self.status_label.setText(f"处理中... ({current}/{total})")
+            status_text = f"处理中... ({current}/{total})"
+        self.status_label.setText(status_text)
             
         # 估算剩余时间 (每 0.5 秒更新一次计算，避免过于频繁)
         now = time.time()
@@ -90,13 +105,33 @@ class EnhancedProgressBar(QWidget):
                 
             self.time_label.setText(f"约剩余 {time_str}")
             self._last_update_time = now
+
+        # 节流播报进度里程碑（每 20% 或每 3 秒，以及完成 100%）
+        effective_total = total if total > 0 else self.progress_bar.maximum()
+        percent = int(current * 100 / effective_total) if effective_total > 0 else -1
+        reached_step = (
+            percent >= 0
+            and self._last_announce_percent >= 0
+            and (percent - self._last_announce_percent) >= self._announce_percent_step
+        )
+        reached_end = percent >= 100 and self._last_announce_percent < 100
+        reached_interval = (now - self._last_announce_time) >= self._announce_interval_sec
+        if reached_step or reached_end or reached_interval:
+            announce_text = f"{status_text}，进度 {percent}%" if percent >= 0 else status_text
+            announce_status(self, announce_text, assertive=False)
+            self._last_announce_time = now
+            if percent >= 0:
+                self._last_announce_percent = percent
             
-    def stop(self):
+    def stop(self, *, announce: bool = True):
         """停止/完成"""
         self.status_label.setText("已完成")
         self.time_label.setText("")
         self.progress_bar.setValue(self.progress_bar.maximum())
         self._start_time = None
+        self._last_announce_percent = 100
+        if announce:
+            announce_status(self, "已完成", assertive=False)
     
     def reset(self):
         """重置状态"""
@@ -104,3 +139,6 @@ class EnhancedProgressBar(QWidget):
         self.status_label.setText("准备就绪")
         self.time_label.setText("")
         self._start_time = None
+        self._last_announce_time = 0.0
+        self._last_announce_percent = -1
+        announce_status(self, "准备就绪", assertive=False)

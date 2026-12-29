@@ -2,7 +2,8 @@ import os
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog
 from PyQt6.QtCore import Qt, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, PrimaryPushButton, PushButton,
-                            TextEdit, LineEdit, InfoBar, FluentIcon as FIF)
+                            TextEdit, LineEdit, FluentIcon as FIF)
+from ui.widgets.notifications import notify_success, notify_warning
 
 from core.features.text.txt_converter import TxtConverter
 from ui.accessibility import apply_accessible_metadata, bind_label
@@ -141,10 +142,10 @@ class TxtPdfInterface(QWidget):
         # 检查是否被取消
         if self.progress.is_cancelled:
             self.progress.set_complete(success=False)
-            InfoBar.warning("已取消", "转换任务已取消", duration=3000, parent=self)
+            notify_warning("已取消", "转换任务已取消", parent=self)
         else:
             self.progress.set_complete(success=(fail == 0))
             if fail > 0:
-                InfoBar.warning("完成", f"成功 {success}, 失败 {fail}", duration=3000, parent=self)
+                notify_warning("完成", f"成功 {success}, 失败 {fail}", parent=self)
             else:
-                InfoBar.success("完成", f"成功 {success}", duration=3000, parent=self)
+                notify_success("完成", f"成功 {success}", parent=self)

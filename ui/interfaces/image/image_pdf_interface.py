@@ -3,8 +3,9 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFil
 from PyQt6.QtGui import QFont
 from PyQt6.QtCore import Qt, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, RadioButton,
-                            PushButton, PrimaryPushButton, TextEdit, InfoBar, 
+                            PushButton, PrimaryPushButton, TextEdit, 
                             FluentIcon as FIF)
+from ui.widgets.notifications import notify_error, notify_success
 
 from core.features.pdf.image_to_pdf_converter import ImageToPdfConverter
 from ui.accessibility import apply_accessible_metadata, bind_label
@@ -186,5 +187,5 @@ class ImagePdfInterface(QWidget):
         ):
             control.setEnabled(True)
         self._update_controls_state()
-        if success: InfoBar.success("完成", msg, parent=self)
-        else: InfoBar.error("错误", msg, parent=self)
+        if success: notify_success("完成", msg, parent=self)
+        else: notify_error("错误", msg, parent=self)

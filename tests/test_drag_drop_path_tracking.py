@@ -307,7 +307,8 @@ class TestNoLinearScanRegressions:
         page = br_mod.BatchRenameInterface()
         monkeypatch.setattr(br_mod.os.path, "isfile", lambda p: True)
         monkeypatch.setattr(page, "update_file_list", lambda: None)
-        monkeypatch.setattr(br_mod.InfoBar, "success", lambda *a, **k: None)
+        import ui.widgets.notifications as notif_mod
+        monkeypatch.setattr(notif_mod.InfoBar, "success", lambda *a, **k: None)
 
         t0 = time.perf_counter()
         page.on_files_added(paths)

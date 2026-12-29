@@ -5,8 +5,9 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFil
 from PyQt6.QtGui import QFont, QAction, QKeySequence
 from PyQt6.QtCore import Qt, QTimer, QThreadPool, QRunnable, QObject, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, ComboBox, Slider,
-                            PushButton, PrimaryPushButton, TextEdit, InfoBar,
+                            PushButton, PrimaryPushButton, TextEdit,
                             FluentIcon as FIF)
+from ui.widgets.notifications import notify_success, notify_warning
 
 from core.features.image.image_converter import ImageConverter
 from core.operation_result import OperationStatus
@@ -329,7 +330,7 @@ class ImageConvertInterface(QWidget):
             if self._is_cancelling:
                 self.log_text.append(f"\n任务已取消: 已完成 {self.finished_count - self.cancelled_count}/{self.total - self.cancelled_count}, 成功 {self.success_count}, 失败 {self.error_count}")
                 self.progress.set_complete(success=False)
-                InfoBar.warning("已取消", f"任务已取消，已处理 {self.finished_count - self.cancelled_count} 个文件", duration=5000, parent=self)
+                notify_warning("已取消", f"任务已取消，已处理 {self.finished_count - self.cancelled_count} 个文件", parent=self)
                 self._is_cancelling = False
             else:
                 self.log_text.append(f"\n任务完成: 成功 {self.success_count}, 失败 {self.error_count}")
@@ -337,9 +338,9 @@ class ImageConvertInterface(QWidget):
                 
                 # InfoBar 通知
                 if self.error_count == 0:
-                    InfoBar.success("转换完成", f"成功处理 {self.total} 个文件", duration=5000, parent=self)
+                    notify_success("转换完成", f"成功处理 {self.total} 个文件", parent=self)
                 else:
-                    InfoBar.warning("转换完成", f"成功 {self.success_count}, 失败 {self.error_count}", duration=5000, parent=self)
+                    notify_warning("转换完成", f"成功 {self.success_count}, 失败 {self.error_count}", parent=self)
                 
             # 由于可能包含多个输出目录，这里打开第一个文件的目录
             files = self._get_all_paths()

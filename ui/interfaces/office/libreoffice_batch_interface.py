@@ -6,8 +6,9 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog
 from PyQt6.QtGui import QFont
 from PyQt6.QtCore import pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PushButton, 
-                            PrimaryPushButton, TextEdit, InfoBar,
+                            PrimaryPushButton, TextEdit,
                             ComboBox, IconWidget, FluentIcon as FIF)
+from ui.widgets.notifications import notify_error, notify_success, notify_warning
 
 from core.features.office.libreoffice_converter import LibreOfficeFormatConverter
 from app.container import AppContainer
@@ -345,7 +346,7 @@ class LibreOfficeBatchInterface(QWidget):
             )
             self._lo_available = is_ready
             if not is_ready:
-                InfoBar.error("错误", "LibreOffice 不可用", parent=self)
+                notify_error("错误", "LibreOffice 不可用", parent=self)
                 self.start_btn.setEnabled(True)
                 self.add_btn.setEnabled(True)
                 self.clear_btn.setEnabled(True)
@@ -378,14 +379,12 @@ class LibreOfficeBatchInterface(QWidget):
         self.progress.hide()
         
         if fail == 0:
-            InfoBar.success(
-                "完成", f"全部成功！共转换 {success} 个文件", 
-                duration=3000, parent=self
+            notify_success(
+                "完成", f"全部成功！共转换 {success} 个文件", parent=self
             )
         else:
-            InfoBar.warning(
-                "完成", f"成功 {success} 个，失败 {fail} 个", 
-                duration=3000, parent=self
+            notify_warning(
+                "完成", f"成功 {success} 个，失败 {fail} 个", parent=self
             )
     
     def showEvent(self, event):

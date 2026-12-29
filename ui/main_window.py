@@ -4,7 +4,7 @@ from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import QApplication, QWidget, QVBoxLayout, QLabel, QCompleter
 from qfluentwidgets import (FluentWindow, NavigationItemPosition,
                           isDarkTheme, TitleLabel, qconfig, NavigationAvatarWidget,
-                          NavigationDisplayMode, InfoBar)
+                          NavigationDisplayMode)
 
 from core.utils.fuzzy_search import FuzzySearchEngine
 from ui.accessibility import apply_accessible_metadata
@@ -18,7 +18,7 @@ from ui.navigation_extras import (
 from core.utils.lazy_loader import UILazyLoader
 from core.utils.resource_path import get_resource_path
 from core.utils.icon_provider import ThemedSvgIconEngine
-from ui.widgets import CategoryHomePage
+from ui.widgets import CategoryHomePage, notify_info
 from core import task_registry
 
 class MainWindow(FluentWindow):
@@ -98,7 +98,7 @@ class MainWindow(FluentWindow):
                 self._closing = True
                 self.stackedWidget.setEnabled(False)
                 self.navigationInterface.setEnabled(False)
-                InfoBar.info(
+                notify_info(
                     "正在退出", "正在结束后台任务，完成后将自动关闭。",
                     duration=-1, isClosable=False, parent=self,
                 )

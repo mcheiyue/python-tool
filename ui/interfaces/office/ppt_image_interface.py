@@ -3,8 +3,9 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFil
 from PyQt6.QtGui import QFont
 from PyQt6.QtCore import Qt, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, ComboBox,
-                            PushButton, PrimaryPushButton, TextEdit, LineEdit, InfoBar, 
+                            PushButton, PrimaryPushButton, TextEdit, LineEdit, 
                             FluentIcon as FIF)
+from ui.widgets.notifications import notify_success, notify_warning
 
 from core.features.office.ppt_image_exporter import PPTImageExporter
 from ui.accessibility import apply_accessible_metadata, bind_label
@@ -158,5 +159,5 @@ class PPTImageInterface(QWidget):
     def on_finished(self, success, fail):
         self.start_btn.setEnabled(True)
         self.start_btn.setText("开始转换")
-        if fail > 0: InfoBar.warning("完成", f"成功 {success}, 失败 {fail}", duration=3000, parent=self)
-        else: InfoBar.success("完成", f"成功处理 {success} 个文件", duration=3000, parent=self)
+        if fail > 0: notify_warning("完成", f"成功 {success}, 失败 {fail}", parent=self)
+        else: notify_success("完成", f"成功处理 {success} 个文件", parent=self)

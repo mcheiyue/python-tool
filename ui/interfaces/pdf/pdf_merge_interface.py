@@ -4,8 +4,9 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog
 from PyQt6.QtGui import QFont, QAction, QKeySequence
 from PyQt6.QtCore import QTimer, Qt, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, PrimaryPushButton, PushButton,
-                            TextEdit, LineEdit, ProgressBar, InfoBar,
+                            TextEdit, LineEdit, ProgressBar,
                             CardWidget, FluentIcon as FIF)
+from ui.widgets.notifications import notify_error, notify_success, notify_warning
 
 from core.features.pdf.pdf_merger import PDFMerger
 from core.operation_result import OperationStatus
@@ -249,19 +250,13 @@ class PDFMergeInterface(QWidget):
         # 检查是否被取消
         if cancelled:
             self.progress.set_complete(success=False, cancelled=True)
-            InfoBar.warning("已取消", "合并任务已取消", duration=3000, parent=self)
+            notify_warning("已取消", "合并任务已取消", parent=self)
             return
         
         self.progress.set_complete(success=success, cancelled=False)
         
         if success:
-            bar = InfoBar.success(
-                title="合并成功",
-                content=msg,
-                duration=5000,
-                parent=self
-            )
-            
+            actions = []
             output_path = self.out_edit.text().strip()
             if output_path and os.path.exists(output_path):
                 # 打开文件
@@ -276,7 +271,7 @@ class PDFMergeInterface(QWidget):
                             QDesktopServices.openUrl(QUrl.fromLocalFile(output_path))
                     QTimer.singleShot(300, do_open)
                 open_btn.clicked.connect(open_file)
-                bar.addWidget(open_btn)
+                actions.append(open_btn)
                 
                 # 打开文件夹
                 folder_btn = PushButton("打开文件夹")
@@ -290,8 +285,13 @@ class PDFMergeInterface(QWidget):
                             QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(output_path)))
                     QTimer.singleShot(300, do_open)
                 folder_btn.clicked.connect(open_folder)
-                bar.addWidget(folder_btn)
+                actions.append(folder_btn)
             
-            bar.show()
+            notify_success(
+                title="合并成功",
+                content=msg,
+                parent=self,
+                actions=actions,
+            )
         else:
-            InfoBar.error("错误", msg, duration=5000, parent=self)
+            notify_error("错误", msg, parent=self)

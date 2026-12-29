@@ -186,7 +186,7 @@ class TestColorCard:
         assert card.accessibleDescription()
 
         QApplication.clipboard().clear()
-        with patch("ui.widgets.color_card.InfoBar.success") as mock_info:
+        with patch("ui.widgets.notifications.InfoBar.success") as mock_info:
             qtbot.keyClick(card, key)
             assert QApplication.clipboard().text() == "#1A2B3C"
             mock_info.assert_called_once()
@@ -328,13 +328,13 @@ class TestColorBar:
         # Enter & Space copy focused color
         qtbot.keyClick(bar, Qt.Key.Key_Right)
         QApplication.clipboard().clear()
-        with patch("ui.widgets.color_bar.InfoBar.success") as mock_info:
+        with patch("ui.widgets.notifications.InfoBar.success") as mock_info:
             qtbot.keyClick(bar, Qt.Key.Key_Return)
             assert QApplication.clipboard().text() == "#00FF00"
             mock_info.assert_called_once()
 
         qtbot.keyClick(bar, Qt.Key.Key_Right)
-        with patch("ui.widgets.color_bar.InfoBar.success") as mock_info:
+        with patch("ui.widgets.notifications.InfoBar.success") as mock_info:
             qtbot.keyClick(bar, Qt.Key.Key_Space)
             assert QApplication.clipboard().text() == "#0000FF"
             mock_info.assert_called_once()

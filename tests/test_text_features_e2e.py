@@ -90,16 +90,18 @@ def test_code_extract_rejects_empty_extensions(qapp, monkeypatch, tmp_path):
     mod = importlib.import_module("ui.interfaces.text.code_extract_interface")
     calls = []
 
+    import ui.widgets.notifications as notif_mod
+
     class _Rec:
         @staticmethod
-        def error(title, msg, **kwargs):
-            calls.append(msg)
+        def error(title, content="", **kwargs):
+            calls.append(content)
 
         @staticmethod
-        def success(title, msg, **kwargs):
-            calls.append(msg)
+        def success(title, content="", **kwargs):
+            calls.append(content)
 
-    monkeypatch.setattr(mod, "InfoBar", _Rec)
+    monkeypatch.setattr(notif_mod, "InfoBar", _Rec)
 
     page = mod.CodeExtractInterface()
     root = tmp_path / "src"

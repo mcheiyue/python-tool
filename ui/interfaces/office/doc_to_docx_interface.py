@@ -3,8 +3,8 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog
 from PyQt6.QtGui import QFont
 from PyQt6.QtCore import pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, IconWidget, 
-                            PrimaryPushButton, PushButton, TextEdit,
-                            InfoBar, FluentIcon as FIF, CheckBox, LineEdit, MessageDialog)
+                            PrimaryPushButton, PushButton, TextEdit, FluentIcon as FIF, CheckBox, LineEdit, MessageDialog)
+from ui.widgets.notifications import notify_error, notify_success, notify_warning
 
 from app.container import AppContainer
 from ui.widgets import DragDropListWidget
@@ -172,7 +172,7 @@ class DocToDocxInterface(QWidget):
         if not self.same_dir_cb.isChecked():
             output_dir = self.output_dir_edit.text().strip()
             if not output_dir:
-                InfoBar.error("错误", "请选择输出目录", parent=self)
+                notify_error("错误", "请选择输出目录", parent=self)
                 return
 
         # 检查文件冲突 (覆盖前咨询)
@@ -230,5 +230,5 @@ class DocToDocxInterface(QWidget):
         self.start_btn.setText("开始转换")
         self.progress.stop()
         self.progress.hide()
-        if fail > 0: InfoBar.warning("完成", f"成功 {success}, 失败 {fail}", duration=3000, parent=self)
-        else: InfoBar.success("完成", f"成功 {success}", duration=3000, parent=self)
+        if fail > 0: notify_warning("完成", f"成功 {success}, 失败 {fail}", parent=self)
+        else: notify_success("完成", f"成功 {success}", parent=self)

@@ -1,6 +1,7 @@
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QScrollArea, QGridLayout, QFileDialog
 from PyQt6.QtCore import Qt, pyqtSignal
-from qfluentwidgets import SubtitleLabel, BodyLabel, Slider, InfoBar, PushButton, CardWidget
+from qfluentwidgets import SubtitleLabel, BodyLabel, Slider, PushButton, CardWidget
+from ui.widgets.notifications import notify_error, notify_success
 
 from core.features.image.color_extractor import ColorExtractor
 from ui.accessibility import bind_label
@@ -123,7 +124,7 @@ class ColorInterface(QWidget):
         self.clear_results()
         
         if error:
-            InfoBar.error("错误", error, parent=self)
+            notify_error("错误", error, parent=self)
             return
 
         # 布局结果
@@ -156,6 +157,6 @@ class ColorInterface(QWidget):
         
         if file_path:
             if self.color_bar.export_to_image(file_path):
-                InfoBar.success("导出成功", f"色条已保存至 {file_path}", parent=self)
+                notify_success("导出成功", f"色条已保存至 {file_path}", parent=self)
             else:
-                InfoBar.error("导出失败", "无法保存图片", parent=self)
+                notify_error("导出失败", "无法保存图片", parent=self)
