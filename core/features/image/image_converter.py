@@ -55,7 +55,7 @@ class ImageConverter:
                         background = Image.new('RGB', img.size, (255, 255, 255))
                         if img.mode == 'P':
                             img = img.convert('RGBA')
-                        background.paste(img, mask=img.split()[3] if len(img.split()) > 3 else None)
+                        background.paste(img, mask=img.getchannel('A') if 'A' in img.getbands() else None)
                         img = background
                     else:
                         img = img.convert('RGB')
