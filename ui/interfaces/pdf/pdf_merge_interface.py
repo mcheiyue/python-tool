@@ -4,7 +4,7 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog
 from PyQt6.QtGui import QFont, QAction, QKeySequence
 from PyQt6.QtCore import QTimer, Qt, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, PrimaryPushButton, PushButton,
-                            ToolButton, TextEdit, LineEdit, ProgressBar, InfoBar,
+                            TextEdit, LineEdit, ProgressBar, InfoBar,
                             CardWidget, FluentIcon as FIF)
 
 from core.features.pdf.pdf_merger import PDFMerger
@@ -50,26 +50,21 @@ class PDFMergeInterface(QWidget):
         self.toolbar_layout.addWidget(self.clear_btn)
         self.toolbar_layout.addStretch(1)
 
-        self.up_btn = ToolButton(FIF.UP, self)
-        self.up_btn.setToolTip("上移选中项 (Ctrl+Up)")
-        apply_accessible_metadata(self.up_btn, "上移选中项", "将当前选中的 PDF 文件向上移动一位 (Ctrl+Up)")
-        self.up_btn.clicked.connect(self.move_up)
-        
-        self.down_btn = ToolButton(FIF.DOWN, self)
-        self.down_btn.setToolTip("下移选中项 (Ctrl+Down)")
-        apply_accessible_metadata(self.down_btn, "下移选中项", "将当前选中的 PDF 文件向下移动一位 (Ctrl+Down)")
-        self.down_btn.clicked.connect(self.move_down)
-        
-        self.remove_btn = ToolButton(FIF.REMOVE, self)
-        self.remove_btn.setToolTip("移除选中项 (Delete)")
-        apply_accessible_metadata(self.remove_btn, "移除选中项", "从待合并列表中移除选中的 PDF 文件 (Delete)")
-        self.remove_btn.clicked.connect(self.remove_selected)
+        self.list_widget = DragDropListWidget(
+            self,
+            "拖拽 PDF 文件到此处，\n支持拖拽调整顺序",
+            enable_reorder=True,
+        )
+        apply_accessible_metadata(self.list_widget, "待合并 PDF 文件列表", self.list_widget.placeholder_text)
+        self.list_widget.files_dropped.connect(self.on_files_dropped)
+        self.list_widget.list_changed.connect(self.check_state)
 
-        self.toolbar_layout.addWidget(self.up_btn)
-        self.toolbar_layout.addSpacing(Spacing.XS)
-        self.toolbar_layout.addWidget(self.down_btn)
-        self.toolbar_layout.addSpacing(Spacing.MD)
-        self.toolbar_layout.addWidget(self.remove_btn)
+        self.reorder_toolbar = self.list_widget.reorder_toolbar
+        self.up_btn = self.reorder_toolbar.up_btn
+        self.down_btn = self.reorder_toolbar.down_btn
+        self.remove_btn = self.reorder_toolbar.remove_btn
+
+        self.toolbar_layout.addWidget(self.reorder_toolbar)
 
         self.vbox.addLayout(self.toolbar_layout)
 
@@ -78,10 +73,6 @@ class PDFMergeInterface(QWidget):
         self.content_layout = QHBoxLayout(self.content_card)
         self.content_layout.setContentsMargins(*Margins.CARD)
         self.content_layout.setSpacing(Spacing.MD)
-        
-        self.list_widget = DragDropListWidget(self, "拖拽 PDF 文件到此处，\n支持拖拽调整顺序")
-        apply_accessible_metadata(self.list_widget, "待合并 PDF 文件列表", self.list_widget.placeholder_text)
-        self.list_widget.files_dropped.connect(self.on_files_dropped)
         
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
@@ -133,21 +124,6 @@ class PDFMergeInterface(QWidget):
         self.run_action.setShortcut(QKeySequence("Ctrl+Return"))
         self.run_action.triggered.connect(self.start_merge)
         self.addAction(self.run_action)
-        
-        self.del_action = QAction(self)
-        self.del_action.setShortcut(QKeySequence("Delete"))
-        self.del_action.triggered.connect(self.remove_selected)
-        self.addAction(self.del_action)
-        
-        self.up_action = QAction(self)
-        self.up_action.setShortcut(QKeySequence("Ctrl+Up"))
-        self.up_action.triggered.connect(self.move_up)
-        self.addAction(self.up_action)
-        
-        self.down_action = QAction(self)
-        self.down_action.setShortcut(QKeySequence("Ctrl+Down"))
-        self.down_action.triggered.connect(self.move_down)
-        self.addAction(self.down_action)
 
         # 逻辑初始化
         self.merger = PDFMerger()
@@ -180,28 +156,15 @@ class PDFMergeInterface(QWidget):
 
     def remove_selected(self):
         if is_busy(self): return
-        # 从后往前删，避免索引偏移
-        rows = sorted([item.row() for item in self.list_widget.selectedIndexes()], reverse=True)
-        for row in rows:
-            self.list_widget.takeItem(row)
-        self.check_state()
+        self.list_widget.remove_selected()
 
     def move_up(self):
         if is_busy(self): return
-        row = self.list_widget.currentRow()
-        if row > 0:
-            item = self.list_widget.takeItem(row)
-            self.list_widget.insertItem(row-1, item)
-            self.list_widget.setCurrentRow(row-1)
+        self.list_widget.move_up()
 
     def move_down(self):
         if is_busy(self): return
-        row = self.list_widget.currentRow()
-        count = self.list_widget.count()
-        if row < count - 1 and row != -1:
-            item = self.list_widget.takeItem(row)
-            self.list_widget.insertItem(row+1, item)
-            self.list_widget.setCurrentRow(row+1)
+        self.list_widget.move_down()
 
     def browse_output(self):
         path, _ = QFileDialog.getSaveFileName(self, "保存合并文件", "merged_output.pdf", "PDF (*.pdf)")
@@ -246,7 +209,7 @@ class PDFMergeInterface(QWidget):
         self.list_widget.setEnabled(False)
         self.add_btn.setEnabled(False)
         self.clear_btn.setEnabled(False)
-        for control in (self.out_edit, self.browse_btn, self.up_btn, self.down_btn, self.remove_btn):
+        for control in (self.out_edit, self.browse_btn):
             control.setEnabled(False)
         self.log_text.clear()
         
@@ -275,12 +238,12 @@ class PDFMergeInterface(QWidget):
             self.on_finished(result.ok, result.message)
 
     def on_finished(self, success, msg, *, cancelled=False):
-        self.check_state()
         self.list_widget.setEnabled(True)
         self.add_btn.setEnabled(True)
         self.clear_btn.setEnabled(True)
-        for control in (self.out_edit, self.browse_btn, self.up_btn, self.down_btn, self.remove_btn):
+        for control in (self.out_edit, self.browse_btn):
             control.setEnabled(True)
+        self.check_state()
         self.start_btn.setText("开始合并")
         
         # 检查是否被取消
