@@ -130,3 +130,60 @@ def test_stale_cleanup_keeps_live_and_unknown_sessions(tmp_path, monkeypatch):
     assert (live / "resource.dat").read_bytes() == b"data"
     assert (unknown / "resource.dat").read_bytes() == b"data"
     assert not stale.exists()
+
+
+def test_concurrent_extract_zip_preserves_temp_dirs_and_targets(tmp_path, monkeypatch):
+    """并发调用 BundleLoader.extract_zip（临时 + 持久模式）不得损坏 _temp_dirs 或目标目录。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+
+    archives = {}
+    for name in ("tool_a", "tool_b", "tool_c", "shared"):
+        archives[name] = _make_zip(
+            tmp_path / f"{name}.zip",
+            {f"{name}-1.0/{name}.bin": (f"payload-{name}".encode("utf-8"), 0)},
+        )
+
+    # 3 个不同工具的持久解压 + 2 个同目录持久发布竞争 + 3 个临时解压，共 8 线程并发
+    tasks = [
+        ("persistent", "tool_a", archives["tool_a"]),
+        ("persistent", "tool_b", archives["tool_b"]),
+        ("persistent", "tool_c", archives["tool_c"]),
+        ("persistent", "shared", archives["shared"]),
+        ("persistent", "shared", archives["shared"]),
+        ("temp", "tool_a", archives["tool_a"]),
+        ("temp", "tool_b", archives["tool_b"]),
+        ("temp", "tool_c", archives["tool_c"]),
+    ]
+    barrier = Barrier(len(tasks))
+
+    def _run(task):
+        mode, subdir, archive = task
+        barrier.wait(timeout=5)
+        if mode == "persistent":
+            return mode, subdir, loader.extract_zip(archive, persistent=True, subdir=subdir)
+        return mode, subdir, loader.extract_zip(archive, persistent=False)
+
+    temp_results = []
+    try:
+        with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+            outcomes = list(pool.map(_run, tasks))
+
+        for mode, subdir, extracted in outcomes:
+            bin_path = Path(extracted) / f"{subdir}.bin"
+            assert bin_path.read_bytes() == f"payload-{subdir}".encode("utf-8")
+            if mode == "persistent":
+                assert extracted == str(tmp_path / "libs" / subdir)
+                assert extracted not in loader._temp_dirs
+            else:
+                temp_results.append(extracted)
+                assert extracted in loader._temp_dirs
+
+        assert len(set(temp_results)) == 3
+    finally:
+        loader.cleanup()
+        for temp_dir in temp_results:
+            assert not os.path.exists(temp_dir)
+

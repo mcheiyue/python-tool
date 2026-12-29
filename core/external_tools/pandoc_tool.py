@@ -35,8 +35,9 @@ class PandocTool(ExternalTool):
         发现链：便携目录 → 上游包装配（预置 zip/manifest）→ PATH。
         步骤 1-3 在基类 ExternalTool._resolve_executable；pandoc 无系统路径回退。
         """
-        if self._cache is not None:
-            return self._cache
+        with self._get_lock():
+            if self._cache is not None:
+                return self._cache
 
         result = {
             "found": False,
@@ -58,13 +59,14 @@ class PandocTool(ExternalTool):
                 version=self.probe_version(path),
             )
 
-        self._cache = result
+        with self._get_lock():
+            self._cache = result
         return result
 
 
     def uninstall(self) -> bool:
         """卸载便携版 Pandoc (删除目录)"""
-        self._cache = None
+        self.clear_cache()
         if not self.check_installed():
             return False
             
@@ -88,7 +90,7 @@ class PandocTool(ExternalTool):
             
         try:
             shutil.rmtree(install_dir)
-            self._cache = None
+            self.clear_cache()
             return True
         except Exception as e:
             print(f"Pandoc uninstall failed: {e}")

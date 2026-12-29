@@ -10,9 +10,8 @@ from PyQt6.QtCore import QObject, QThread, pyqtSignal
 from core import task_registry
 from core.task_registry import ManagedThread
 from core.utils.logger import AppLogger
-# 解析串行化：惰性解压是重 IO 操作，并发解压会叠加内存/磁盘峰值，
-# 故所有工具共用一把锁。_find() 不会回调其他工具，因此不存在死锁面。
-_RESOLVE_LOCK = threading.Lock()
+
+_LOCK_INIT_GUARD = threading.Lock()
 
 
 class _StatusResolver(ManagedThread):
@@ -46,10 +45,9 @@ class _StatusResolver(ManagedThread):
 
     def run(self):
         try:
-            with _RESOLVE_LOCK:
-                if self.isInterruptionRequested():
-                    return
-                result = self._tool.get_status_info()
+            if self.isInterruptionRequested():
+                return
+            result = self._tool.get_status_info()
         except Exception:
             result = None
         if not self.isInterruptionRequested():
@@ -104,17 +102,16 @@ class _ToolInstallWorker(ManagedThread):
     def run(self):
         logger = AppLogger()
         try:
-            with _RESOLVE_LOCK:
-                extracted = self._tool._install_from_package(
-                    self._tool.executable_names, self._tool.portable_subdirs,
-                    on_progress=lambda d, t: self.signals.progress.emit(d, t),
-                    should_cancel=lambda: self._cancelled,
-                )
-                if not extracted or self._cancelled:
-                    self.signals.finished.emit(False, None)
-                    return
-                self._tool.clear_cache()
-                info = self._tool._find()
+            extracted = self._tool._install_from_package(
+                self._tool.executable_names, self._tool.portable_subdirs,
+                on_progress=lambda d, t: self.signals.progress.emit(d, t),
+                should_cancel=lambda: self._cancelled,
+            )
+            if not extracted or self._cancelled:
+                self.signals.finished.emit(False, None)
+                return
+            self._tool.clear_cache()
+            info = self._tool._find()
             self.signals.finished.emit(bool(info.get("found")), info.get("version"))
         except Exception as e:
             logger.error(f"安装 {self._tool.name} 失败: {e}")
@@ -147,10 +144,27 @@ class ExternalTool(ABC):
     executable_names = ()
     portable_subdirs = ("",)
 
+    def __new__(cls, *args, **kwargs):
+        instance = super().__new__(cls)
+        instance._lock = threading.RLock()
+        return instance
+
+    def _get_lock(self) -> threading.RLock:
+        """获取当前工具实例的独立锁，仅用于保护内存缓存与状态更新。"""
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            with _LOCK_INIT_GUARD:
+                lock = getattr(self, "_lock", None)
+                if lock is None:
+                    lock = threading.RLock()
+                    self._lock = lock
+        return lock
+
     def clear_cache(self):
         """清除缓存，强制重新检测"""
-        if hasattr(self, '_cache'):
-            self._cache = None
+        with self._get_lock():
+            if hasattr(self, '_cache'):
+                self._cache = None
 
     def probe_version(self, exe_path: str) -> Optional[str]:
         """带缓存的版本探测：按 (mtime, size) 指纹命中则跳过子进程。
@@ -225,9 +239,11 @@ class ExternalTool(ABC):
         """
         from core.tools.package_store import PackageStore
         store = PackageStore()
-        prepared = getattr(self, "_package_dir", None)
+        with self._get_lock():
+            prepared = getattr(self, "_package_dir", None)
+            prepared_identity = getattr(self, "_package_identity", None)
         prepared_exe = self._exe_in_dirs(prepared, exe_names, portable_subdirs) if prepared else None
-        if prepared_exe and getattr(self, "_package_identity", None) == store.source_identity(self.name):
+        if prepared_exe and prepared_identity == store.source_identity(self.name):
             found = prepared_exe
         else:
             tool_dir = os.path.join(self.get_libs_path(), self.name)
@@ -270,9 +286,12 @@ class ExternalTool(ABC):
             validate=lambda directory: self._exe_in_dirs(directory, exe_names, portable_subdirs) is not None,
         )
         if extracted:
-            self._package_dir = extracted
-            self._package_identity = store.source_identity(self.name)
-            return self._exe_in_dirs(extracted, exe_names, portable_subdirs)
+            identity = store.source_identity(self.name)
+            exe_path = self._exe_in_dirs(extracted, exe_names, portable_subdirs)
+            with self._get_lock():
+                self._package_dir = extracted
+                self._package_identity = identity
+            return exe_path
         return None
 
     @property
@@ -325,11 +344,12 @@ class ExternalTool(ABC):
         """
         if task_registry.registry.closing:
             return None
-        resolver = getattr(self, "_resolver", None)
-        if resolver is None:
-            resolver = _StatusResolver(self)
-            resolver.resolved.connect(resolver._fan_out)
-            self._resolver = resolver
+        with self._get_lock():
+            resolver = getattr(self, "_resolver", None)
+            if resolver is None:
+                resolver = _StatusResolver(self)
+                resolver.resolved.connect(resolver._fan_out)
+                self._resolver = resolver
 
         resolver.add_callback(callback)
         if not resolver.isRunning():
