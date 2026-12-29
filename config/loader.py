@@ -203,7 +203,7 @@ class ConfigLoader:
     def get(self, key_path: str, default: Any = None) -> Any:
         """
         获取配置项，支持点号路径访问
-        例如: config.get("pdf.compress.quality")
+        例如: config.get("app.plugin_mode")
         """
         keys = key_path.split('.')
         value = self._own_config if self._own_config is not None else (self._shared_config or {})
@@ -217,7 +217,7 @@ class ConfigLoader:
     def set(self, key_path: str, value: Any):
         """
         设置配置项，支持点号路径访问
-        例如: config.set("pdf.compress.quality", "/ebook")
+        例如: config.set("app.plugin_mode", "temporary")
         """
         with self._lock:
             self._pending[key_path] = value
