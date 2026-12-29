@@ -130,3 +130,129 @@ def test_concurrent_instances_preserve_all_updated_keys(config_env):
         list(pool.map(update, range(8)))
 
     assert ConfigLoader(str(config_dir)).get("tools") == {f"tool{index}": index for index in range(8)}
+
+
+def test_repeated_lookups_reuse_cache_without_relocking_or_reparsing(config_env, monkeypatch):
+    """连续 100 次 ConfigLoader().get(...) 至多打开 1 次 config.lock、各解析 1 次 JSON。"""
+    import builtins
+
+    config_dir, user_root = config_env
+    _write(config_dir / "default.json", {"dependencies": {"disabled_tools": []}})
+    _write(user_root / "config.json", {"dependencies": {"disabled_tools": ["pandoc"]}})
+    ConfigLoader.clear_cache()
+
+    lock_opens = 0
+    json_loads = 0
+    real_open = builtins.open
+    real_json_load = loader_module.json.load
+
+    def counted_open(file, *args, **kwargs):
+        nonlocal lock_opens
+        if str(file).endswith(".lock"):
+            lock_opens += 1
+        return real_open(file, *args, **kwargs)
+
+    def counted_json_load(*args, **kwargs):
+        nonlocal json_loads
+        json_loads += 1
+        return real_json_load(*args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", counted_open)
+    monkeypatch.setattr(loader_module.json, "load", counted_json_load)
+
+    for _ in range(100):
+        assert ConfigLoader().get("dependencies.disabled_tools") == ["pandoc"]
+
+    assert lock_opens == 1
+    assert json_loads == 2  # default.json 与 config.json 各解析 1 次
+
+
+def test_mutating_returned_mutable_values_does_not_pollute_cache(config_env):
+    """原地修改 ConfigLoader().get(...) 返回的列表/字典不得污染后续实例读取。"""
+    config_dir, user_root = config_env
+    _write(
+        config_dir / "default.json",
+        {"dependencies": {"disabled_tools": ["pandoc"]}, "nested": {"k": "v"}},
+    )
+    _write(user_root / "config.json", {})
+    ConfigLoader.clear_cache()
+
+    first = ConfigLoader()
+    tools = first.get("dependencies.disabled_tools")
+    tools.append("ghostscript")
+    nested = first.get("nested")
+    nested["k"] = "mutated"
+
+    second = ConfigLoader()
+    assert second.get("dependencies.disabled_tools") == ["pandoc"]
+    assert second.get("nested") == {"k": "v"}
+
+
+def test_set_is_immediately_visible_within_same_timestamp_tick(config_env, monkeypatch):
+    """在同一文件系统时间戳 tick 内（即使 mtime 与 size 均不变）调用 set() 后新实例立即看到更新值。"""
+    config_dir, user_root = config_env
+    _write(config_dir / "default.json", {"app": {"theme": "Auto"}})
+    _write(user_root / "config.json", {"app": {"theme": "Auto"}})
+    ConfigLoader.clear_cache()
+
+    fixed_sig = (1_700_000_000_000_000_000, 32)
+    monkeypatch.setattr(
+        ConfigLoader,
+        "_file_signature",
+        staticmethod(lambda path: fixed_sig if path.exists() else None),
+    )
+
+    loader = ConfigLoader()
+    assert loader.get("app.theme") == "Auto"
+
+    loader.set("app.theme", "Dark")
+    assert ConfigLoader().get("app.theme") == "Dark"
+
+
+def test_external_config_change_appearance_and_deletion_invalidate_cache(config_env):
+    """外部新建、修改或删除 config.json 后，下次加载因 stat 签名变化而重新加载。"""
+    import os
+
+    config_dir, user_root = config_env
+    _write(config_dir / "default.json", {"app": {"theme": "Auto"}})
+    ConfigLoader.clear_cache()
+
+    # 1. 初始无 config.json
+    assert ConfigLoader().get("app.theme") == "Auto"
+
+    # 2. 外部新建 config.json
+    user_cfg = user_root / "config.json"
+    _write(user_cfg, {"app": {"theme": "Dark"}})
+    assert ConfigLoader().get("app.theme") == "Dark"
+
+    # 3. 外部修改 config.json（显式推进 mtime_ns 避免粗粒度时间戳碰撞）
+    old_stat = os.stat(user_cfg)
+    _write(user_cfg, {"app": {"theme": "Light"}})
+    os.utime(user_cfg, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns + 1_000_000_000))
+    assert ConfigLoader().get("app.theme") == "Light"
+
+    # 4. 外部删除 config.json，回落到默认配置
+    user_cfg.unlink()
+    assert ConfigLoader().get("app.theme") == "Auto"
+
+
+def test_failed_replace_does_not_pollute_shared_cache(config_env, monkeypatch):
+    """os.replace 抛出 PermissionError 时，共享缓存仍保留之前的有效磁盘配置。"""
+    config_dir, user_root = config_env
+    _write(config_dir / "default.json", {"app": {"theme": "Auto"}})
+    _write(user_root / "config.json", {"app": {"theme": "Dark"}})
+    ConfigLoader.clear_cache()
+
+    cfg = ConfigLoader()
+    assert cfg.get("app.theme") == "Dark"
+
+    def denied(source, target):
+        raise PermissionError("cannot replace configuration")
+
+    monkeypatch.setattr(loader_module.os, "replace", denied)
+
+    with pytest.raises(PermissionError):
+        cfg.set("app.theme", "Light")
+
+    assert ConfigLoader().get("app.theme") == "Dark"
+

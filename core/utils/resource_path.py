@@ -3,11 +3,33 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
-from typing import Optional
+from threading import RLock
+from typing import Dict, Optional, Tuple
 from uuid import uuid4
 
 _PRIVATE_DATA_FALLBACK: Optional[Path] = None
 _PRIVATE_LOG_FALLBACK: Optional[Path] = None
+_DATA_ROOT_LOCK = RLock()
+_DATA_ROOT_CACHE: Dict[Tuple[str, Path], Path] = {}
+_RESOURCE_BASE_CACHE: Dict[str, str] = {}
+_RESOURCE_PATH_CACHE: Dict[Tuple[str, str], str] = {}
+_USER_DATA_DIR_CACHE: Dict[Tuple[Optional[str], Optional[str], Optional[str], Optional[str]], Path] = {}
+
+
+def clear_data_root_cache() -> None:
+    """清空 get_data_root() 的进程级解析缓存（供测试在调整目录权限后重置）。"""
+    with _DATA_ROOT_LOCK:
+        _DATA_ROOT_CACHE.clear()
+        _USER_DATA_DIR_CACHE.clear()
+
+
+def _get_resource_base() -> str:
+    file_path = __file__
+    base = _RESOURCE_BASE_CACHE.get(file_path)
+    if base is None:
+        base = str(Path(file_path).resolve().parents[2])
+        _RESOURCE_BASE_CACHE[file_path] = base
+    return base
 
 
 def get_app_root():
@@ -20,7 +42,7 @@ def get_app_root():
     compiled = globals().get('__compiled__')
     if compiled is not None:
         return os.path.abspath(compiled.containing_dir)
-    return str(Path(__file__).resolve().parents[2])
+    return _get_resource_base()
 
 
 def get_resource_path(relative_path):
@@ -29,12 +51,27 @@ def get_resource_path(relative_path):
     - 开发环境：项目根目录/relative_path
     - Nuitka Onefile：临时解压目录/relative_path
     """
-    return str(Path(__file__).resolve().parents[2] / relative_path)
+    base = _get_resource_base()
+    key = (base, relative_path)
+    cached = _RESOURCE_PATH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    resolved = os.path.normpath(os.path.join(base, relative_path))
+    _RESOURCE_PATH_CACHE[key] = resolved
+    return resolved
 
 
 def get_user_data_dir() -> Path:
     """获取平台特定的用户私有数据目录，永不回退到共享临时目录。"""
     local_appdata = os.environ.get("LOCALAPPDATA")
+    xdg_data_home = os.environ.get("XDG_DATA_HOME")
+    home_env = os.environ.get("HOME")
+    userprofile_env = os.environ.get("USERPROFILE")
+    env_key = (local_appdata, xdg_data_home, home_env, userprofile_env)
+    cached = _USER_DATA_DIR_CACHE.get(env_key)
+    if cached is not None:
+        return cached
+
     if local_appdata and Path(local_appdata).is_absolute():
         base = Path(local_appdata)
     elif os.name == "nt":
@@ -42,12 +79,13 @@ def get_user_data_dir() -> Path:
     elif sys.platform == "darwin":
         base = Path.home() / "Library" / "Application Support"
     else:
-        xdg_data_home = os.environ.get("XDG_DATA_HOME")
         if xdg_data_home and Path(xdg_data_home).is_absolute():
             base = Path(xdg_data_home)
         else:
             base = Path.home() / ".local" / "share"
-    return base / "OfficeToolkit"
+    resolved = base / "OfficeToolkit"
+    _USER_DATA_DIR_CACHE[env_key] = resolved
+    return resolved
 
 
 def _is_trusted_dir_stat(st: os.stat_result) -> bool:
@@ -140,19 +178,34 @@ def get_data_root() -> Path:
     程序目录可信且可写则用它（源码运行、Portable、单文件版：数据跟着程序走）；
     装到只读目录时回退到用户私有数据目录；若均不可用，则创建 0o700 私有临时子目录，
     绝不返回共享的 tempfile.gettempdir()。
+    结果按 (Path(get_app_root()), get_user_data_dir()) 进行进程级缓存。
     """
-    app_root = Path(get_app_root())
-    if _is_writable(app_root, private=False):
-        return app_root
-
+    app_root_raw = os.fspath(get_app_root())
     user_data = get_user_data_dir()
-    if _is_writable(user_data, private=True):
-        return user_data
+    cache_key = (app_root_raw, user_data)
 
-    try:
-        return _get_private_temp_dir("OfficeToolkit_", "_PRIVATE_DATA_FALLBACK")
-    except OSError as exc:
-        raise PermissionError(f"无法找到或创建可信的可写数据目录: {exc}") from exc
+    cached = _DATA_ROOT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    with _DATA_ROOT_LOCK:
+        cached = _DATA_ROOT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+        app_root = Path(app_root_raw)
+        if _is_writable(app_root, private=False):
+            resolved = app_root
+        elif _is_writable(user_data, private=True):
+            resolved = user_data
+        else:
+            try:
+                resolved = _get_private_temp_dir("OfficeToolkit_", "_PRIVATE_DATA_FALLBACK")
+            except OSError as exc:
+                raise PermissionError(f"无法找到或创建可信的可写数据目录: {exc}") from exc
+
+        _DATA_ROOT_CACHE[cache_key] = resolved
+        return resolved
 
 
 def get_log_dir() -> Path:
