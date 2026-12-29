@@ -352,3 +352,59 @@ def test_data_root_raises_permission_error_and_log_dir_does_not_crash_when_mkdte
     # get_log_dir 不得抛异常，且不得返回裸 tempfile.gettempdir()
     log_dir = resource_path.get_log_dir()
     assert log_dir != pathlib.Path(tempfile.gettempdir())
+
+
+def test_get_data_root_caches_writability_probe_for_repeated_calls(monkeypatch, tmp_path):
+    """连续调用 get_data_root() 100 次仅执行 1 次 _is_writable 探针并仅创建 1 次 .write_probe_* 文件。"""
+    fake_app = tmp_path / "CachedApp"
+    fake_app.mkdir()
+    local_appdata = tmp_path / "LocalAppData"
+    monkeypatch.setattr(resource_path, "get_app_root", lambda: str(fake_app))
+    monkeypatch.setenv("LOCALAPPDATA", str(local_appdata))
+    resource_path.clear_data_root_cache()
+
+    is_writable_calls = 0
+    probe_writes = 0
+    real_is_writable = resource_path._is_writable
+    real_write_bytes = pathlib.Path.write_bytes
+
+    def counted_is_writable(directory, *, private=False):
+        nonlocal is_writable_calls
+        is_writable_calls += 1
+        return real_is_writable(directory, private=private)
+
+    def counted_write_bytes(self, data):
+        nonlocal probe_writes
+        if self.name.startswith(".write_probe_"):
+            probe_writes += 1
+        return real_write_bytes(self, data)
+
+    monkeypatch.setattr(resource_path, "_is_writable", counted_is_writable)
+    monkeypatch.setattr(pathlib.Path, "write_bytes", counted_write_bytes)
+
+    results = [resource_path.get_data_root() for _ in range(100)]
+
+    assert all(r == fake_app for r in results)
+    assert is_writable_calls == 1
+    assert probe_writes == 1
+
+
+def test_clear_data_root_cache_allows_reprobing_after_permission_change(monkeypatch, tmp_path):
+    """调用 clear_data_root_cache() 后，同一目录权限变化时能够重新探测并回退。"""
+    fake_app = tmp_path / "ToggleApp"
+    fake_app.mkdir()
+    local_appdata = tmp_path / "LocalAppData"
+    monkeypatch.setattr(resource_path, "get_app_root", lambda: str(fake_app))
+    monkeypatch.setenv("LOCALAPPDATA", str(local_appdata))
+    resource_path.clear_data_root_cache()
+
+    assert resource_path.get_data_root() == fake_app
+
+    _deny_writes_under(monkeypatch, fake_app)
+    # 缓存未清理时仍返回旧缓存结果
+    assert resource_path.get_data_root() == fake_app
+
+    # 清理缓存后重新探测并回退到用户数据目录
+    resource_path.clear_data_root_cache()
+    assert resource_path.get_data_root() == local_appdata / "OfficeToolkit"
+
