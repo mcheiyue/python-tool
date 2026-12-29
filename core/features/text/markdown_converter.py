@@ -1,10 +1,15 @@
-import html
 import os
 import markdown
 import html2text
 from typing import Optional
 
 from core.external_tools.manager import ExternalToolManager
+from core.features.text.html_document import (
+    DEFAULT_HTML_LANG,
+    build_html_document,
+    build_markdown_css,
+    normalize_html_lang,
+)
 from core.features.text.html_sanitizer import (
     sanitize_markdown_html,
     sanitize_pandoc_html_document,
@@ -33,6 +38,7 @@ class MarkdownConverter:
         output_dir: Optional[str] = None,
         use_pandoc: bool = False,
         include_css: bool = True,
+        lang: str = DEFAULT_HTML_LANG,
         *,
         on_log=None,
         on_progress=None,
@@ -71,9 +77,9 @@ class MarkdownConverter:
                     out_path = os.path.splitext(file_path)[0] + ".html"
 
                 if use_pandoc and self.is_pandoc_available():
-                    result = self._md_to_html_pandoc(file_path, out_path, log)
+                    result = self._md_to_html_pandoc(file_path, out_path, log, lang=lang)
                 else:
-                    result = self._md_to_html_basic(file_path, out_path, include_css, log)
+                    result = self._md_to_html_basic(file_path, out_path, include_css, log, lang=lang)
 
                 if result:
                     success_count += 1
@@ -150,11 +156,18 @@ class MarkdownConverter:
         finished(success_count, fail_count)
         self._is_running = False
 
-    def _md_to_html_basic(self, input_path: str, output_path: str, include_css: bool, log) -> bool:
+    def _md_to_html_basic(
+        self,
+        input_path: str,
+        output_path: str,
+        include_css: bool,
+        log,
+        lang: str = DEFAULT_HTML_LANG,
+    ) -> bool:
         try:
             with open(input_path, 'r', encoding='utf-8') as f:
                 text = f.read()
-            
+
             # 扩展配置
             extensions = [
                 'markdown.extensions.extra',
@@ -163,45 +176,22 @@ class MarkdownConverter:
                 'markdown.extensions.tables',
                 'markdown.extensions.fenced_code'
             ]
-            
+
             html_body = sanitize_markdown_html(
                 markdown.markdown(text, extensions=extensions)
             )
-            
-            # 简单的 HTML 模板
-            css_style = ""
-            if include_css:
-                css_style = """
-                <style>
-                    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; line-height: 1.6; padding: 2em; max-width: 900px; margin: 0 auto; color: #333; }
-                    code { background-color: #f6f8fa; padding: 0.2em 0.4em; border-radius: 3px; font-family: monospace; }
-                    pre { background-color: #f6f8fa; padding: 1em; border-radius: 5px; overflow: auto; }
-                    table { border-collapse: collapse; width: 100%; margin: 1em 0; }
-                    th, td { border: 1px solid #dfe2e5; padding: 0.6em 1em; }
-                    th { background-color: #f6f8fa; }
-                    blockquote { border-left: 4px solid #dfe2e5; color: #6a737d; padding-left: 1em; margin: 1em 0; }
-                    img { max-width: 100%; }
-                </style>
-                """
-                
-            safe_title = html.escape(os.path.basename(input_path), quote=True)
-            full_html = f"""
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <meta charset="utf-8">
-                <title>{safe_title}</title>
-                {css_style}
-            </head>
-            <body>
-                {html_body}
-            </body>
-            </html>
-            """
-            
+
+            css = build_markdown_css(dark=False, standalone=True) if include_css else ""
+            full_html = build_html_document(
+                html_body,
+                title=os.path.basename(input_path),
+                lang=lang,
+                css=css,
+            )
+
             with open(output_path, 'w', encoding='utf-8') as f:
                 f.write(full_html)
-                
+
             return True
         except Exception as e:
             log(f"Basic MD->HTML Error: {e}")
@@ -228,7 +218,13 @@ class MarkdownConverter:
             log(f"Basic HTML->MD Error: {e}")
             return False
 
-    def _md_to_html_pandoc(self, input_path: str, output_path: str, log) -> bool:
+    def _md_to_html_pandoc(
+        self,
+        input_path: str,
+        output_path: str,
+        log,
+        lang: str = DEFAULT_HTML_LANG,
+    ) -> bool:
         pandoc_path = self.pandoc_tool.get_path()
         if not pandoc_path:
             return False
@@ -236,12 +232,14 @@ class MarkdownConverter:
         import subprocess
         safe_input_path = normalize_subprocess_path(input_path)
         safe_output_path = normalize_subprocess_path(output_path)
-        # 基础命令: pandoc -o output.html --standalone --metadata title="Title" -- input.md
+        resolved_lang = normalize_html_lang(lang)
+        # 基础命令: pandoc -o output.html --standalone --metadata title="Title" --metadata lang=zh-CN -- input.md
         cmd = [
             pandoc_path,
             "-o", safe_output_path,
             "--standalone", # 生成完整 HTML
             "--metadata", f"title={os.path.basename(safe_input_path)}",
+            "--metadata", f"lang={resolved_lang}",
             "--",
             safe_input_path,
         ]

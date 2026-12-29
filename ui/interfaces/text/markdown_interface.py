@@ -16,6 +16,11 @@ from qfluentwidgets import (SubtitleLabel, BodyLabel, PrimaryPushButton, TextEdi
                             CaptionLabel, InfoBarPosition)
 
 from core.plugins import PluginManager
+from core.features.text.html_document import (
+    DEFAULT_HTML_LANG,
+    build_html_document,
+    build_markdown_style_tag,
+)
 from core.features.text.html_sanitizer import sanitize_markdown_html
 from core.utils.md_normalizer import normalize_markdown
 from core.utils.docx_processor import DocxProcessor
@@ -175,62 +180,24 @@ class MarkdownInterface(QWidget):
     def get_css_style(self, force_light=False):
         """根据主题返回对应的 CSS 样式"""
         is_dark = isDarkTheme() and not force_light
-        
+
         # 获取高亮插件 CSS (通过能力获取)
         highlight_css = ""
-        hl_plugin = self.plugin_manager.get_preferred_plugin("syntax_highlight", self.config)
+        hl_plugin = (
+            self.plugin_manager.get_preferred_plugin("syntax_highlight", self.config)
+            if self.plugin_manager
+            else None
+        )
         if hl_plugin:
             # 深色模式使用 monokai，浅色模式使用 default
             style_name = "monokai" if is_dark else "default"
             highlight_css = hl_plugin.get_css(style_name)
 
-        base_css = f"""
-            body {{ font-family: "Microsoft YaHei", sans-serif; padding: 20px; line-height: 1.6; }}
-            h1, h2, h3 {{ margin-top: 20px; border-bottom: 1px solid {Colors.BORDER_LIGHT}; }}
-            a {{ text-decoration: none; }}
-            code {{ padding: 2px 4px; border-radius: 4px; font-family: Consolas, monospace; font-size: 0.9em; }}
-            pre {{
-                padding: 10px;
-                border: 1px solid {Colors.BORDER_LIGHT};
-                margin: 10px 0;
-                border-radius: 6px;
-                white-space: pre-wrap;       /* CSS3 */
-                white-space: -moz-pre-wrap;  /* Mozilla */
-                white-space: -pre-wrap;      /* Opera 4-6 */
-                white-space: -o-pre-wrap;    /* Opera 7 */
-                word-wrap: break-word;       /* Internet Explorer 5.5+ */
-            }}
-            blockquote {{ border-left: 4px solid {Colors.BORDER_LIGHT}; padding-left: 10px; margin: 10px 0; color: {Colors.TEXT_MUTED_LIGHT}; }}
-            table {{ border-collapse: collapse; width: 100%; margin: 10px 0; border: 1px solid {Colors.BORDER_LIGHT}; }}
-            th, td {{ border: 1px solid {Colors.BORDER_LIGHT}; padding: 8px; }}
-            ul, ol {{ padding-left: 20px; }}
-            img {{ max-width: 100%; border-radius: 4px; }}
-        """
-        
-        if is_dark:
-            theme_css = f"""
-            body {{ color: {Colors.TEXT_PRIMARY_DARK}; background-color: {Colors.SURFACE_CARD_DARK}; }}
-            h1, h2, h3 {{ color: #9cdcfe; border-bottom: 1px solid {Colors.BORDER_DARK}; }}
-            a {{ color: {Colors.LINK_DARK}; }}
-            code {{ background-color: {Colors.CODE_BG_DARK}; color: {Colors.CODE_TEXT_DARK}; }}
-            pre {{ background-color: {Colors.SURFACE_LOG_DARK}; border: 1px solid {Colors.BORDER_DARK}; }}
-            blockquote {{ border-left: 4px solid {Colors.BORDER_DARK}; color: {Colors.TEXT_MUTED_DARK}; }}
-            table {{ border: 1px solid {Colors.BORDER_DARK}; }}
-            th, td {{ border: 1px solid {Colors.BORDER_DARK}; }}
-            th {{ background-color: {Colors.SURFACE_HOVER_DARK}; font-weight: bold; color: {Colors.TEXT_PRIMARY_DARK}; }}
-            """
-        else:
-            theme_css = f"""
-            body {{ color: {Colors.TEXT_PRIMARY_LIGHT}; background-color: {Colors.SURFACE_CARD_LIGHT}; }}
-            h1, h2, h3 {{ color: #2c3e50; border-bottom: 1px solid {Colors.BORDER_LIGHT}; }}
-            a {{ color: {Colors.LINK_LIGHT}; }}
-            code {{ background-color: {Colors.CODE_BG_LIGHT}; color: {Colors.CODE_TEXT_LIGHT}; }}
-            pre {{ background-color: {Colors.SURFACE_LOG_LIGHT}; border: 1px solid {Colors.BORDER_LIGHT}; }}
-            blockquote {{ border-left: 4px solid {Colors.BORDER_LIGHT}; color: {Colors.TEXT_MUTED_LIGHT}; }}
-            th {{ background-color: {Colors.SURFACE_HOVER_LIGHT}; font-weight: bold; color: {Colors.TEXT_PRIMARY_LIGHT}; }}
-            """
-            
-        return f"<style>{base_css}\n{theme_css}\n{highlight_css}</style>"
+        return build_markdown_style_tag(
+            dark=is_dark,
+            standalone=False,
+            extra_css=highlight_css,
+        )
 
     def update_style(self):
         """更新组件样式以适配主题"""
@@ -275,42 +242,52 @@ class MarkdownInterface(QWidget):
         except Exception as e:
             InfoBar.error("初始化失败", f"无法加载预览组件: {e}", parent=self)
 
-    def update_preview(self):
-        if not self.webview: return
-        
+    def _build_preview_html(
+        self,
+        *,
+        force_light: bool = False,
+        title: str = "Markdown 预览",
+        lang: str = DEFAULT_HTML_LANG,
+    ) -> str:
+        """将编辑器中的 Markdown 文本组装为无障碍完整 HTML5 文档。"""
         text = self.editor.toPlainText()
         extensions = ['markdown.extensions.tables', 'markdown.extensions.fenced_code', 'markdown.extensions.extra']
-        
+
         # 获取高亮插件 (通过能力获取)
-        hl_plugin = self.plugin_manager.get_preferred_plugin("syntax_highlight", self.config)
+        hl_plugin = (
+            self.plugin_manager.get_preferred_plugin("syntax_highlight", self.config)
+            if self.plugin_manager
+            else None
+        )
         if hl_plugin:
             extensions.append('markdown.extensions.codehilite')
-        
+
+        html_content = sanitize_markdown_html(
+            markdown.markdown(text, extensions=extensions)
+        )
+
+        # 注入数学公式脚本 (通过能力获取)
+        math_plugin = (
+            self.plugin_manager.get_preferred_plugin("math_render", self.config)
+            if self.plugin_manager
+            else None
+        )
+        math_header = math_plugin.get_header_code() if math_plugin else ""
+
+        css = self.get_css_style(force_light=force_light)
+        return build_html_document(
+            html_content,
+            title=title,
+            lang=lang,
+            style_tag=css,
+            extra_head=math_header,
+        )
+
+    def update_preview(self):
+        if not self.webview: return
+
         try:
-            html_content = sanitize_markdown_html(
-                markdown.markdown(text, extensions=extensions)
-            )
-            
-            # 注入数学公式脚本 (通过能力获取)
-            math_plugin = self.plugin_manager.get_preferred_plugin("math_render", self.config)
-            math_header = ""
-            if math_plugin:
-                math_header = math_plugin.get_header_code()
-            
-            css = self.get_css_style(force_light=False)
-            
-            final_html = f"""
-            <!DOCTYPE html>
-            <html>
-            <head>
-                {css}
-                {math_header}
-            </head>
-            <body>
-                {html_content}
-            </body>
-            </html>
-            """
+            final_html = self._build_preview_html(force_light=False, title="Markdown 预览")
             self.webview.setHtml(final_html)
         except Exception as e:
             print(f"Markdown Parsing Error: {e}")
@@ -442,19 +419,8 @@ class MarkdownInterface(QWidget):
                     force_light = self.bg_combo.currentText() == "白色背景"
                     if force_light:
                         temp_browser = QTextBrowser()
-                        css = self.get_css_style(force_light=True)
-                        text = self.editor.toPlainText()
-                        extensions = ['markdown.extensions.tables', 'markdown.extensions.fenced_code', 'markdown.extensions.extra']
-                        
-                        # 获取高亮插件
-                        hl_plugin = self.plugin_manager.get_preferred_plugin("syntax_highlight", self.config)
-                        if hl_plugin:
-                            extensions.append('markdown.extensions.codehilite')
-                            
-                        html = sanitize_markdown_html(
-                            markdown.markdown(text, extensions=extensions)
-                        )
-                        temp_browser.setHtml(f"<html><head>{css}</head><body>{html}</body></html>")
+                        print_html = self._build_preview_html(force_light=True, title="Markdown 导出")
+                        temp_browser.setHtml(print_html)
                         temp_browser.print(printer)
                         temp_browser.deleteLater()
                     else:
