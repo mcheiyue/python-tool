@@ -1,14 +1,12 @@
-import os
-import subprocess
-import platform
 from typing import Optional, List
 from PyQt6.QtCore import QObject, pyqtSignal
 from core.external_tools.manager import ExternalToolManager
-from core.batch import run as batch_run
+from core.utils.libreoffice_batch import run_libreoffice_batch
+
 
 class LibreOfficeEngine(QObject):
     """LibreOffice 转 PDF 引擎 (基于 CLI)"""
-    
+
     progress = pyqtSignal(int, int, str)
     finished = pyqtSignal(int, int)
     log = pyqtSignal(str)
@@ -33,15 +31,13 @@ class LibreOfficeEngine(QObject):
     def convert(self, file_paths: List[str], output_format: str = "pdf"):
         """
         使用 LibreOffice 转换文档
-        
+
         Args:
             file_paths: 要转换的文件路径列表
             output_format: 输出格式 (默认 'pdf')
         """
         self._is_running = True
         total = len(file_paths)
-        success = 0
-        fail = 0
 
         soffice_path = self.get_executable_path()
         if not soffice_path:
@@ -52,61 +48,14 @@ class LibreOfficeEngine(QObject):
 
         self.log.emit(f"使用 LibreOffice: {soffice_path}")
 
-        def worker(path):
-            file_name = os.path.basename(path)
-            self.log.emit(f"正在转换: {file_name}")
-            abs_path = os.path.abspath(path)
-            output_dir = os.path.dirname(abs_path)
-
-            # soffice --headless --convert-to pdf --outdir <output_dir> <input_file>
-            cmd = [
-                soffice_path,
-                "--headless",
-                "--convert-to", output_format,
-                "--outdir", output_dir,
-                abs_path
-            ]
-
-            startupinfo = None
-            creationflags = 0
-
-            if platform.system() == 'Windows':
-                # Windows: 隐藏控制台窗口
-                startupinfo = subprocess.STARTUPINFO()
-                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                creationflags = subprocess.CREATE_NO_WINDOW
-
-            try:
-                result = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    timeout=120,  # 2分钟超时
-                    startupinfo=startupinfo,
-                    creationflags=creationflags
-                )
-            except subprocess.TimeoutExpired:
-                raise RuntimeError("转换超时") from None
-
-            if result.returncode == 0:
-                # 检查输出文件是否存在
-                base_name = os.path.splitext(os.path.basename(abs_path))[0]
-                output_path = os.path.join(output_dir, f"{base_name}.{output_format}")
-
-                if os.path.exists(output_path):
-                    self.log.emit(f"✅ 成功: {file_name}")
-                else:
-                    raise RuntimeError("输出文件未生成")
-            else:
-                error_msg = result.stderr.strip() if result.stderr else "转换失败"
-                raise RuntimeError(error_msg)
-
-        success, fail = batch_run(
+        success, fail = run_libreoffice_batch(
             file_paths,
-            worker,
-            on_progress=lambda c, t, p: self.progress.emit(c, t, os.path.basename(p)),
+            soffice_path,
+            output_format,
+            on_progress=self.progress.emit,
             on_log=self.log.emit,
             should_stop=lambda: not self._is_running,
+            stop_message="任务停止",
         )
 
         self.log.emit(f"\n转换完成！成功: {success}, 失败: {fail}")

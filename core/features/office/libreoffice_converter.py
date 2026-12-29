@@ -7,12 +7,13 @@
 - 通用: 各种格式 → PDF
 """
 
-import os
-import subprocess
-import platform
 from typing import List, Optional
 
 from core.external_tools.manager import ExternalToolManager
+from core.utils.libreoffice_batch import (
+    convert_single_file_with_libreoffice,
+    run_libreoffice_batch,
+)
 from core.utils.logger import AppLogger, timed_operation
 
 
@@ -109,145 +110,73 @@ class LibreOfficeFormatConverter:
 
         self._is_running = True
         total = len(file_paths)
-        success = 0
-        fail = 0
-        
+
         soffice_path = self.get_executable_path()
         if not soffice_path:
             log("❌ LibreOffice 未安装或不可用")
             self._logger.error("LibreOffice 不可用")
             finished(0, total)
+            self._is_running = False
             return
-        
+
         log(f"📦 使用 LibreOffice: {soffice_path}")
         log(f"🎯 目标格式: {output_format.upper()}")
         self._logger.info(f"开始批量转换 {total} 个文件到 {output_format}")
-        
-        for idx, path in enumerate(file_paths):
-            if not self._is_running:
-                log("⏹️ 任务已停止")
-                self._logger.info("用户停止任务")
-                break
-            
-            file_name = os.path.basename(path)
-            input_ext = os.path.splitext(path)[1][1:].lower()  # 去掉点号
-            
-            progress(idx + 1, total, file_name)
-            log(f"📄 正在转换 ({idx + 1}/{total}): {file_name}")
-            
-            # 检查格式支持
-            if not self.is_format_supported(input_ext, output_format):
-                fail += 1
-                msg = f"❌ 不支持 {input_ext.upper()} → {output_format.upper()} 转换"
-                log(f"   {msg}: {file_name}")
-                self._logger.warning(f"{msg}: {path}")
-                continue
-            
-            try:
-                result = self._convert_single_file(
-                    path, output_format, output_dir, soffice_path
-                )
-                
-                if result['success']:
-                    success += 1
-                    log(f"   ✅ 成功: {file_name}")
-                    self._logger.info(f"转换成功: {path} -> {result.get('output_path', 'N/A')}")
-                else:
-                    fail += 1
-                    error_msg = result.get('error', '未知错误')
-                    log(f"   ❌ 失败: {file_name} ({error_msg})")
-                    self._logger.error(f"转换失败: {path} - {error_msg}")
-                    
-            except Exception as e:
-                fail += 1
-                log(f"   ❌ 异常: {file_name} ({str(e)})")
-                self._logger.exception(f"转换异常: {path}")
-        
+
+        def _validate_format(input_ext: str, target_fmt: str) -> Optional[str]:
+            if not self.is_format_supported(input_ext, target_fmt):
+                return f"不支持 {input_ext.upper()} → {target_fmt.upper()} 转换"
+            return None
+
+        def _on_item_result(
+            input_path: str,
+            ok: bool,
+            output_path: Optional[str],
+            error_msg: Optional[str],
+        ) -> None:
+            if ok:
+                self._logger.info(f"转换成功: {input_path} -> {output_path or 'N/A'}")
+            elif error_msg and error_msg.startswith("不支持 "):
+                self._logger.warning(f"{error_msg}: {input_path}")
+            else:
+                self._logger.error(f"转换失败: {input_path} - {error_msg or '未知错误'}")
+
+        success, fail = run_libreoffice_batch(
+            file_paths,
+            soffice_path,
+            output_format,
+            output_dir,
+            format_validator=_validate_format,
+            on_log=log,
+            on_progress=progress,
+            on_item_result=_on_item_result,
+            should_stop=lambda: not self._is_running,
+            stop_message="⏹️ 任务已停止",
+        )
+
+        if not self._is_running:
+            self._logger.info("用户停止任务")
+
         # 完成统计
         log("")
         log(f"✨ 转换完成！成功: {success}, 失败: {fail}")
         self._logger.info(f"批量转换完成 - 成功: {success}, 失败: {fail}")
         finished(success, fail)
         self._is_running = False
-    
+
     def _convert_single_file(self, input_path: str, output_format: str,
                             output_dir: Optional[str], soffice_path: str) -> dict:
         """转换单个文件
-        
+
         Returns:
             {'success': bool, 'error': str, 'output_path': str}
         """
-        abs_input = os.path.abspath(input_path)
-        
-        # 确定输出目录
-        if output_dir:
-            target_dir = os.path.abspath(output_dir)
-            os.makedirs(target_dir, exist_ok=True)
-        else:
-            target_dir = os.path.dirname(abs_input)
-        
-        # 构建命令
-        # soffice --headless --convert-to <format> --outdir <dir> <input>
-        cmd = [
+        return convert_single_file_with_libreoffice(
+            input_path,
+            output_format,
+            output_dir,
             soffice_path,
-            "--headless",
-            "--convert-to", output_format,
-            "--outdir", target_dir,
-            abs_input
-        ]
-        
-        # 执行转换
-        startupinfo = None
-        creationflags = 0
-        
-        if platform.system() == 'Windows':
-            # Windows: 隐藏控制台窗口
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            creationflags = subprocess.CREATE_NO_WINDOW
-        
-        try:
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=120,  # 2 分钟超时
-                startupinfo=startupinfo,
-                creationflags=creationflags
-            )
-            
-            if result.returncode == 0:
-                # 验证输出文件是否生成
-                base_name = os.path.splitext(os.path.basename(abs_input))[0]
-                expected_output = os.path.join(target_dir, f"{base_name}.{output_format}")
-                
-                if os.path.exists(expected_output):
-                    return {
-                        'success': True,
-                        'output_path': expected_output
-                    }
-                else:
-                    return {
-                        'success': False,
-                        'error': '输出文件未生成'
-                    }
-            else:
-                error_msg = result.stderr.strip() if result.stderr else '转换失败'
-                return {
-                    'success': False,
-                    'error': error_msg
-                }
-                
-        except subprocess.TimeoutExpired:
-            return {
-                'success': False,
-                'error': '转换超时 (>120秒)'
-            }
-        except Exception as e:
-            return {
-                'success': False,
-                'error': str(e)
-            }
+        )
     
     def stop(self):
         """停止当前任务"""
