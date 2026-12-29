@@ -214,7 +214,7 @@ Q0/Q1 判定方式：对每个功能模块在独立子进程中 import 并实例
 
 ### 4.1 非菜单候选
 
-`core/features/pdf/pdf_security.py` 的加密/解密和 `core/features/pdf/pdf_metadata.py` 的元数据读写不计入上述 24 项。可在 24 项菜单迁移完成或单独排期后，评估 `pdf encrypt`、`pdf decrypt`、`pdf metadata`。密码不得放进进程参数或日志；若加入 CLI，应定义安全输入方式并单独验收。
+原未接入任何入口的原型模块 `core/features/pdf/pdf_security.py`（加密/解密）和 `core/features/pdf/pdf_metadata.py`（元数据读写）不计入上述 24 项，现已移除。若后续有需求并单独排期，将基于当前 `OperationResult` 契约重新设计实现 `pdf encrypt`、`pdf decrypt`、`pdf metadata`。密码不得放进进程参数或日志；若加入 CLI，应定义安全输入方式并单独验收。
 
 ## 5. 目标架构
 
@@ -659,7 +659,7 @@ Qt 级别复测：#17 为 Q0（模块级导入不加载 PyQt6）；#18 模块级
 
 **能力矩阵是否增加「桌面依赖」独立列**：决定为**暂不增加**。当前 24 项中只有 #1/#2/#3/#4/#5 与 #24 涉及桌面，#2/#4 的桌面依赖已写进「状态与运行边界」列，可读性足够。若后续需要机器可读清单（如自动生成文档或发布校验），再提升为独立列——届时须同步更新第 10.3 节。
 
-附：PDF 加密/解密与元数据能力（`core/features/pdf/pdf_security.py`、`pdf_metadata.py`）默认不计入本轮 24 项范围，作为独立候选项排期。
+附：原未接入的 PDF 加密/解密与元数据原型模块（`core/features/pdf/pdf_security.py`、`pdf_metadata.py`）不计入本轮 24 项范围，现已移除；若后续有需求，将作为独立候选项重新设计实现。
 
 ## 13. 源码与文档参考
 
