@@ -3,22 +3,21 @@ Markdown 批量转 PDF 界面
 使用 Pandoc 引擎，支持数学公式和代码高亮
 """
 import os
-from PyQt6 import sip
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QGridLayout, QCheckBox
 from PyQt6.QtGui import QFont
 from PyQt6.QtCore import Qt, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PrimaryPushButton,
                             PushButton, TextEdit, InfoBarPosition,
-                            LineEdit, ComboBox, IconWidget, FluentIcon as FIF)
+                            LineEdit, ComboBox, FluentIcon as FIF)
 from ui.widgets.notifications import notify_error, notify_success, notify_warning
 
 from core.features.text.markdown_pdf_pandoc import PandocMarkdownToPdf
 from app.container import AppContainer
-from ui.widgets import DragDropListWidget
+from ui.widgets import DragDropListWidget, ExternalToolStatusBar
 from ui.widgets.enhanced_progress import EnhancedProgressBar
 from ui.threads import WorkerThread, is_busy
 from ui.accessibility import apply_accessible_metadata, bind_label
-from ui.design_system import Colors, Margins, Spacing, bind_theme_change
+from ui.design_system import Margins, Spacing
 
 
 class MarkdownPdfBatchInterface(QWidget):
@@ -53,20 +52,12 @@ class MarkdownPdfBatchInterface(QWidget):
         self.settings_layout.setContentsMargins(*Margins.CARD)
 
         # 状态指示行
-        self.status_layout = QHBoxLayout()
-        self.status_icon = IconWidget(FIF.INFO)
-        self.status_icon.setFixedSize(18, 18)
-        self.status_label = BodyLabel("Pandoc 状态检查中...", self)
-        
-        self.action_btn = PushButton(FIF.SETTING, "管理组件", self)
-        self.action_btn.clicked.connect(self.open_settings)
-        self.action_btn.hide()
-
-        self.status_layout.addWidget(self.status_icon)
-        self.status_layout.addSpacing(10)
-        self.status_layout.addWidget(self.status_label)
-        self.status_layout.addStretch(1)
-        self.status_layout.addWidget(self.action_btn)
+        self.status_bar = ExternalToolStatusBar(
+            "Pandoc",
+            lambda: self.pandoc_tool,
+            self,
+            pre_check=self._check_pdf_engine,
+        )
 
         # PDF 引擎选择
         self.engine_layout = QHBoxLayout()
@@ -95,7 +86,7 @@ class MarkdownPdfBatchInterface(QWidget):
         self.options_layout.addWidget(self.highlight_check)
         self.options_layout.addStretch(1)
 
-        self.settings_layout.addLayout(self.status_layout)
+        self.settings_layout.addWidget(self.status_bar)
         self.settings_layout.addSpacing(15)
         self.settings_layout.addLayout(self.engine_layout)
         self.settings_layout.addSpacing(10)
@@ -155,12 +146,8 @@ class MarkdownPdfBatchInterface(QWidget):
         # 初始化
         self.converter = PandocMarkdownToPdf()
         self.thread = None
-        self._status_worker = None
-        self._pandoc_available = False
-        self._status_generation = 0
         self._has_pdf_engine = False  # 标记是否存在可用的 PDF 引擎
-        self._status_tone = "busy"
-        bind_theme_change(self, self._apply_status_icon_theme, apply_now=False)
+        self.status_bar.availability_changed.connect(self.check_state)
         
         self._log_bridged.connect(self.append_log)
         self._progress_bridged.connect(self.update_progress)
@@ -169,92 +156,36 @@ class MarkdownPdfBatchInterface(QWidget):
         # 初始检查
         self.check_pandoc_status()
 
+    @property
+    def status_label(self):
+        return self.status_bar.status_label
+
+    @property
+    def _pandoc_available(self) -> bool:
+        return self.status_bar.is_available
+
+    @_pandoc_available.setter
+    def _pandoc_available(self, value: bool):
+        self.status_bar.is_available = value
+
+    def _check_pdf_engine(self):
+        """同步探测 PATH 中的 PDF 引擎，缺失时短路后续 Pandoc 检测。"""
+        self._detect_and_set_default_engine()
+        if not self._has_pdf_engine:
+            return "缺少 PDF 引擎 (xelatex/pdflatex/lualatex/wkhtmltopdf)"
+        return None
+
     def check_pandoc_status(self):
         """检查 Pandoc 状态和 PDF 引擎状态并更新 UI
 
         PDF 引擎是 PATH 探测（快），同步完成；Pandoc 可能触发上游包下载解压
         （秒级至数十秒），必须走异步，否则切换页面即冻结。
         """
-        self._status_generation += 1
-        generation = self._status_generation
-
-        # 1. 检查 PDF 引擎
-        self._detect_and_set_default_engine()
-
-        if not self._has_pdf_engine:
-            self._set_status_error("缺少 PDF 引擎 (xelatex/pdflatex/lualatex/wkhtmltopdf)", show_btn=False)
-            self.check_state()
-            return
-
-        # 2. 检查 Pandoc（异步）
-        if not self.pandoc_tool:
-            self._pandoc_available = False
-            self._set_status_error("内部错误: 未找到组件管理器")
-            self.check_state()
-            return
-
-        self._set_status_busy("正在准备 Pandoc…")
-        self.check_state()
-
-        def _apply(status, request=generation):
-            if request != self._status_generation or sip.isdeleted(self):
-                return
-            if not status or status.get("disabled"):
-                self._pandoc_available = False
-                self._set_status_error("Pandoc 组件已禁用 (点击管理启用)", show_btn=True)
-            elif status.get("installed"):
-                self._pandoc_available = True
-                source = "便携版" if status.get("source") == "portable" else "系统版"
-                self._set_status_ready(f"Pandoc 已就绪 ({source})")
-            else:
-                self._pandoc_available = False
-                self._set_status_error("缺少 Pandoc 组件 (点击管理安装)", show_btn=True)
-            self.check_state()
-
-        self._status_worker = self.pandoc_tool.refresh_status_async(_apply)
-
-    def _apply_status_icon_theme(self):
-        tone_map = {
-            "busy": Colors.text_muted,
-            "ready": Colors.success,
-            "error": Colors.error,
-        }
-        color = tone_map.get(self._status_tone, Colors.text_muted)()
-        self.status_icon.setStyleSheet(f"IconWidget {{ color: {color}; }}")
-
-    def _set_status_busy(self, text):
-        """准备中：既不是就绪也不是错误，避免把耗时解压误报成不可用"""
-        self._status_tone = "busy"
-        self.status_icon.setIcon(FIF.SYNC)
-        self._apply_status_icon_theme()
-        self.status_label.setText(text)
-        self.status_label.setTextColor(Colors.TEXT_MUTED_LIGHT, Colors.TEXT_MUTED_DARK)
-        self.action_btn.hide()
-
-    def _set_status_ready(self, text):
-        self._status_tone = "ready"
-        self.status_icon.setIcon(FIF.ACCEPT)
-        self._apply_status_icon_theme()
-        self.status_label.setText(text)
-        self.status_label.setTextColor(Colors.SUCCESS_LIGHT, Colors.SUCCESS_DARK)
-        self.action_btn.hide()
-
-    def _set_status_error(self, text, show_btn=False):
-        self._status_tone = "error"
-        self.status_icon.setIcon(FIF.CANCEL)
-        self._apply_status_icon_theme()
-        self.status_label.setText(text)
-        self.status_label.setTextColor(Colors.ERROR_LIGHT, Colors.ERROR_DARK)
-        if show_btn:
-            self.action_btn.show()
-        else:
-            self.action_btn.hide()
+        self.status_bar.refresh_status()
 
     def open_settings(self):
         """跳转到设置页面"""
-        window = self.window()
-        if hasattr(window, 'switch_to_settings'):
-            window.switch_to_settings()
+        self.status_bar.open_settings()
 
     def add_files(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "选择 Markdown 文件", "", "Markdown (*.md *.markdown)")
@@ -309,18 +240,9 @@ class MarkdownPdfBatchInterface(QWidget):
         enable_math = self.math_check.isChecked()
         enable_highlight = self.highlight_check.isChecked()
 
-        self._status_generation += 1
-        generation = self._status_generation
         self.start_btn.setEnabled(False)
-        self._set_status_busy("正在准备 Pandoc…")
 
-        def _ready(status, request=generation):
-            if request != self._status_generation or sip.isdeleted(self):
-                return
-            is_ready = bool(
-                status and status.get("installed") and not status.get("disabled")
-            )
-            self._pandoc_available = is_ready
+        def _ready(status, is_ready):
             pandoc_path = (status or {}).get("path") if is_ready else None
             if not pandoc_path or not os.path.exists(pandoc_path):
                 notify_error("错误", "无法找到 Pandoc 可执行文件", parent=self)
@@ -345,7 +267,7 @@ class MarkdownPdfBatchInterface(QWidget):
             self.thread.error.connect(lambda msg: self.on_finished(0, 1))
             self.thread.start()
 
-        self._status_worker = self.pandoc_tool.refresh_status_async(_ready)
+        self.status_bar.verify_ready(_ready)
         
     def showEvent(self, event):
         """界面显示时刷新状态"""
@@ -354,7 +276,7 @@ class MarkdownPdfBatchInterface(QWidget):
 
     def closeEvent(self, event):
         """关闭时使尚未返回的异步状态回调失效"""
-        self._status_generation += 1
+        self.status_bar.invalidate()
         super().closeEvent(event)
 
     def on_finished(self, success, fail):

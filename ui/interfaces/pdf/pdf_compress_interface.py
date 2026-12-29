@@ -1,18 +1,17 @@
 import os
-from PyQt6 import sip
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QApplication
 from PyQt6.QtGui import QFont
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PushButton,
                             PrimaryPushButton, TextEdit,
-                            LineEdit, ComboBox, IconWidget, FluentIcon as FIF)
+                            LineEdit, ComboBox, FluentIcon as FIF)
 from ui.widgets.notifications import notify_error, notify_success, notify_warning
 
 from core.engines.pdf.ghostscript import GhostscriptCompressor
 from app.container import AppContainer
-from ui.widgets import DragDropListWidget, CancellableProgressWidget
+from ui.widgets import DragDropListWidget, CancellableProgressWidget, ExternalToolStatusBar
 from ui.threads import WorkerThread, is_busy
 from ui.accessibility import apply_accessible_metadata, bind_label
-from ui.design_system import Colors, Margins, Spacing, bind_theme_change
+from ui.design_system import Margins, Spacing
 
 class PDFCompressInterface(QWidget):
     def __init__(self, parent=None, container=None):
@@ -39,20 +38,7 @@ class PDFCompressInterface(QWidget):
         self.gs_tool = AppContainer().external_tool_manager.get_tool("ghostscript")
 
         # 状态指示行
-        self.status_layout = QHBoxLayout()
-        self.status_icon = IconWidget(FIF.INFO)
-        self.status_icon.setFixedSize(18, 18)
-        self.status_label = BodyLabel("Ghostscript 状态检查中...", self)
-        
-        self.action_btn = PushButton(FIF.SETTING, "管理组件", self)
-        self.action_btn.clicked.connect(self.open_settings)
-        self.action_btn.hide()
-
-        self.status_layout.addWidget(self.status_icon)
-        self.status_layout.addSpacing(10)
-        self.status_layout.addWidget(self.status_label)
-        self.status_layout.addStretch(1)
-        self.status_layout.addWidget(self.action_btn)
+        self.status_bar = ExternalToolStatusBar("Ghostscript", lambda: self.gs_tool, self)
 
         # 质量选择行
         self.quality_layout = QHBoxLayout()
@@ -65,7 +51,7 @@ class PDFCompressInterface(QWidget):
         self.quality_layout.addWidget(self.quality_combo)
         self.quality_layout.addStretch(1)
 
-        self.settings_layout.addLayout(self.status_layout)
+        self.settings_layout.addWidget(self.status_bar)
         self.settings_layout.addSpacing(15) # 增加间距
         self.settings_layout.addLayout(self.quality_layout)
         
@@ -116,11 +102,7 @@ class PDFCompressInterface(QWidget):
         # 使用新的引擎
         self.compressor = GhostscriptCompressor()
         self.thread = None
-        self._status_worker = None
-        self._gs_available = False
-        self._status_generation = 0
-        self._status_tone = "busy"
-        bind_theme_change(self, self._apply_status_icon_theme, apply_now=False)
+        self.status_bar.availability_changed.connect(self.check_state)
         
         self.compressor.log.connect(self.append_log)
         self.compressor.progress.connect(self.update_progress)
@@ -129,84 +111,25 @@ class PDFCompressInterface(QWidget):
         # 初始检查
         self.check_gs_status()
 
+    @property
+    def status_label(self):
+        return self.status_bar.status_label
+
+    @property
+    def _gs_available(self) -> bool:
+        return self.status_bar.is_available
+
+    @_gs_available.setter
+    def _gs_available(self, value: bool):
+        self.status_bar.is_available = value
+
     def check_gs_status(self):
         """异步检测 GS 状态：解压/版本探测可达秒级，不能卡住 UI 线程"""
-        self._status_generation += 1
-        generation = self._status_generation
-
-        if not self.gs_tool:
-            self._gs_available = False
-            self._set_status_error("内部错误: 未找到组件管理器")
-            self.check_state()
-            return
-
-        self._set_status_busy("正在准备 Ghostscript…")
-        self.check_state()
-
-        def _apply(status, request=generation):
-            if request != self._status_generation or sip.isdeleted(self):
-                return
-            if not status or status.get("disabled"):
-                self._gs_available = False
-                self._set_status_error("Ghostscript 组件已禁用 (点击管理启用)", show_btn=True)
-            elif status.get("installed"):
-                self._gs_available = True
-                source = "便携版" if status.get("source") == "portable" else "系统版"
-                self._set_status_ready(f"Ghostscript 已就绪 ({source})")
-            else:
-                self._gs_available = False
-                self._set_status_error("缺少 Ghostscript 组件 (点击管理安装)", show_btn=True)
-            self.check_state()
-
-        self._status_worker = self.gs_tool.refresh_status_async(_apply)
-
-    def _apply_status_icon_theme(self):
-        tone_map = {
-            "busy": Colors.text_muted,
-            "ready": Colors.success,
-            "error": Colors.error,
-        }
-        color = tone_map.get(self._status_tone, Colors.text_muted)()
-        self.status_icon.setStyleSheet(f"IconWidget {{ color: {color}; }}")
-
-    def _set_status_busy(self, text):
-        """准备中：既不是就绪也不是错误，避免把耗时解压误报成不可用"""
-        self._status_tone = "busy"
-        self.status_icon.setIcon(FIF.SYNC)
-        self._apply_status_icon_theme()
-        self.status_label.setText(text)
-        self.status_label.setTextColor(Colors.TEXT_MUTED_LIGHT, Colors.TEXT_MUTED_DARK)
-        self.action_btn.hide()
-
-    def _set_status_ready(self, text):
-        self._status_tone = "ready"
-        self.status_icon.setIcon(FIF.ACCEPT)
-        self._apply_status_icon_theme()
-        self.status_label.setText(text)
-        self.status_label.setTextColor(Colors.SUCCESS_LIGHT, Colors.SUCCESS_DARK)
-        self.action_btn.hide()
-
-    def _set_status_error(self, text, show_btn=False):
-        self._status_tone = "error"
-        self.status_icon.setIcon(FIF.CANCEL)
-        self._apply_status_icon_theme()
-        self.status_label.setText(text)
-        self.status_label.setTextColor(Colors.ERROR_LIGHT, Colors.ERROR_DARK)
-        if show_btn:
-            self.action_btn.show()
-        else:
-            self.action_btn.hide()
+        self.status_bar.refresh_status()
 
     def open_settings(self):
         """跳转到设置页面"""
-        # 假设父级有 switch_interface 方法 (Main Window)
-        window = self.window()
-        if hasattr(window, 'switch_to_settings'):
-            window.switch_to_settings()
-        else:
-            # Fallback if specific method doesn't exist, try finding by object name
-            # Assuming main window structure
-            pass
+        self.status_bar.open_settings()
 
     def add_files(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "选择 PDF", "", "PDF (*.pdf)")
@@ -246,18 +169,9 @@ class PDFCompressInterface(QWidget):
         files = self.list_widget.get_files()
         file_count = len(files)
 
-        self._status_generation += 1
-        generation = self._status_generation
         self.start_btn.setEnabled(False)
-        self._set_status_busy("正在准备 Ghostscript…")
 
-        def _ready(status, request=generation):
-            if request != self._status_generation or sip.isdeleted(self):
-                return
-            is_ready = bool(
-                status and status.get("installed") and not status.get("disabled")
-            )
-            self._gs_available = is_ready
+        def _ready(status, is_ready):
             gs_path = (status or {}).get("path") if is_ready else None
             if not gs_path or not os.path.exists(gs_path):
                 notify_error("错误", "无法找到 Ghostscript 可执行文件", parent=self)
@@ -272,7 +186,7 @@ class PDFCompressInterface(QWidget):
             )
             self.thread.start()
 
-        self._status_worker = self.gs_tool.refresh_status_async(_ready)
+        self.status_bar.verify_ready(_ready)
         
     def showEvent(self, event):
         """界面显示时刷新状态"""
@@ -281,7 +195,7 @@ class PDFCompressInterface(QWidget):
 
     def closeEvent(self, event):
         """关闭时使尚未返回的异步状态回调失效"""
-        self._status_generation += 1
+        self.status_bar.invalidate()
         super().closeEvent(event)
 
     def on_finished(self, success, fail):
