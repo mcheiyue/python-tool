@@ -64,6 +64,37 @@ def test_image_converter_reports_missing_input(tmp_path):
     assert not out.exists(), "失败时不应产出文件"
 
 
+def _make_transparent_png(path, mode):
+    """生成左半透明黑、右半不透明彩/灰色的 16x16 PNG，用于验证白底合成。"""
+    if mode == "RGBA":
+        img = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+        for x in range(8, 16):
+            for y in range(16):
+                img.putpixel((x, y), (20, 180, 40, 255))
+        img.save(path, format="PNG")
+        return str(path), (20, 180, 40)
+
+    if mode == "LA":
+        img = Image.new("LA", (16, 16), (0, 0))
+        for x in range(8, 16):
+            for y in range(16):
+                img.putpixel((x, y), (100, 255))
+        img.save(path, format="PNG")
+        return str(path), (100, 100, 100)
+
+    if mode == "P_TRANSPARENT":
+        img = Image.new("P", (16, 16), 0)
+        palette = [0, 0, 0, 20, 180, 40] + [0] * (256 * 3 - 6)
+        img.putpalette(palette)
+        for x in range(8, 16):
+            for y in range(16):
+                img.putpixel((x, y), 1)
+        img.save(path, format="PNG", transparency=0)
+        return str(path), (20, 180, 40)
+
+    raise ValueError(f"Unsupported mode: {mode}")
+
+
 def test_image_converter_can_replace_the_input_path(tmp_path):
     source = tmp_path / "image.png"
     _make_png(source, (30, 120, 210))
@@ -74,6 +105,38 @@ def test_image_converter_can_replace_the_input_path(tmp_path):
     with Image.open(source) as converted:
         assert converted.format == "PNG"
         assert converted.getpixel((0, 0)) == (30, 120, 210)
+
+
+@pytest.mark.parametrize("mode", ["RGBA", "LA", "P_TRANSPARENT"])
+@pytest.mark.parametrize("output_format", ["BMP", "JPG"])
+def test_image_converter_composites_alpha_onto_white_without_split(
+    tmp_path, monkeypatch, mode, output_format
+):
+    """回归测试：RGBA/LA/透明调色板转 BMP/JPG 时白底合成，且不调用 img.split()。"""
+    src, expected_opaque = _make_transparent_png(tmp_path / f"{mode.lower()}.png", mode)
+    ext = output_format.lower()
+    out = tmp_path / f"{mode.lower()}.{ext}"
+
+    def forbid_split(self):
+        raise AssertionError("ImageConverter.convert 不应调用 Image.split()")
+
+    monkeypatch.setattr(Image.Image, "split", forbid_split)
+
+    result = ImageConverter().convert(src, str(out), output_format)
+    assert result.ok, f"转换失败：{result.message}"
+
+    with Image.open(out) as converted:
+        assert converted.mode == "RGB"
+        transparent_px = converted.getpixel((2, 8))
+        opaque_px = converted.getpixel((12, 8))
+        if output_format == "BMP":
+            assert transparent_px == (255, 255, 255), f"{mode}->BMP 透明黑应合成为纯白，实得：{transparent_px}"
+            assert opaque_px == expected_opaque, f"{mode}->BMP 不透明区域颜色异常：{opaque_px}"
+        else:
+            assert all(c >= 250 for c in transparent_px), f"{mode}->JPG 透明黑应合成为白色，实得：{transparent_px}"
+            assert all(abs(a - b) <= 10 for a, b in zip(opaque_px, expected_opaque)), (
+                f"{mode}->JPG 不透明区域颜色异常：实得 {opaque_px}，期望接近 {expected_opaque}"
+            )
 
 
 # ---------- 11. ImageToPdfConverter：合并模式页数 = 图片数 ----------
@@ -125,6 +188,69 @@ def test_image_to_pdf_single_mode_one_file_per_image(tmp_path):
         "单图模式应每图一个 PDF"
     )
     assert "成功转换 2 个文件" in events[0][1], f"计数消息：{events[0][1]}"
+
+
+@pytest.mark.parametrize("merge", [True, False])
+@pytest.mark.parametrize("mode", ["RGBA", "LA", "P_TRANSPARENT"])
+def test_image_to_pdf_composites_alpha_onto_white_without_split(
+    tmp_path, monkeypatch, merge, mode
+):
+    """回归测试：RGBA/LA/透明调色板导出 PDF（合并/单图）时白底合成，且不调用 img.split()。"""
+    src, expected_opaque = _make_transparent_png(tmp_path / f"{mode.lower()}.png", mode)
+    out_target = tmp_path / "merged.pdf" if merge else tmp_path / "single_out"
+
+    def forbid_split(self):
+        raise AssertionError("ImageToPdfConverter 不应调用 Image.split()")
+
+    monkeypatch.setattr(Image.Image, "split", forbid_split)
+
+    events = []
+    ImageToPdfConverter().convert(
+        [src], str(out_target), merge=merge, on_finished=lambda ok, msg: events.append((ok, msg))
+    )
+
+    assert events and events[0][0] is True, f"转换失败：{events}"
+    pdf_path = out_target if merge else out_target / f"{mode.lower()}.pdf"
+    assert pdf_path.exists(), f"未生成 PDF：{pdf_path}"
+
+    reader = PdfReader(str(pdf_path))
+    assert len(reader.pages) == 1
+    embedded_images = list(reader.pages[0].images)
+    assert embedded_images, "PDF 页面应包含嵌入图像"
+    embedded = embedded_images[0].image.convert("RGB")
+    transparent_px = embedded.getpixel((2, 8))
+    opaque_px = embedded.getpixel((12, 8))
+    assert transparent_px == (255, 255, 255) or all(c >= 250 for c in transparent_px), (
+        f"merge={merge} {mode}->PDF 透明黑应合成为白色，实得：{transparent_px}"
+    )
+    assert all(abs(a - b) <= 10 for a, b in zip(opaque_px, expected_opaque)), (
+        f"merge={merge} {mode}->PDF 不透明区域颜色异常：实得 {opaque_px}，期望接近 {expected_opaque}"
+    )
+
+
+def test_image_to_pdf_single_mode_skips_copy_for_rgb(tmp_path, monkeypatch):
+    """回归测试：RGB 单图导出 PDF 时不再调用 img.copy()。"""
+    src = _make_png(tmp_path / "rgb.png", (12, 34, 56))
+    out_dir = tmp_path / "single_rgb"
+
+    def forbid_copy(self):
+        raise AssertionError("ImageToPdfConverter._convert_single 处理 RGB 时不应调用 Image.copy()")
+
+    events = []
+    with monkeypatch.context() as mp:
+        mp.setattr(Image.Image, "copy", forbid_copy)
+        ImageToPdfConverter().convert(
+            [src], str(out_dir), merge=False, on_finished=lambda ok, msg: events.append((ok, msg))
+        )
+
+    assert events and events[0][0] is True, f"单图 RGB 转 PDF 失败：{events}"
+    pdf_path = out_dir / "rgb.pdf"
+    assert pdf_path.exists()
+    reader = PdfReader(str(pdf_path))
+    assert len(reader.pages) == 1
+    embedded = list(reader.pages[0].images)[0].image.convert("RGB")
+    px = embedded.getpixel((0, 0))
+    assert all(abs(a - b) <= 5 for a, b in zip(px, (12, 34, 56))), f"颜色异常：{px}"
 
 
 # ---------- 12. ColorExtractor：纯色图取主色（内存分析，无产出文件） ----------

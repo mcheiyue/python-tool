@@ -33,6 +33,23 @@ class ImageToPdfConverter:
             log(error_msg)
             finished(False, str(e))
 
+    @staticmethod
+    def _prepare_rgb_image(img, *, copy_rgb):
+        # 转换颜色模式，PDF 不支持透明通道，需要白底合成
+        if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
+            source_img = img.convert('RGBA') if img.mode == 'P' else img
+            try:
+                background = Image.new('RGB', source_img.size, (255, 255, 255))
+                mask = source_img.getchannel('A') if 'A' in source_img.getbands() else None
+                background.paste(source_img, mask=mask)
+                return background
+            finally:
+                if source_img is not img:
+                    source_img.close()
+        if img.mode != 'RGB':
+            return img.convert('RGB')
+        return img.copy() if copy_rgb else img
+
     def _convert_merge(self, image_paths, output_file, on_log, on_finished):
         def log(msg):
             if on_log:
@@ -51,15 +68,7 @@ class ImageToPdfConverter:
             for path in image_paths:
                 log(f"处理图片: {os.path.basename(path)}")
                 with Image.open(path) as img:
-                    # 转换颜色模式，PDF 不支持 RGBA
-                    if img.mode == 'RGBA':
-                        background = Image.new('RGB', img.size, (255, 255, 255))
-                        background.paste(img, mask=img.split()[3])
-                        converted_img = background
-                    elif img.mode != 'RGB':
-                        converted_img = img.convert('RGB')
-                    else:
-                        converted_img = img.copy()
+                    converted_img = self._prepare_rgb_image(img, copy_rgb=True)
                     
                     if first_image is None:
                         first_image = converted_img
@@ -106,20 +115,16 @@ class ImageToPdfConverter:
                 try:
                     log(f"处理图片: {os.path.basename(path)}")
                     with Image.open(path) as img:
-                        if img.mode == 'RGBA':
-                            background = Image.new('RGB', img.size, (255, 255, 255))
-                            background.paste(img, mask=img.split()[3])
-                            converted_img = background
-                        elif img.mode != 'RGB':
-                            converted_img = img.convert('RGB')
-                        else:
-                            converted_img = img.copy()
+                        converted_img = self._prepare_rgb_image(img, copy_rgb=False)
 
                         base_name = os.path.splitext(os.path.basename(path))[0]
                         output_file = os.path.join(output_dir, f"{base_name}.pdf")
                         
-                        converted_img.save(output_file, "PDF", resolution=100.0)
-                        converted_img.close()
+                        try:
+                            converted_img.save(output_file, "PDF", resolution=100.0)
+                        finally:
+                            if converted_img is not img:
+                                converted_img.close()
                         success_count += 1
                     
                 except Exception as e:
