@@ -15,6 +15,13 @@ import tempfile
 from core.utils.logger import AppLogger
 
 
+MAX_ZIP_ENTRIES = 10000
+MAX_ZIP_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024  # 1 GiB
+MAX_ZIP_COMPRESSION_RATIO = 100.0
+MIN_ZIP_RATIO_CHECK_BYTES = 1024 * 1024  # 1 MiB
+ZIP_EXTRACT_CHUNK_SIZE = 64 * 1024  # 64 KiB
+
+
 class SecurityError(Exception):
     """zip 解压安全相关异常"""
     pass
@@ -24,6 +31,11 @@ class BundleLoader:
     _instance = None
     _instance_lock = threading.Lock()
     _temp_dirs = []
+    MAX_ZIP_ENTRIES = MAX_ZIP_ENTRIES
+    MAX_ZIP_UNCOMPRESSED_BYTES = MAX_ZIP_UNCOMPRESSED_BYTES
+    MAX_ZIP_COMPRESSION_RATIO = MAX_ZIP_COMPRESSION_RATIO
+    MIN_ZIP_RATIO_CHECK_BYTES = MIN_ZIP_RATIO_CHECK_BYTES
+    ZIP_EXTRACT_CHUNK_SIZE = ZIP_EXTRACT_CHUNK_SIZE
 
     def __new__(cls):
         if cls._instance is None:
@@ -125,19 +137,74 @@ class BundleLoader:
                 raise SecurityError(f"路径穿越攻击检测: {name}")
 
     def _safe_extract_zip(self, zip_file, target_base):
-        """安全解压 ZIP：链接成员（external_attr 中的 S_IFLNK）与路径穿越均拒绝。
+        """安全解压 ZIP：校验条目数、解压体积、压缩比、符号链接与路径穿越后流式写出。
 
         zip 没有 islnk 概念，符号链接只能从 external_attr 高位识别——
         不检查的话 Linux/macOS 构建的上游包可能带链接成员。
+        同时禁止直接调用 extractall，改用分块流式解压以防范 Zip Bomb 耗尽磁盘。
         """
         infos = zip_file.infolist()
+        if len(infos) > self.MAX_ZIP_ENTRIES:
+            raise SecurityError(
+                f"ZIP 条目数超出限制: {len(infos)} > {self.MAX_ZIP_ENTRIES}"
+            )
+
+        declared_total = sum(info.file_size for info in infos)
+        if declared_total > self.MAX_ZIP_UNCOMPRESSED_BYTES:
+            raise SecurityError(
+                f"ZIP 声明解压总大小超出限制: {declared_total} > {self.MAX_ZIP_UNCOMPRESSED_BYTES}"
+            )
+
         for info in infos:
             if (info.external_attr >> 16) & 0o170000 == 0o120000:
                 raise SecurityError(f"符号链接成员被拒绝: {info.filename}")
 
         self._validate_member_paths([i.filename for i in infos], target_base)
 
-        zip_file.extractall(target_base)
+        target_base_abs = os.path.abspath(target_base)
+        total_written = 0
+        chunk_size = self.ZIP_EXTRACT_CHUNK_SIZE
+
+        for info in infos:
+            dest_path = os.path.abspath(os.path.join(target_base, info.filename))
+            if info.is_dir():
+                os.makedirs(dest_path, exist_ok=True)
+                continue
+            if dest_path == target_base_abs:
+                continue
+
+            parent_dir = os.path.dirname(dest_path)
+            if parent_dir:
+                os.makedirs(parent_dir, exist_ok=True)
+
+            member_written = 0
+            compressed_size = max(info.compress_size, 1)
+            with zip_file.open(info, "r") as src, open(dest_path, "wb") as dst:
+                while True:
+                    chunk = src.read(chunk_size)
+                    if not chunk:
+                        break
+                    member_written += len(chunk)
+                    total_written += len(chunk)
+                    if total_written > self.MAX_ZIP_UNCOMPRESSED_BYTES:
+                        raise SecurityError(
+                            f"ZIP 实际解压总大小超出限制: {total_written} > {self.MAX_ZIP_UNCOMPRESSED_BYTES}"
+                        )
+                    if (
+                        member_written > self.MIN_ZIP_RATIO_CHECK_BYTES
+                        and (member_written / compressed_size) > self.MAX_ZIP_COMPRESSION_RATIO
+                    ):
+                        ratio = member_written / compressed_size
+                        raise SecurityError(
+                            f"ZIP 成员压缩比异常（疑似 Zip Bomb）: {info.filename} "
+                            f"({ratio:.1f}x > {self.MAX_ZIP_COMPRESSION_RATIO}x)"
+                        )
+                    dst.write(chunk)
+
+            if os.name != "nt":
+                perm = (info.external_attr >> 16) & 0o777
+                if perm & 0o111:
+                    os.chmod(dest_path, perm | 0o600)
 
     def extract_zip(self, zip_path, persistent=False, subdir=None, *, prepare=None):
         """安全解压上游官方 zip，返回解压目录。
