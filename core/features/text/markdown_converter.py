@@ -3,6 +3,7 @@ import markdown
 import html2text
 from typing import Optional
 
+from core.batch import run as batch_run
 from core.external_tools.manager import ExternalToolManager
 from core.features.text.html_document import (
     DEFAULT_HTML_LANG,
@@ -14,7 +15,9 @@ from core.features.text.html_sanitizer import (
     sanitize_markdown_html,
     sanitize_pandoc_html_document,
 )
+from core.utils.pandoc_runner import run_pandoc
 from core.utils.subprocess_paths import normalize_subprocess_path
+
 
 class MarkdownConverter:
     """
@@ -32,6 +35,63 @@ class MarkdownConverter:
     def is_pandoc_available(self) -> bool:
         return self.pandoc_tool.check_installed()
 
+    def _run_batch(
+        self,
+        files: list[str],
+        output_dir: Optional[str],
+        output_ext: str,
+        task_label: str,
+        convert_single,
+        *,
+        on_log=None,
+        on_progress=None,
+        on_finished=None,
+    ):
+        def log(msg):
+            if on_log:
+                on_log(msg)
+
+        self._is_running = True
+        log(f"开始 {task_label} 转换任务，共 {len(files)} 个文件")
+
+        def worker(file_path: str):
+            file_name = os.path.basename(file_path)
+            if output_dir:
+                out_path = os.path.join(output_dir, os.path.splitext(file_name)[0] + output_ext)
+            else:
+                out_path = os.path.splitext(file_path)[0] + output_ext
+
+            last_msg = None
+
+            def item_log(msg: str):
+                nonlocal last_msg
+                last_msg = msg
+                log(msg)
+
+            if not convert_single(file_path, out_path, item_log):
+                raise RuntimeError(last_msg or f"转换失败: {file_name}")
+            log(f"✅ 成功: {file_name} -> {os.path.basename(out_path)}")
+
+        progress_cb = (
+            (lambda cur, total, path: on_progress(cur, total, f"正在处理: {os.path.basename(path)}"))
+            if on_progress
+            else None
+        )
+
+        try:
+            success_count, fail_count = batch_run(
+                files,
+                worker,
+                on_progress=progress_cb,
+                on_log=on_log,
+                should_stop=lambda: not self._is_running,
+            )
+        finally:
+            self._is_running = False
+
+        if on_finished:
+            on_finished(success_count, fail_count)
+
     def convert_markdown_to_html(
         self,
         files: list[str],
@@ -42,64 +102,29 @@ class MarkdownConverter:
         *,
         on_log=None,
         on_progress=None,
-        on_finished=None
+        on_finished=None,
     ):
-        def log(msg):
-            if on_log:
-                on_log(msg)
+        def _convert(file_path: str, out_path: str, log) -> bool:
+            if use_pandoc and self.is_pandoc_available():
+                return self._md_to_html_pandoc(
+                    file_path,
+                    out_path,
+                    log,
+                    lang=lang,
+                    include_css=include_css,
+                )
+            return self._md_to_html_basic(file_path, out_path, include_css, log, lang=lang)
 
-        def progress(curr, total, message):
-            if on_progress:
-                on_progress(curr, total, message)
-
-        def finished(ok, fail):
-            if on_finished:
-                on_finished(ok, fail)
-
-        self._is_running = True
-        success_count = 0
-        fail_count = 0
-        total = len(files)
-
-        log(f"开始 Markdown -> HTML 转换任务，共 {total} 个文件")
-
-        for i, file_path in enumerate(files):
-            if not self._is_running:
-                break
-
-            file_name = os.path.basename(file_path)
-            progress(i, total, f"正在处理: {file_name}")
-
-            try:
-                if output_dir:
-                    out_path = os.path.join(output_dir, os.path.splitext(file_name)[0] + ".html")
-                else:
-                    out_path = os.path.splitext(file_path)[0] + ".html"
-
-                if use_pandoc and self.is_pandoc_available():
-                    result = self._md_to_html_pandoc(
-                        file_path,
-                        out_path,
-                        log,
-                        lang=lang,
-                        include_css=include_css,
-                    )
-                else:
-                    result = self._md_to_html_basic(file_path, out_path, include_css, log, lang=lang)
-
-                if result:
-                    success_count += 1
-                    log(f"✅ 成功: {file_name} -> {os.path.basename(out_path)}")
-                else:
-                    fail_count += 1
-
-            except Exception as e:
-                fail_count += 1
-                log(f"❌ 失败 {file_name}: {str(e)}")
-
-        progress(total, total, "完成")
-        finished(success_count, fail_count)
-        self._is_running = False
+        self._run_batch(
+            files,
+            output_dir,
+            ".html",
+            "Markdown -> HTML",
+            _convert,
+            on_log=on_log,
+            on_progress=on_progress,
+            on_finished=on_finished,
+        )
 
     def convert_html_to_markdown(
         self,
@@ -109,58 +134,23 @@ class MarkdownConverter:
         *,
         on_log=None,
         on_progress=None,
-        on_finished=None
+        on_finished=None,
     ):
-        def log(msg):
-            if on_log:
-                on_log(msg)
+        def _convert(file_path: str, out_path: str, log) -> bool:
+            if use_pandoc and self.is_pandoc_available():
+                return self._html_to_md_pandoc(file_path, out_path, log)
+            return self._html_to_md_basic(file_path, out_path, log)
 
-        def progress(curr, total, message):
-            if on_progress:
-                on_progress(curr, total, message)
-
-        def finished(ok, fail):
-            if on_finished:
-                on_finished(ok, fail)
-
-        self._is_running = True
-        success_count = 0
-        fail_count = 0
-        total = len(files)
-
-        log(f"开始 HTML -> Markdown 转换任务，共 {total} 个文件")
-
-        for i, file_path in enumerate(files):
-            if not self._is_running:
-                break
-
-            file_name = os.path.basename(file_path)
-            progress(i, total, f"正在处理: {file_name}")
-
-            try:
-                if output_dir:
-                    out_path = os.path.join(output_dir, os.path.splitext(file_name)[0] + ".md")
-                else:
-                    out_path = os.path.splitext(file_path)[0] + ".md"
-
-                if use_pandoc and self.is_pandoc_available():
-                    result = self._html_to_md_pandoc(file_path, out_path, log)
-                else:
-                    result = self._html_to_md_basic(file_path, out_path, log)
-
-                if result:
-                    success_count += 1
-                    log(f"✅ 成功: {file_name} -> {os.path.basename(out_path)}")
-                else:
-                    fail_count += 1
-
-            except Exception as e:
-                fail_count += 1
-                log(f"❌ 失败 {file_name}: {str(e)}")
-
-        progress(total, total, "完成")
-        finished(success_count, fail_count)
-        self._is_running = False
+        self._run_batch(
+            files,
+            output_dir,
+            ".md",
+            "HTML -> Markdown",
+            _convert,
+            on_log=on_log,
+            on_progress=on_progress,
+            on_finished=on_finished,
+        )
 
     def _md_to_html_basic(
         self,
@@ -232,27 +222,23 @@ class MarkdownConverter:
         lang: str = DEFAULT_HTML_LANG,
         include_css: bool = True,
     ) -> bool:
-        pandoc_path = self.pandoc_tool.get_path()
-        if not pandoc_path:
-            return False
-
-        import subprocess
         safe_input_path = normalize_subprocess_path(input_path)
         safe_output_path = normalize_subprocess_path(output_path)
         resolved_lang = normalize_html_lang(lang)
         # 基础命令: pandoc -o output.html --standalone --metadata title="Title" --metadata lang=zh-CN -- input.md
-        cmd = [
-            pandoc_path,
+        args = [
             "-o", safe_output_path,
-            "--standalone", # 生成完整 HTML
+            "--standalone",  # 生成完整 HTML
             "--metadata", f"title={os.path.basename(safe_input_path)}",
             "--metadata", f"lang={resolved_lang}",
             "--",
             safe_input_path,
         ]
 
+        if not run_pandoc(self.pandoc_tool, args, on_log=log):
+            return False
+
         try:
-            subprocess.run(cmd, check=True, capture_output=True)
             with open(safe_output_path, 'r', encoding='utf-8') as f:
                 raw_html = f.read()
             css = build_markdown_css(dark=False, standalone=True) if include_css else ""
@@ -264,39 +250,21 @@ class MarkdownConverter:
             with open(safe_output_path, 'w', encoding='utf-8') as f:
                 f.write(sanitized_html)
             return True
-        except subprocess.CalledProcessError as e:
-            log(f"Pandoc Error: {e.stderr.decode('utf-8', errors='ignore')}")
-            return False
         except Exception as e:
             log(f"Pandoc Execution Error: {e}")
             return False
 
     def _html_to_md_pandoc(self, input_path: str, output_path: str, log) -> bool:
-        pandoc_path = self.pandoc_tool.get_path()
-        if not pandoc_path:
-            return False
-
-        import subprocess
         safe_input_path = normalize_subprocess_path(input_path)
         safe_output_path = normalize_subprocess_path(output_path)
         # 基础命令: pandoc -f html -t gfm -o output.md --wrap=none -- input.html
         # 可以添加 -f html -t markdown_strict 或 gfm
-        cmd = [
-            pandoc_path,
+        args = [
             "-f", "html",
-            "-t", "gfm", # GitHub Flavored Markdown
+            "-t", "gfm",  # GitHub Flavored Markdown
             "-o", safe_output_path,
-            "--wrap=none", # 不自动换行
+            "--wrap=none",  # 不自动换行
             "--",
             safe_input_path,
         ]
-
-        try:
-            subprocess.run(cmd, check=True, capture_output=True)
-            return True
-        except subprocess.CalledProcessError as e:
-            log(f"Pandoc Error: {e.stderr.decode('utf-8', errors='ignore')}")
-            return False
-        except Exception as e:
-            log(f"Pandoc Execution Error: {e}")
-            return False
+        return run_pandoc(self.pandoc_tool, args, on_log=log)

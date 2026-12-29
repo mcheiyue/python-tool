@@ -1,6 +1,8 @@
 import os
 import comtypes.client
+from core.batch import run as batch_run
 from core.utils.office_security import macros_disabled
+
 
 class DocToDocxConverter:
     """Doc 转 Docx 转换器"""
@@ -24,14 +26,6 @@ class DocToDocxConverter:
             if on_log:
                 on_log(msg)
 
-        def progress(curr, total, message):
-            if on_progress:
-                on_progress(curr, total, message)
-
-        def finished(ok, fail):
-            if on_finished:
-                on_finished(ok, fail)
-
         self._is_running = True
         total = len(file_paths)
         success = 0
@@ -41,7 +35,7 @@ class DocToDocxConverter:
             # 1. 初始化 COM 环境
             comtypes.CoInitialize()
             log("正在启动 Microsoft Word...")
-            
+
             # 2. 创建应用实例
             self._app = comtypes.client.CreateObject("Word.Application", dynamic=True)
             try:
@@ -49,47 +43,25 @@ class DocToDocxConverter:
             except Exception as e:
                 # 某些版本的 Word 可能不支持隐藏窗口
                 log(f"提示: 无法隐藏 Word 窗口: {str(e)}")
-            
-            for idx, path in enumerate(file_paths):
-                if not self._is_running:
-                    log("任务已停止")
-                    break
 
-                file_name = os.path.basename(path)
-                progress(idx + 1, total, file_name)
-                log(f"正在转换 ({idx + 1}/{total}): {file_name}")
-
+            def worker(path):
                 doc = None
                 try:
                     abs_path = os.path.abspath(path)
-                    
-                    # 确定输出路径
-                    if output_dir:
-                        out_dir = output_dir
-                    else:
-                        out_dir = os.path.dirname(abs_path)
-                        
+                    out_dir = output_dir if output_dir else os.path.dirname(abs_path)
                     if not os.path.exists(out_dir):
                         os.makedirs(out_dir)
-                        
+
                     base_name = os.path.splitext(os.path.basename(abs_path))[0]
                     docx_path = os.path.join(out_dir, base_name + ".docx")
 
                     # 3. 打开文档
                     with macros_disabled(self._app):
                         doc = self._app.Documents.Open(abs_path, False, True, False)
-                    
-                    # 4. 另存为 Docx
-                    # SaveAs2(FileName, FileFormat, ...)
+
+                    # 4. 另存为 Docx (SaveAs2(FileName, FileFormat, ...))
                     doc.SaveAs2(docx_path, self.WD_FORMAT_DOCX)
-                    
-                    success += 1
                     log(f"✅ 成功: {os.path.basename(docx_path)}")
-                
-                except Exception as e:
-                    fail += 1
-                    log(f"❌ 失败 {file_name}: {str(e)}")
-                
                 finally:
                     # 5. 关闭文档
                     if doc:
@@ -99,6 +71,20 @@ class DocToDocxConverter:
                         except Exception as e:
                             # 文档可能已经被关闭或损坏
                             log(f"提示: 关闭文档时出错: {str(e)}")
+
+            def _progress(cur, tot, path):
+                file_name = os.path.basename(path)
+                if on_progress:
+                    on_progress(cur, tot, file_name)
+                log(f"正在转换 ({cur}/{tot}): {file_name}")
+
+            success, fail = batch_run(
+                file_paths,
+                worker,
+                on_progress=_progress,
+                on_log=on_log,
+                should_stop=lambda: not self._is_running,
+            )
 
         except Exception as e:
             log(f"🔥 严重错误: {str(e)}")
@@ -115,14 +101,15 @@ class DocToDocxConverter:
                     # Word 退出失败，可能已经崩溃或被手动关闭
                     log(f"提示: Word 退出异常: {str(e)}")
                 self._app = None
-            
+
             try:
                 comtypes.CoUninitialize()
             except Exception as e:
                 # COM 反初始化失败，通常可以忽略
                 log(f"提示: COM 反初始化异常: {str(e)}")
-            
-            finished(success, fail)
+
+            if on_finished:
+                on_finished(success, fail)
             self._is_running = False
 
     def stop(self):
