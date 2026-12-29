@@ -585,7 +585,7 @@ def test_pdf_renderer_uses_ghostscript_when_pymupdf_missing(monkeypatch, tmp_pat
 
     _require_ghostscript()
     monkeypatch.setattr(pdf_page_renderer, "PYMUPDF_AVAILABLE", False)
-    monkeypatch.setattr(pdf_page_renderer, "fitz", None)
+    monkeypatch.setattr(pdf_page_renderer, "pymupdf", None)
 
     source = tmp_path / "doc.pdf"
     _make_pdf(source, 3)
@@ -674,7 +674,7 @@ def test_page_count_fallback_returns_zero_for_encrypted_and_invalid_pdf(monkeypa
     assert renderer._count_pages_with_ghostscript(str(corrupt)) == 0
 
     monkeypatch.setattr(pdf_page_renderer, "PYMUPDF_AVAILABLE", False)
-    monkeypatch.setattr(pdf_page_renderer, "fitz", None)
+    monkeypatch.setattr(pdf_page_renderer, "pymupdf", None)
     monkeypatch.setattr(renderer, "is_gs_available", lambda: True)
 
     result = {}
@@ -693,7 +693,7 @@ def test_cli_pdf_render_auto_falls_back_when_pymupdf_missing(monkeypatch, tmp_pa
 
     _require_ghostscript()
     monkeypatch.setattr(pdf_page_renderer, "PYMUPDF_AVAILABLE", False)
-    monkeypatch.setattr(pdf_page_renderer, "fitz", None)
+    monkeypatch.setattr(pdf_page_renderer, "pymupdf", None)
     source = tmp_path / "doc.pdf"
     _make_pdf(source, 2)
 
@@ -722,7 +722,7 @@ def test_cli_pdf_render_auto_reports_when_no_engine(monkeypatch, tmp_path):
     from core.features.pdf import pdf_page_renderer
 
     monkeypatch.setattr(pdf_page_renderer, "PYMUPDF_AVAILABLE", False)
-    monkeypatch.setattr(pdf_page_renderer, "fitz", None)
+    monkeypatch.setattr(pdf_page_renderer, "pymupdf", None)
     monkeypatch.setattr(
         pdf_page_renderer.PDFPageRenderer, "is_gs_available", lambda self: False
     )
