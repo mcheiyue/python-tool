@@ -1,6 +1,4 @@
 import os
-import sys
-import shutil
 import platform
 import subprocess
 from typing import Optional
@@ -17,64 +15,10 @@ class LibreOfficeTool(ExternalTool):
     features = "支持 Word、Excel、PowerPoint 文档转换和处理"
     download_url = "https://www.libreoffice.org/download/download/"
     is_required = False  # Office 转换的可选依赖
-    
-    _cache = None
 
-    def check_installed(self) -> bool:
-        return self._find()["found"]
-    
-    def get_version(self) -> Optional[str]:
-        return self._find()["version"]
-    
-    def get_path(self) -> Optional[str]:
-        return self._find()["path"]
-
-    def get_source(self) -> Optional[str]:
-        return self._find()["source"]
-
-    def _find(self) -> dict:
-        """查找 LibreOffice 安装路径 (带缓存)
-
-        发现链：便携目录 → 上游包装配（预置 zip/manifest）→ PATH → 平台固定路径。
-        步骤 1-3 在基类 ExternalTool._resolve_executable；步骤 4 为 LO 特有。
-        """
-        with self._get_lock():
-            if self._cache is not None:
-                return self._cache
-
-        result = {
-            "found": False,
-            "path": None,
-            "version": None,
-            "source": None
-        }
-        
-        # 0. 如果已禁用，直接返回未找到
-        if self.is_disabled:
-            return result
-        
-        system = platform.system().lower()
-        # 1-3. 便携目录（program/ 子目录优先）/ 上游包装配 / PATH
-        path, source = self._resolve_executable(
-            self.executable_names, portable_subdirs=self.portable_subdirs
-        )
-
-        # 4. 平台特定的常见安装位置
-        if not path:
-            path = self._search_system_paths()
-            source = "system" if path else None
-
-        if path:
-            result.update(
-                found=True,
-                path=path,
-                source=source,
-                version=self.probe_version(path),
-            )
-
-        with self._get_lock():
-            self._cache = result
-        return result
+    def _find_system_fallback(self):
+        path = self._search_system_paths()
+        return (path, None) if path else None
 
     def _search_system_paths(self):
         """平台常见安装位置（步骤 4，路径表差异大故不入基类）。"""

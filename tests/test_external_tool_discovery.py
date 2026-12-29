@@ -758,3 +758,299 @@ class TestConcurrentExternalTools:
             gs.clear_cache()
             os.environ.pop("GS_LIB", None)
 
+
+class TestSharedDiscoveryHooks:
+    """ExternalTool 基类共享 _find() 模板与子类钩子回归测试。"""
+
+    def test_subclasses_inherit_shared_discovery_and_uninstall(self):
+        """三个工具子类不再重复定义 _cache、访问器、_find() 或 portable uninstall()。"""
+        shared_attrs = (
+            "_cache",
+            "_find",
+            "check_installed",
+            "get_version",
+            "get_path",
+            "get_source",
+            "uninstall",
+        )
+        for cls in (GhostscriptTool, LibreOfficeTool, PandocTool):
+            for attr in shared_attrs:
+                assert attr not in cls.__dict__, f"{cls.__name__} 不应重复定义 {attr}"
+
+    def test_shared_find_portable_hit_triggers_callback_and_caches(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+        monkeypatch.setattr(
+            "core.utils.resource_path.get_resource_path",
+            lambda rel: str(tmp_path / "_no_internal" / rel),
+        )
+        monkeypatch.setattr("core.external_tools.base.shutil.which", lambda name: None)
+
+        tool_dir = tmp_path / "libs" / "sampletool"
+        tool_dir.mkdir(parents=True)
+        exe = tool_dir / "sample.exe"
+        exe.write_bytes(b"fake")
+
+        callbacks = []
+        probes = []
+
+        class _SampleTool(ExternalTool):
+            name = "sampletool"
+            executable_names = ("sample.exe",)
+
+            def _on_portable_found(self, exe_path: str) -> None:
+                callbacks.append(exe_path)
+
+            def probe_version(self, exe_path: str):
+                probes.append(exe_path)
+                return "1.2.3"
+
+        tool = _SampleTool()
+        assert tool.check_installed() is True
+        assert tool.get_path() == str(exe)
+        assert tool.get_source() == "portable"
+        assert tool.get_version() == "1.2.3"
+        # 首次发现后命中缓存，不重复回调或探测
+        assert callbacks == [str(exe)]
+        assert probes == [str(exe)]
+
+    def test_shared_find_uses_which_names_hook(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+        monkeypatch.setattr(
+            "core.utils.resource_path.get_resource_path",
+            lambda rel: str(tmp_path / "_no_internal" / rel),
+        )
+        seen_names = []
+
+        def _fake_which(name):
+            seen_names.append(name)
+            return "/usr/local/bin/sample-cli" if name == "sample-cli" else None
+
+        monkeypatch.setattr("core.external_tools.base.shutil.which", _fake_which)
+
+        class _WhichTool(ExternalTool):
+            name = "whichtool"
+            executable_names = ("sample.exe",)
+            which_names = ("sample-cli",)
+
+            def probe_version(self, exe_path: str):
+                return "2.0.0"
+
+        tool = _WhichTool()
+        assert tool.check_installed() is True
+        assert tool.get_path() == "/usr/local/bin/sample-cli"
+        assert tool.get_source() == "env"
+        assert tool.get_version() == "2.0.0"
+        assert seen_names == ["sample-cli"]
+
+    def test_shared_find_system_fallback_with_preparsed_version_skips_probe(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+        monkeypatch.setattr(
+            "core.utils.resource_path.get_resource_path",
+            lambda rel: str(tmp_path / "_no_internal" / rel),
+        )
+        monkeypatch.setattr("core.external_tools.base.shutil.which", lambda name: None)
+
+        class _PreparsedFallbackTool(ExternalTool):
+            name = "preparsed"
+            executable_names = ("preparsed.exe",)
+
+            def _find_system_fallback(self):
+                return ("/opt/preparsed/bin/preparsed", "9.8.7")
+
+            def probe_version(self, exe_path: str):
+                raise AssertionError("已有预解析版本时不得调用 probe_version")
+
+        tool = _PreparsedFallbackTool()
+        assert tool.check_installed() is True
+        assert tool.get_path() == "/opt/preparsed/bin/preparsed"
+        assert tool.get_source() == "system"
+        assert tool.get_version() == "9.8.7"
+
+    def test_shared_find_system_fallback_without_preparsed_version_probes(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+        monkeypatch.setattr(
+            "core.utils.resource_path.get_resource_path",
+            lambda rel: str(tmp_path / "_no_internal" / rel),
+        )
+        monkeypatch.setattr("core.external_tools.base.shutil.which", lambda name: None)
+
+        probed = []
+
+        class _ProbedFallbackTool(ExternalTool):
+            name = "probed_fallback"
+            executable_names = ("probed.exe",)
+
+            def _find_system_fallback(self):
+                return ("/opt/probed/bin/probed", None)
+
+            def probe_version(self, exe_path: str):
+                probed.append(exe_path)
+                return "4.5.6"
+
+        tool = _ProbedFallbackTool()
+        assert tool.check_installed() is True
+        assert tool.get_path() == "/opt/probed/bin/probed"
+        assert tool.get_source() == "system"
+        assert tool.get_version() == "4.5.6"
+        assert probed == ["/opt/probed/bin/probed"]
+
+    def test_ghostscript_windows_scan_skips_probe_version(self, tool_env, monkeypatch):
+        tool, tmp_path = tool_env
+        monkeypatch.setattr("core.external_tools.base.shutil.which", lambda name: None)
+        monkeypatch.setattr("core.external_tools.ghostscript_tool.platform.system", lambda: "Windows")
+
+        pf = tmp_path / "ProgramFiles"
+        gs_bin = pf / "gs" / "gs10.06.0" / "bin"
+        gs_bin.mkdir(parents=True)
+        gs_exe = gs_bin / "gswin64c.exe"
+        gs_exe.write_bytes(b"fake-gs")
+        monkeypatch.setenv("ProgramFiles", str(pf))
+        monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "no_pf86"))
+        monkeypatch.setattr(
+            tool,
+            "probe_version",
+            lambda _p: (_ for _ in ()).throw(AssertionError("Windows 扫描命中后不应调用 probe_version")),
+        )
+
+        assert tool.check_installed() is True
+        assert tool.get_path() == str(gs_exe)
+        assert tool.get_source() == "system"
+        assert tool.get_version() == "10.06.0"
+
+    def test_libreoffice_system_fallback_calls_probe_version(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+        monkeypatch.setattr(
+            "core.utils.resource_path.get_resource_path",
+            lambda rel: str(tmp_path / "_no_internal" / rel),
+        )
+        monkeypatch.setattr("core.external_tools.base.shutil.which", lambda name: None)
+
+        tool = LibreOfficeTool()
+        tool.clear_cache()
+        fake_sys_path = str(tmp_path / "sys_lo" / "soffice")
+        probed = []
+        monkeypatch.setattr(tool, "_search_system_paths", lambda: fake_sys_path)
+        monkeypatch.setattr(tool, "probe_version", lambda p: probed.append(p) or "24.8.1")
+
+        assert tool.check_installed() is True
+        assert tool.get_path() == fake_sys_path
+        assert tool.get_source() == "system"
+        assert tool.get_version() == "24.8.1"
+        assert probed == [fake_sys_path]
+
+
+class TestPortableUninstall:
+    """共享便携版 uninstall() 与 libs/ 目录边界校验测试。"""
+
+    @pytest.mark.parametrize(
+        ("tool_cls", "exe_name"),
+        [
+            (GhostscriptTool, "gswin64c.exe"),
+            (PandocTool, "pandoc.exe"),
+        ],
+    )
+    def test_uninstall_deletes_portable_dir_inside_libs(
+        self, tmp_path, monkeypatch, tool_cls, exe_name
+    ):
+        monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+        monkeypatch.setattr(
+            "core.utils.resource_path.get_resource_path",
+            lambda rel: str(tmp_path / "_no_internal" / rel),
+        )
+        monkeypatch.setattr("core.external_tools.base.shutil.which", lambda name: None)
+        monkeypatch.setenv("ProgramFiles", str(tmp_path / "no_pf"))
+        monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "no_pf86"))
+        monkeypatch.delenv("GS_LIB", raising=False)
+
+        tool = tool_cls()
+        tool.clear_cache()
+        install_dir = tmp_path / "libs" / tool.name
+        install_dir.mkdir(parents=True)
+        (install_dir / exe_name).write_bytes(b"fake-bin")
+        monkeypatch.setattr(tool, "probe_version", lambda _p: "1.0.0")
+
+        try:
+            assert tool.check_installed() is True
+            assert tool.get_source() == "portable"
+            assert tool.uninstall() is True
+            assert not install_dir.exists()
+            assert tool.check_installed() is False
+        finally:
+            tool.clear_cache()
+            os.environ.pop("GS_LIB", None)
+
+    def test_uninstall_refuses_non_portable_source(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+        monkeypatch.setattr(
+            "core.utils.resource_path.get_resource_path",
+            lambda rel: str(tmp_path / "_no_internal" / rel),
+        )
+        env_dir = tmp_path / "env_bin"
+        env_dir.mkdir()
+        env_exe = env_dir / "pandoc"
+        env_exe.write_bytes(b"env-bin")
+        monkeypatch.setattr("core.external_tools.base.shutil.which", lambda name: str(env_exe))
+
+        tool = PandocTool()
+        tool.clear_cache()
+        monkeypatch.setattr(tool, "probe_version", lambda _p: "3.1.0")
+
+        assert tool.get_source() == "env"
+        assert tool.uninstall() is False
+        assert env_dir.exists()
+
+    @pytest.mark.parametrize("outside_rel", ["external/pandoc", "libs_outside/pandoc", "libs"])
+    def test_uninstall_refuses_directory_outside_or_equal_to_libs(
+        self, tmp_path, monkeypatch, outside_rel
+    ):
+        monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+        (tmp_path / "libs").mkdir(exist_ok=True)
+        outside_dir = tmp_path / outside_rel
+        outside_dir.mkdir(parents=True, exist_ok=True)
+        outside_exe = outside_dir / "pandoc.exe"
+        outside_exe.write_bytes(b"fake")
+
+        tool = PandocTool()
+        tool.clear_cache()
+        monkeypatch.setattr(
+            tool,
+            "_find",
+            lambda: {
+                "found": True,
+                "path": str(outside_exe),
+                "version": "3.1.0",
+                "source": "portable",
+            },
+        )
+
+        assert tool.uninstall() is False
+        assert outside_dir.exists()
+        assert outside_exe.exists()
+
+    def test_uninstall_returns_false_when_opted_out(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+        monkeypatch.setattr(
+            "core.utils.resource_path.get_resource_path",
+            lambda rel: str(tmp_path / "_no_internal" / rel),
+        )
+        monkeypatch.setattr("core.external_tools.base.shutil.which", lambda name: None)
+
+        lo_dir = tmp_path / "libs" / "libreoffice" / "program"
+        lo_dir.mkdir(parents=True)
+        exe_name = LibreOfficeTool.executable_names[0]
+        (lo_dir / exe_name).write_bytes(b"fake-lo")
+
+        tool = LibreOfficeTool()
+        tool.clear_cache()
+        monkeypatch.setattr(tool, "probe_version", lambda _p: "24.2.0")
+
+        assert tool.check_installed() is True
+        assert tool.get_source() == "portable"
+        assert tool.uninstall() is False
+        assert lo_dir.exists()
+
+

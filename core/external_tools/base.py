@@ -1,5 +1,5 @@
-from abc import ABC, abstractmethod
-from typing import Optional, Dict, Any, Callable, List
+from abc import ABC
+from typing import Optional, Dict, Any, Callable, List, Tuple
 import os
 import shutil
 import sys
@@ -142,11 +142,15 @@ class ExternalTool(ABC):
     # 引用管理器实例
     _manager = None
     executable_names = ()
+    which_names = None
     portable_subdirs = ("",)
+    supports_portable_uninstall: bool = False
+    _cache: Optional[Dict[str, Any]] = None
 
     def __new__(cls, *args, **kwargs):
         instance = super().__new__(cls)
         instance._lock = threading.RLock()
+        instance._cache = None
         return instance
 
     def _get_lock(self) -> threading.RLock:
@@ -301,29 +305,130 @@ class ExternalTool(ABC):
             return self._manager.is_tool_disabled(self.name)
         return False
 
-    @abstractmethod
+    def _get_which_names(self):
+        """返回在 PATH 中查找时使用的可执行文件名；返回 None 时复用 executable_names。"""
+        return self.which_names
+
+    def _on_portable_found(self, exe_path: str) -> None:
+        """便携目录命中可执行文件后的回调钩子（例如注入环境变量）。"""
+        pass
+
+    def _find_system_fallback(self) -> Optional[Tuple[str, Optional[str]]]:
+        """步骤 4：平台系统路径回退钩子。
+
+        返回 (exe_path, pre_parsed_version) 或 None。
+        pre_parsed_version 非 None 时直接使用并跳过 probe_version；
+        为 None 时由 _find() 调用 probe_version(exe_path)。
+        """
+        return None
+
+    def _find(self) -> dict:
+        """查找工具安装路径 (带缓存)
+
+        发现链：便携目录 → 上游包装配（预置 zip/manifest）→ PATH → 子类系统路径回退。
+        """
+        with self._get_lock():
+            if self._cache is not None:
+                return self._cache
+
+        result = {
+            "found": False,
+            "path": None,
+            "version": None,
+            "source": None,
+        }
+
+        # 0. 如果已禁用，直接返回未找到 (防止自动解压)
+        if self.is_disabled:
+            return result
+
+        # 1-3. 便携目录 / 上游包装配 / PATH
+        path, source = self._resolve_executable(
+            self.executable_names,
+            which_names=self._get_which_names(),
+            portable_subdirs=self.portable_subdirs,
+            on_portable=self._on_portable_found,
+        )
+
+        version = None
+        # 4. 平台系统路径回退（子类按需覆盖）
+        if not path:
+            fallback = self._find_system_fallback()
+            if fallback:
+                path, version = fallback
+                source = "system"
+
+        if path:
+            result.update(
+                found=True,
+                path=path,
+                source=source,
+                version=version if version is not None else self.probe_version(path),
+            )
+
+        with self._get_lock():
+            self._cache = result
+        return result
+
     def check_installed(self) -> bool:
         """检查工具是否已安装"""
-        pass
-    
-    def uninstall(self) -> bool:
-        """卸载工具（删除相关文件）"""
-        return False
+        return self._find()["found"]
 
-    @abstractmethod
+    def uninstall(self) -> bool:
+        """卸载工具（删除便携版安装目录，需子类显式启用 supports_portable_uninstall）"""
+        if not self.supports_portable_uninstall:
+            return False
+
+        # 1. 确保已获取最新状态
+        self.clear_cache()
+        if not self.check_installed():
+            return False
+
+        info = self.get_status_info()
+        # 2. 仅允许卸载便携版
+        if info.get("source") != "portable":
+            return False
+
+        exe_path = info.get("path")
+        if not exe_path:
+            return False
+
+        # 3. 确定卸载目录 (exe 所在目录)
+        install_dir = os.path.dirname(exe_path)
+
+        # 4. 安全检查：必须在 libs 目录下
+        libs_path = os.path.abspath(self.get_libs_path())
+        abs_install_dir = os.path.abspath(install_dir)
+
+        try:
+            is_within_libs = os.path.commonpath([libs_path, abs_install_dir]) == libs_path
+        except ValueError:
+            is_within_libs = False
+
+        if not is_within_libs or abs_install_dir == libs_path:
+            print(f"Refusing to uninstall external directory: {abs_install_dir}")
+            return False
+
+        try:
+            # 5. 删除目录
+            shutil.rmtree(install_dir)
+            self.clear_cache()
+            return True
+        except Exception as e:
+            print(f"{self.display_name or self.name} uninstall failed: {e}")
+            return False
+
     def get_version(self) -> Optional[str]:
         """获取已安装版本"""
-        pass
-    
-    @abstractmethod
+        return self._find()["version"]
+
     def get_path(self) -> Optional[str]:
         """获取可执行文件路径"""
-        pass
-    
+        return self._find()["path"]
+
     def get_source(self) -> Optional[str]:
         """获取安装来源 (portable/system/env)"""
-        # 默认返回 None，子类可以在 _find 结果中包含此信息
-        return None
+        return self._find()["source"]
 
     # 别名，为了更好的语义兼容性
     def is_available(self) -> bool:
