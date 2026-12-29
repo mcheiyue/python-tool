@@ -7,9 +7,14 @@ import subprocess
 import platform
 from typing import List, Optional
 
-from core.batch import run as batch_run
 from core.external_tools.manager import ExternalToolManager
 from core.utils.logger import AppLogger, timed_operation
+from core.utils.pandoc_batch import (
+    PandocCancelToken,
+    PandocCancelledError,
+    run_pandoc_batch,
+    run_pandoc_process,
+)
 from core.utils.subprocess_paths import (
     normalize_optional_subprocess_path,
     normalize_subprocess_path,
@@ -21,6 +26,7 @@ class PandocMarkdownToPdf:
 
     def __init__(self):
         self._is_running = False
+        self._cancel_token: Optional[PandocCancelToken] = None
         self.pandoc_tool = ExternalToolManager().get_tool("pandoc")
         self.logger = AppLogger()
     
@@ -31,6 +37,9 @@ class PandocMarkdownToPdf:
     def stop(self):
         """停止当前任务"""
         self._is_running = False
+        token = self._cancel_token
+        if token is not None:
+            token.cancel()
     
     @timed_operation("Pandoc Markdown to PDF")
     def convert_batch(
@@ -44,7 +53,8 @@ class PandocMarkdownToPdf:
         *,
         on_log=None,
         on_progress=None,
-        on_finished=None
+        on_finished=None,
+        max_workers: Optional[int] = None,
     ):
         """
         批量将 Markdown 转换为 PDF
@@ -56,6 +66,7 @@ class PandocMarkdownToPdf:
             enable_highlight: 启用代码高亮
             pdf_engine: PDF 引擎（xelatex/pdflatex/lualatex/wkhtmltopdf）
             template: 自定义模板文件路径
+            max_workers: 可选并发工作线程数覆盖值
         """
 
         def log(msg):
@@ -68,6 +79,21 @@ class PandocMarkdownToPdf:
                 on_finished(0, len(files))
             return
 
+        pandoc_path = self.pandoc_tool.get_path()
+        if not pandoc_path:
+            log("错误: 无法获取 Pandoc 路径")
+            if on_finished:
+                on_finished(0, len(files))
+            return
+
+        if not self._check_pdf_engine(pdf_engine):
+            log(f"错误: 找不到 PDF 引擎 '{pdf_engine}'。请安装 TeX Live (包含 xelatex) 或 wkhtmltopdf，或者在设置中选择已安装的引擎。")
+            if on_finished:
+                on_finished(0, len(files))
+            return
+
+        cancel_token = PandocCancelToken()
+        self._cancel_token = cancel_token
         self._is_running = True
         total = len(files)
 
@@ -75,7 +101,7 @@ class PandocMarkdownToPdf:
         log(f"PDF 引擎: {pdf_engine}")
         self.logger.info(f"Pandoc MD→PDF: {total} files, engine={pdf_engine}")
 
-        def worker(file_path: str):
+        def worker(file_path: str, item_log_cb, token: PandocCancelToken):
             file_name = os.path.basename(file_path)
             if output_dir:
                 out_path = os.path.join(output_dir, os.path.splitext(file_name)[0] + ".pdf")
@@ -87,7 +113,7 @@ class PandocMarkdownToPdf:
             def item_log(msg: str):
                 nonlocal last_msg
                 last_msg = msg
-                log(msg)
+                item_log_cb(msg)
 
             try:
                 success = self._convert_single(
@@ -98,36 +124,40 @@ class PandocMarkdownToPdf:
                     pdf_engine,
                     template,
                     item_log,
+                    pandoc_path=pandoc_path,
+                    skip_engine_check=True,
+                    cancel_token=token,
                 )
+            except PandocCancelledError:
+                raise
             except Exception as e:
                 self.logger.error(f"Failed to convert {file_name}: {e}")
                 raise
 
+            if token.is_cancelled():
+                raise PandocCancelledError()
+
             if not success:
                 raise RuntimeError(last_msg or f"转换失败: {file_name}")
 
-            log(f"✅ 成功: {file_name} → {os.path.basename(out_path)}")
+            item_log_cb(f"✅ 成功: {file_name} → {os.path.basename(out_path)}")
             self.logger.info(f"Converted: {file_name}")
 
-        progress_cb = (
-            (lambda cur, tot, path: on_progress(cur, tot, f"正在处理: {os.path.basename(path)}"))
-            if on_progress
-            else None
-        )
-
         try:
-            success_count, fail_count = batch_run(
+            success_count, fail_count = run_pandoc_batch(
                 files,
                 worker,
-                on_progress=progress_cb,
-                on_log=on_log,
+                max_workers=max_workers,
+                cancel_token=cancel_token,
                 should_stop=lambda: not self._is_running,
+                on_log=on_log,
+                on_progress=on_progress,
+                on_finished=on_finished,
             )
         finally:
             self._is_running = False
+            self._cancel_token = None
 
-        if on_finished:
-            on_finished(success_count, fail_count)
         self.logger.info(f"Pandoc MD→PDF completed: {success_count} success, {fail_count} failed")
     
     def _convert_single(
@@ -138,16 +168,22 @@ class PandocMarkdownToPdf:
         enable_highlight: bool,
         pdf_engine: str,
         template: Optional[str],
-        log
+        log,
+        *,
+        pandoc_path: Optional[str] = None,
+        skip_engine_check: bool = False,
+        cancel_token: Optional[PandocCancelToken] = None,
     ) -> bool:
         """转换单个文件"""
-        pandoc_path = self.pandoc_tool.get_path()
-        if not pandoc_path:
+        resolved_pandoc_path = (
+            pandoc_path if pandoc_path is not None else self.pandoc_tool.get_path()
+        )
+        if not resolved_pandoc_path:
             log("错误: 无法获取 Pandoc 路径")
             return False
             
         # 检查 PDF 引擎是否存在
-        if not self._check_pdf_engine(pdf_engine):
+        if not skip_engine_check and not self._check_pdf_engine(pdf_engine):
             log(f"错误: 找不到 PDF 引擎 '{pdf_engine}'。请安装 TeX Live (包含 xelatex) 或 wkhtmltopdf，或者在设置中选择已安装的引擎。")
             return False
         
@@ -157,7 +193,7 @@ class PandocMarkdownToPdf:
 
         # 构建命令（所有选项前置，'--' 后仅放位置输入路径）
         cmd = [
-            pandoc_path,
+            resolved_pandoc_path,
             "-o", safe_output_path,
             f"--pdf-engine={pdf_engine}",
             "--standalone",  # 生成完整文档
@@ -206,37 +242,35 @@ class PandocMarkdownToPdf:
             safe_input_path,
         ])
         
-        try:
-            # Windows 下隐藏窗口
-            startupinfo = None
-            if platform.system() == 'Windows':
-                startupinfo = subprocess.STARTUPINFO()
-                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            
-            # 执行命令（带超时）
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                timeout=120,  # 2 分钟超时
-                startupinfo=startupinfo
-            )
-            
-            if result.returncode != 0:
-                error_msg = result.stderr.decode('utf-8', errors='ignore')
-                log(f"Pandoc 错误: {error_msg}")
-                self.logger.error(f"Pandoc error: {error_msg}")
-                return False
-            
-            return True
-            
-        except subprocess.TimeoutExpired:
+        result = run_pandoc_process(
+            cmd,
+            timeout=120,  # 2 分钟超时
+            cancel_token=cancel_token,
+            hide_window=True,
+        )
+
+        if result.cancelled:
+            if cancel_token is not None:
+                raise PandocCancelledError()
+            return False
+
+        if result.timed_out:
             log("错误: 转换超时（超过 2 分钟）")
             self.logger.error("Pandoc conversion timeout")
             return False
-        except Exception as e:
-            log(f"执行异常: {str(e)}")
-            self.logger.error(f"Pandoc execution error: {e}")
+
+        if result.error is not None:
+            log(f"执行异常: {result.error}")
+            self.logger.error(f"Pandoc execution error: {result.error}")
             return False
+
+        if result.returncode != 0:
+            error_msg = result.stderr
+            log(f"Pandoc 错误: {error_msg}")
+            self.logger.error(f"Pandoc error: {error_msg}")
+            return False
+
+        return True
 
     def _check_pdf_engine(self, engine_name: str) -> bool:
         """检查 PDF 引擎是否在 PATH 中可用"""

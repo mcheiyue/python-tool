@@ -15,7 +15,12 @@ from core.features.text.html_sanitizer import (
     sanitize_markdown_html,
     sanitize_pandoc_html_document,
 )
-from core.utils.pandoc_runner import run_pandoc
+from core.utils.pandoc_batch import (
+    PandocCancelToken,
+    PandocCancelledError,
+    run_pandoc_batch,
+    run_pandoc_process,
+)
 from core.utils.subprocess_paths import normalize_subprocess_path
 
 
@@ -27,13 +32,53 @@ class MarkdownConverter:
 
     def __init__(self):
         self._is_running = True
+        self._cancel_token: Optional[PandocCancelToken] = None
         self.pandoc_tool = ExternalToolManager().get_tool("pandoc")
 
     def stop(self):
         self._is_running = False
+        token = self._cancel_token
+        if token is not None:
+            token.cancel()
 
     def is_pandoc_available(self) -> bool:
         return self.pandoc_tool.check_installed()
+
+    def _exec_pandoc(
+        self,
+        args: list[str],
+        *,
+        on_log=None,
+        pandoc_path: Optional[str] = None,
+        cancel_token: Optional[PandocCancelToken] = None,
+    ) -> bool:
+        resolved_path = pandoc_path
+        if resolved_path is None:
+            if self.pandoc_tool is None:
+                return False
+            resolved_path = self.pandoc_tool.get_path()
+        if not resolved_path:
+            return False
+
+        result = run_pandoc_process(
+            [resolved_path, *args],
+            cancel_token=cancel_token,
+            hide_window=True,
+            legacy_check_mode=True,
+        )
+        if result.cancelled:
+            if cancel_token is not None:
+                raise PandocCancelledError()
+            return False
+        if result.error is not None:
+            if on_log:
+                on_log(f"Pandoc Execution Error: {result.error}")
+            return False
+        if result.returncode != 0:
+            if on_log:
+                on_log(f"Pandoc Error: {result.stderr}")
+            return False
+        return True
 
     def _run_batch(
         self,
@@ -92,6 +137,69 @@ class MarkdownConverter:
         if on_finished:
             on_finished(success_count, fail_count)
 
+    def _run_pandoc_batch(
+        self,
+        files: list[str],
+        output_dir: Optional[str],
+        output_ext: str,
+        task_label: str,
+        convert_single,
+        *,
+        on_log=None,
+        on_progress=None,
+        on_finished=None,
+        max_workers: Optional[int] = None,
+    ):
+        pandoc_path = self.pandoc_tool.get_path() if self.pandoc_tool is not None else None
+        if not pandoc_path:
+            if on_log:
+                on_log("错误: 无法获取 Pandoc 路径")
+            if on_finished:
+                on_finished(0, len(files))
+            return
+
+        cancel_token = PandocCancelToken()
+        self._cancel_token = cancel_token
+        self._is_running = True
+        if on_log:
+            on_log(f"开始 {task_label} 转换任务，共 {len(files)} 个文件")
+
+        def worker(file_path: str, item_log_cb, token: PandocCancelToken):
+            file_name = os.path.basename(file_path)
+            if output_dir:
+                out_path = os.path.join(output_dir, os.path.splitext(file_name)[0] + output_ext)
+            else:
+                out_path = os.path.splitext(file_path)[0] + output_ext
+
+            last_msg = None
+
+            def item_log(msg: str):
+                nonlocal last_msg
+                last_msg = msg
+                item_log_cb(msg)
+
+            ok = convert_single(file_path, out_path, item_log, pandoc_path, token)
+            if token.is_cancelled():
+                raise PandocCancelledError()
+            if not ok:
+                raise RuntimeError(last_msg or f"转换失败: {file_name}")
+            item_log_cb(f"✅ 成功: {file_name} -> {os.path.basename(out_path)}")
+
+        try:
+            run_pandoc_batch(
+                files,
+                worker,
+                max_workers=max_workers,
+                cancel_token=cancel_token,
+                should_stop=lambda: not self._is_running,
+                on_log=on_log,
+                on_progress=on_progress,
+                on_finished=on_finished,
+            )
+        finally:
+            self._is_running = False
+            self._cancel_token = None
+
     def convert_markdown_to_html(
         self,
         files: list[str],
@@ -103,24 +211,38 @@ class MarkdownConverter:
         on_log=None,
         on_progress=None,
         on_finished=None,
+        max_workers: Optional[int] = None,
     ):
-        def _convert(file_path: str, out_path: str, log) -> bool:
-            if use_pandoc and self.is_pandoc_available():
-                return self._md_to_html_pandoc(
+        if use_pandoc and self.is_pandoc_available():
+            self._run_pandoc_batch(
+                files,
+                output_dir,
+                ".html",
+                "Markdown -> HTML",
+                lambda file_path, out_path, log, pandoc_path, token: self._md_to_html_pandoc(
                     file_path,
                     out_path,
                     log,
                     lang=lang,
                     include_css=include_css,
-                )
-            return self._md_to_html_basic(file_path, out_path, include_css, log, lang=lang)
+                    pandoc_path=pandoc_path,
+                    cancel_token=token,
+                ),
+                on_log=on_log,
+                on_progress=on_progress,
+                on_finished=on_finished,
+                max_workers=max_workers,
+            )
+            return
 
         self._run_batch(
             files,
             output_dir,
             ".html",
             "Markdown -> HTML",
-            _convert,
+            lambda file_path, out_path, log: self._md_to_html_basic(
+                file_path, out_path, include_css, log, lang=lang
+            ),
             on_log=on_log,
             on_progress=on_progress,
             on_finished=on_finished,
@@ -135,18 +257,34 @@ class MarkdownConverter:
         on_log=None,
         on_progress=None,
         on_finished=None,
+        max_workers: Optional[int] = None,
     ):
-        def _convert(file_path: str, out_path: str, log) -> bool:
-            if use_pandoc and self.is_pandoc_available():
-                return self._html_to_md_pandoc(file_path, out_path, log)
-            return self._html_to_md_basic(file_path, out_path, log)
+        if use_pandoc and self.is_pandoc_available():
+            self._run_pandoc_batch(
+                files,
+                output_dir,
+                ".md",
+                "HTML -> Markdown",
+                lambda file_path, out_path, log, pandoc_path, token: self._html_to_md_pandoc(
+                    file_path,
+                    out_path,
+                    log,
+                    pandoc_path=pandoc_path,
+                    cancel_token=token,
+                ),
+                on_log=on_log,
+                on_progress=on_progress,
+                on_finished=on_finished,
+                max_workers=max_workers,
+            )
+            return
 
         self._run_batch(
             files,
             output_dir,
             ".md",
             "HTML -> Markdown",
-            _convert,
+            lambda file_path, out_path, log: self._html_to_md_basic(file_path, out_path, log),
             on_log=on_log,
             on_progress=on_progress,
             on_finished=on_finished,
@@ -221,6 +359,9 @@ class MarkdownConverter:
         log,
         lang: str = DEFAULT_HTML_LANG,
         include_css: bool = True,
+        *,
+        pandoc_path: Optional[str] = None,
+        cancel_token: Optional[PandocCancelToken] = None,
     ) -> bool:
         safe_input_path = normalize_subprocess_path(input_path)
         safe_output_path = normalize_subprocess_path(output_path)
@@ -235,7 +376,12 @@ class MarkdownConverter:
             safe_input_path,
         ]
 
-        if not run_pandoc(self.pandoc_tool, args, on_log=log):
+        if not self._exec_pandoc(
+            args,
+            on_log=log,
+            pandoc_path=pandoc_path,
+            cancel_token=cancel_token,
+        ):
             return False
 
         try:
@@ -254,7 +400,15 @@ class MarkdownConverter:
             log(f"Pandoc Execution Error: {e}")
             return False
 
-    def _html_to_md_pandoc(self, input_path: str, output_path: str, log) -> bool:
+    def _html_to_md_pandoc(
+        self,
+        input_path: str,
+        output_path: str,
+        log,
+        *,
+        pandoc_path: Optional[str] = None,
+        cancel_token: Optional[PandocCancelToken] = None,
+    ) -> bool:
         safe_input_path = normalize_subprocess_path(input_path)
         safe_output_path = normalize_subprocess_path(output_path)
         # 基础命令: pandoc -f html -t gfm -o output.md --wrap=none -- input.html
@@ -267,4 +421,9 @@ class MarkdownConverter:
             "--",
             safe_input_path,
         ]
-        return run_pandoc(self.pandoc_tool, args, on_log=log)
+        return self._exec_pandoc(
+            args,
+            on_log=log,
+            pandoc_path=pandoc_path,
+            cancel_token=cancel_token,
+        )
