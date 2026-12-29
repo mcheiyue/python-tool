@@ -77,6 +77,9 @@ class MarkdownInterface(QWidget):
         # 检查能力插件 (使用新的能力注册机制)
         self.docx_converter = None
         self.pdf_converter = None
+        self.highlight_plugin = None
+        self.math_plugin = None
+        self._css_cache = {}
         self.refresh_capabilities()
         
         self.export_btn = PrimaryPushButton(FIF.SAVE, "导出文件", self)
@@ -111,12 +114,19 @@ class MarkdownInterface(QWidget):
         # 分割器
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
         
+        # 预览渲染防抖定时器（单次触发，合并连续按键突发）
+        self._preview_debounce_ms = 200
+        self._preview_timer = QTimer(self)
+        self._preview_timer.setSingleShot(True)
+        self._preview_timer.setInterval(self._preview_debounce_ms)
+        self._preview_timer.timeout.connect(self.update_preview)
+
         # 编辑器
         self.editor = TextEdit(self)
         self.editor.setPlaceholderText("在此输入 Markdown 内容...")
         self.editor.setFont(QFont("Consolas", 11))
         apply_accessible_metadata(self.editor, "Markdown 编辑器", "输入或编辑 Markdown 源文本")
-        self.editor.textChanged.connect(self.update_preview)
+        self.editor.textChanged.connect(self._schedule_preview_update)
         
         # 预览容器
         self.preview_container = QWidget()
@@ -171,36 +181,48 @@ class MarkdownInterface(QWidget):
         default_text = "# Hello World\n\n欢迎使用 **Markdown 转 PDF** 工具！\n\n"
         
         # 如果有数学公式插件，显示示例
-        math_plugin = self.plugin_manager.get_preferred_plugin("math_render", self.config)
-        if math_plugin:
+        if self.math_plugin:
              default_text += "### 数学公式示例\n\nEinstein's $E=mc^2$\n\n$$\\int_0^\\infty e^{-x^2} dx = \\frac{\\sqrt{\\pi}}{2}$$\n\n"
              
         default_text += "### 代码示例\n\n```python\ndef hello():\n    print('Hello')\n```"
         self.editor.setText(default_text)
 
-    def get_css_style(self, force_light=False):
-        """根据主题返回对应的 CSS 样式"""
-        is_dark = isDarkTheme() and not force_light
+    def _schedule_preview_update(self):
+        """防抖调度预览渲染，仅在预览组件已初始化时重启定时器"""
+        if not self.webview:
+            return
+        self._preview_timer.start()
 
-        # 获取高亮插件 CSS (通过能力获取)
-        highlight_css = ""
-        hl_plugin = (
-            self.plugin_manager.get_preferred_plugin("syntax_highlight", self.config)
-            if self.plugin_manager
+    def get_css_style(self, force_light=False):
+        """根据主题返回对应的 CSS 样式（按深色模式状态与高亮插件标识缓存）"""
+        is_dark = isDarkTheme() and not force_light
+        hl_plugin = self.highlight_plugin
+        plugin_key = (
+            (id(hl_plugin), getattr(hl_plugin, "name", type(hl_plugin).__name__))
+            if hl_plugin is not None
             else None
         )
+        cache_key = (is_dark, plugin_key)
+        cached_css = self._css_cache.get(cache_key)
+        if cached_css is not None:
+            return cached_css
+
+        # 获取高亮插件 CSS (复用已缓存的能力插件)
+        highlight_css = ""
         if hl_plugin:
             # 深色模式使用 monokai，浅色模式使用 default
             style_name = "monokai" if is_dark else "default"
             highlight_css = hl_plugin.get_css(style_name)
 
-        return build_markdown_style_tag(
+        style_tag = build_markdown_style_tag(
             dark=is_dark,
             standalone=False,
             extra_css=highlight_css,
         )
+        self._css_cache[cache_key] = style_tag
+        return style_tag
 
-    def update_style(self):
+    def update_style(self, refresh_preview: bool = True):
         """更新组件样式以适配主题"""
         border_color = Colors.border()
         focus_color = Colors.focus_ring()
@@ -229,13 +251,14 @@ class MarkdownInterface(QWidget):
                     border-radius: 8px;
                 }}
             """)
-            self.update_preview()
+            if refresh_preview:
+                self.update_preview()
 
     def init_webview(self):
         try:
             self.webview = QTextBrowser()
             self.webview.setOpenExternalLinks(True)
-            self.update_style()
+            self.update_style(refresh_preview=False)
             self.preview_layout.removeWidget(self.placeholder_widget)
             self.placeholder_widget.deleteLater()
             self.preview_layout.addWidget(self.webview)
@@ -254,26 +277,16 @@ class MarkdownInterface(QWidget):
         text = self.editor.toPlainText()
         extensions = ['markdown.extensions.tables', 'markdown.extensions.fenced_code', 'markdown.extensions.extra']
 
-        # 获取高亮插件 (通过能力获取)
-        hl_plugin = (
-            self.plugin_manager.get_preferred_plugin("syntax_highlight", self.config)
-            if self.plugin_manager
-            else None
-        )
-        if hl_plugin:
+        # 使用已缓存的高亮插件
+        if self.highlight_plugin:
             extensions.append('markdown.extensions.codehilite')
 
         html_content = sanitize_markdown_html(
             markdown.markdown(text, extensions=extensions)
         )
 
-        # 注入数学公式脚本 (通过能力获取)
-        math_plugin = (
-            self.plugin_manager.get_preferred_plugin("math_render", self.config)
-            if self.plugin_manager
-            else None
-        )
-        math_header = math_plugin.get_header_code() if math_plugin else ""
+        # 使用已缓存的数学公式插件
+        math_header = self.math_plugin.get_header_code() if self.math_plugin else ""
 
         css = self.get_css_style(force_light=force_light)
         return build_html_document(
@@ -285,7 +298,10 @@ class MarkdownInterface(QWidget):
         )
 
     def update_preview(self):
-        if not self.webview: return
+        if self._preview_timer.isActive():
+            self._preview_timer.stop()
+        if not self.webview:
+            return
 
         try:
             final_html = self._build_preview_html(force_light=False, title="Markdown 预览")
@@ -425,6 +441,8 @@ class MarkdownInterface(QWidget):
                         temp_browser.print(printer)
                         temp_browser.deleteLater()
                     else:
+                        if self._preview_timer.isActive():
+                            self.update_preview()
                         self.webview.print(printer)
                         
                     self.on_export_finished(True, path)
@@ -499,16 +517,32 @@ class MarkdownInterface(QWidget):
             notify_error("导出失败", message, parent=self)
 
     def refresh_capabilities(self):
-        """重新获取首选插件（单一赋值源）"""
-        self.docx_converter = self.plugin_manager.get_preferred_plugin("markdown_to_docx", self.config)
-        self.pdf_converter = self.plugin_manager.get_preferred_plugin("markdown_to_pdf", self.config)
+        """重新获取首选插件（单一赋值源）并清空 CSS 缓存"""
+        if self.plugin_manager:
+            self.docx_converter = self.plugin_manager.get_preferred_plugin("markdown_to_docx", self.config)
+            self.pdf_converter = self.plugin_manager.get_preferred_plugin("markdown_to_pdf", self.config)
+            self.highlight_plugin = self.plugin_manager.get_preferred_plugin("syntax_highlight", self.config)
+            self.math_plugin = self.plugin_manager.get_preferred_plugin("math_render", self.config)
+        else:
+            self.docx_converter = None
+            self.pdf_converter = None
+            self.highlight_plugin = None
+            self.math_plugin = None
+        self._css_cache.clear()
 
     def on_tool_status_changed(self, name):
         """工具/插件状态变更时刷新能力"""
+        self._css_cache.clear()
         self.refresh_capabilities()
         
         # 刷新 UI 状态提示
         self.update_ui_state()
+
+    def closeEvent(self, event):
+        """组件关闭时停止防抖定时器，防止在已销毁的控件上触发预览更新"""
+        if hasattr(self, "_preview_timer") and self._preview_timer.isActive():
+            self._preview_timer.stop()
+        super().closeEvent(event)
 
     def update_ui_state(self):
         """更新 UI 状态提示"""
