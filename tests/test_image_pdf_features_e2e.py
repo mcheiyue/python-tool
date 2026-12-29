@@ -253,6 +253,117 @@ def test_image_to_pdf_single_mode_skips_copy_for_rgb(tmp_path, monkeypatch):
     assert all(abs(a - b) <= 5 for a, b in zip(px, (12, 34, 56))), f"颜色异常：{px}"
 
 
+def test_image_to_pdf_merge_mode_skips_copy_for_rgb_and_keeps_dpi(tmp_path, monkeypatch):
+    """回归测试：RGB 合并导出 PDF 时不调用 Image.copy()，并保持 100.0 DPI 页面尺寸与正确页数。"""
+    p1 = tmp_path / "rgb_1.jpg"
+    p2 = tmp_path / "rgb_2.png"
+    Image.new("RGB", (200, 100), (20, 60, 200)).save(p1, format="JPEG", quality=95)
+    Image.new("RGB", (100, 300), (210, 40, 30)).save(p2, format="PNG")
+    out = tmp_path / "nested" / "merged_rgb.pdf"
+
+    def forbid_copy(self):
+        raise AssertionError("ImageToPdfConverter._convert_merge 处理 RGB 时不应调用 Image.copy()")
+
+    events = []
+    with monkeypatch.context() as mp:
+        mp.setattr(Image.Image, "copy", forbid_copy)
+        ImageToPdfConverter().convert(
+            [str(p1), str(p2)],
+            str(out),
+            merge=True,
+            on_finished=lambda ok, msg: events.append((ok, msg)),
+        )
+
+    assert events == [(True, str(out))], f"合并 RGB 转 PDF 失败：{events}"
+    assert out.exists()
+    reader = PdfReader(str(out))
+    assert len(reader.pages) == 2
+
+    # 100.0 DPI -> points = pixels * 72.0 / 100.0
+    assert float(reader.pages[0].mediabox.width) == pytest.approx(200 * 72.0 / 100.0, abs=0.1)
+    assert float(reader.pages[0].mediabox.height) == pytest.approx(100 * 72.0 / 100.0, abs=0.1)
+    assert float(reader.pages[1].mediabox.width) == pytest.approx(100 * 72.0 / 100.0, abs=0.1)
+    assert float(reader.pages[1].mediabox.height) == pytest.approx(300 * 72.0 / 100.0, abs=0.1)
+
+    px1 = list(reader.pages[0].images)[0].image.convert("RGB").getpixel((10, 10))
+    px2 = list(reader.pages[1].images)[0].image.convert("RGB").getpixel((10, 10))
+    assert all(abs(a - b) <= 10 for a, b in zip(px1, (20, 60, 200))), f"第 1 页颜色异常：{px1}"
+    assert all(abs(a - b) <= 10 for a, b in zip(px2, (210, 40, 30))), f"第 2 页颜色异常：{px2}"
+
+
+def test_image_to_pdf_merge_mode_mixed_modes_and_alpha_compositing(tmp_path):
+    """回归测试：合并模式混合 RGB/RGBA/LA/透明 P/L/CMYK 时页数与白底合成效果正确。"""
+    rgb_path = _make_png(tmp_path / "rgb.png", (15, 45, 220))
+    rgba_path, rgba_expected = _make_transparent_png(tmp_path / "rgba.png", "RGBA")
+    la_path, la_expected = _make_transparent_png(tmp_path / "la.png", "LA")
+    p_path, p_expected = _make_transparent_png(tmp_path / "p_trans.png", "P_TRANSPARENT")
+    l_path = tmp_path / "gray.png"
+    Image.new("L", (16, 16), 140).save(l_path, format="PNG")
+    cmyk_path = tmp_path / "cmyk.jpg"
+    Image.new("CMYK", (16, 16), (0, 255, 255, 0)).save(cmyk_path, format="JPEG", quality=95)
+
+    out = tmp_path / "mixed_merged.pdf"
+    events = []
+    ImageToPdfConverter().convert(
+        [rgb_path, rgba_path, la_path, p_path, str(l_path), str(cmyk_path)],
+        str(out),
+        merge=True,
+        on_finished=lambda ok, msg: events.append((ok, msg)),
+    )
+
+    assert events == [(True, str(out))], f"混合模式合并失败：{events}"
+    reader = PdfReader(str(out))
+    assert len(reader.pages) == 6
+
+    for page_idx, expected_opaque in ((1, rgba_expected), (2, la_expected), (3, p_expected)):
+        embedded = list(reader.pages[page_idx].images)[0].image.convert("RGB")
+        transparent_px = embedded.getpixel((2, 8))
+        opaque_px = embedded.getpixel((12, 8))
+        assert all(c >= 250 for c in transparent_px), f"第 {page_idx + 1} 页透明区域应合成为白色：{transparent_px}"
+        assert all(abs(a - b) <= 10 for a, b in zip(opaque_px, expected_opaque)), (
+            f"第 {page_idx + 1} 页不透明区域颜色异常：实得 {opaque_px}，期望接近 {expected_opaque}"
+        )
+
+
+@pytest.mark.parametrize("failure_kind", ["missing", "corrupt"])
+def test_image_to_pdf_merge_mid_batch_failure_is_atomic(tmp_path, failure_kind):
+    """回归测试：合并中途遇到缺失或损坏图片时报告失败，不留下残缺 PDF，且不破坏已有输出文件。"""
+    good_first = _make_png(tmp_path / "first.png", (255, 0, 0))
+    good_last = _make_png(tmp_path / "last.png", (0, 0, 255))
+    if failure_kind == "missing":
+        bad_mid = str(tmp_path / "missing.png")
+    else:
+        corrupt_file = tmp_path / "corrupt.png"
+        corrupt_file.write_bytes(b"not a valid image payload")
+        bad_mid = str(corrupt_file)
+
+    # 场景 1：目标文件原本不存在 -> 失败后不应残留残缺 PDF
+    new_out = tmp_path / f"new_{failure_kind}.pdf"
+    events_new = []
+    ImageToPdfConverter().convert(
+        [good_first, bad_mid, good_last],
+        str(new_out),
+        merge=True,
+        on_finished=lambda ok, msg: events_new.append((ok, msg)),
+    )
+    assert len(events_new) == 1 and events_new[0][0] is False and events_new[0][1]
+    assert not new_out.exists(), f"{failure_kind} 中途失败不应残留 PDF"
+
+    # 场景 2：目标文件已存在 -> 失败后原有文件内容必须保持不变
+    existing_out = tmp_path / f"existing_{failure_kind}.pdf"
+    sentinel = b"%PDF-1.4\n%existing-sentinel-content\n"
+    existing_out.write_bytes(sentinel)
+    events_existing = []
+    ImageToPdfConverter().convert(
+        [good_first, bad_mid, good_last],
+        str(existing_out),
+        merge=True,
+        on_finished=lambda ok, msg: events_existing.append((ok, msg)),
+    )
+    assert len(events_existing) == 1 and events_existing[0][0] is False and events_existing[0][1]
+    assert existing_out.read_bytes() == sentinel, f"{failure_kind} 中途失败不应破坏已有目标文件"
+
+
 # ---------- 12. ColorExtractor：纯色图取主色（内存分析，无产出文件） ----------
 
 

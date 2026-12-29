@@ -1,5 +1,11 @@
-from PIL import Image
+import io
 import os
+import time
+
+from PIL import Image, PdfParser
+
+from core.utils.atomic_output import atomic_output
+
 
 class ImageToPdfConverter:
     def convert(self, image_paths, output_path, merge=True, *, on_log=None, on_finished=None):
@@ -34,7 +40,7 @@ class ImageToPdfConverter:
             finished(False, str(e))
 
     @staticmethod
-    def _prepare_rgb_image(img, *, copy_rgb):
+    def _prepare_rgb_image(img, *, copy_rgb=False):
         # 转换颜色模式，PDF 不支持透明通道，需要白底合成
         if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
             source_img = img.convert('RGBA') if img.mode == 'P' else img
@@ -59,43 +65,98 @@ class ImageToPdfConverter:
             if on_finished:
                 on_finished(ok, msg)
 
-        try:
-            images = []
-            first_image = None
+        log(f"正在准备合并 {len(image_paths)} 张图片...")
 
-            log(f"正在准备合并 {len(image_paths)} 张图片...")
+        # 确保输出目录存在
+        output_dir = os.path.dirname(output_file)
+        if output_dir and not os.path.exists(output_dir):
+            os.makedirs(output_dir, exist_ok=True)
 
-            for path in image_paths:
-                log(f"处理图片: {os.path.basename(path)}")
-                with Image.open(path) as img:
-                    converted_img = self._prepare_rgb_image(img, copy_rgb=True)
-                    
-                    if first_image is None:
-                        first_image = converted_img
-                    else:
-                        images.append(converted_img)
+        resolution = 100.0
+        with atomic_output(output_file) as stream:
+            pdf = PdfParser.PdfParser(
+                f=stream,
+                filename=os.fspath(output_file),
+                mode="wb",
+            )
+            try:
+                now = time.gmtime()
+                title = os.path.splitext(os.path.basename(output_file))[0]
+                if title:
+                    pdf.info["Title"] = title
+                pdf.info["CreationDate"] = now
+                pdf.info["ModDate"] = now
 
-            if first_image:
-                # 确保输出目录存在
-                output_dir = os.path.dirname(output_file)
-                if output_dir and not os.path.exists(output_dir):
-                    os.makedirs(output_dir)
+                pdf.start_writing()
+                pdf.write_header()
+                pdf.write_comment("created by Pillow PDF driver")
+
+                page_refs = []
+                contents_refs = []
+                for _ in image_paths:
+                    page_ref = pdf.next_object_id(0)
+                    contents_ref = pdf.next_object_id(0)
+                    page_refs.append(page_ref)
+                    contents_refs.append(contents_ref)
+                    pdf.pages.append(page_ref)
+
+                pdf.write_catalog()
+
+                for page_ref, contents_ref, path in zip(page_refs, contents_refs, image_paths):
+                    log(f"处理图片: {os.path.basename(path)}")
+                    with Image.open(path) as img:
+                        converted_img = self._prepare_rgb_image(img, copy_rgb=False)
+                        try:
+                            width, height = converted_img.size
+                            jpeg_buffer = io.BytesIO()
+                            converted_img.save(jpeg_buffer, format="JPEG")
+                            jpeg_bytes = jpeg_buffer.getvalue()
+                            jpeg_buffer.close()
+                        finally:
+                            if converted_img is not img:
+                                converted_img.close()
+
+                    image_ref = pdf.write_obj(
+                        None,
+                        stream=jpeg_bytes,
+                        Type=PdfParser.PdfName("XObject"),
+                        Subtype=PdfParser.PdfName("Image"),
+                        Width=width,
+                        Height=height,
+                        Filter=PdfParser.PdfName("DCTDecode"),
+                        BitsPerComponent=8,
+                        ColorSpace=PdfParser.PdfName("DeviceRGB"),
+                    )
+
+                    page_width = width * 72.0 / resolution
+                    page_height = height * 72.0 / resolution
+                    pdf.write_page(
+                        page_ref,
+                        Resources=PdfParser.PdfDict(
+                            ProcSet=[
+                                PdfParser.PdfName("PDF"),
+                                PdfParser.PdfName("ImageC"),
+                            ],
+                            XObject=PdfParser.PdfDict(image=image_ref),
+                        ),
+                        MediaBox=[0, 0, page_width, page_height],
+                        Contents=contents_ref,
+                    )
+
+                    page_contents = b"q %f 0 0 %f 0 0 cm /image Do Q\n" % (
+                        page_width,
+                        page_height,
+                    )
+                    pdf.write_obj(contents_ref, stream=page_contents)
 
                 log("正在生成 PDF 文件...")
-                first_image.save(output_file, "PDF", resolution=100.0, save_all=True, append_images=images)
-                
-                # 关闭所有 Image 对象
-                first_image.close()
-                for img in images:
-                    img.close()
-                
-                log(f"成功生成: {os.path.basename(output_file)}")
-                finished(True, output_file)
-            else:
-                finished(False, "无法加载任何图片")
+                pdf.write_xref_and_trailer()
+                stream.flush()
+            finally:
+                pdf.close()
 
-        except Exception as e:
-            raise e
+        log(f"成功生成: {os.path.basename(output_file)}")
+        finished(True, output_file)
 
     def _convert_single(self, image_paths, output_dir, on_log, on_finished):
         def log(msg):
