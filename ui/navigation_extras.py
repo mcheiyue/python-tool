@@ -2,7 +2,6 @@ from PyQt6.QtCore import QEvent, QObject, Qt, pyqtSignal
 from PyQt6.QtWidgets import QApplication, QWidget
 from qfluentwidgets import SearchLineEdit, NavigationDisplayMode
 
-from core.utils.resource_path import get_resource_path
 from ui.widgets.search_popup import SearchResultPopup
 
 
@@ -129,17 +128,11 @@ class SearchController(QObject):
         results = self.window.search_engine.search(text)
 
         if results:
-            # 准备图标
-            icons = {}
-            for res in results:
-                icon_file = self.window.icon_name_map.get(res.name, "magic.svg")
-                icons[res.name] = self.window.get_icon(get_resource_path(f"assets/icons/{icon_file}"))
-
             # 使用全局坐标将工具窗口定位在搜索框正下方
             pos = self.search_box.mapToGlobal(self.search_box.rect().bottomLeft())
 
             self.search_popup.move(pos.x(), pos.y() + 5)
-            self.search_popup.show_results(results, icons, self.search_box.width())
+            self.search_popup.show_results(results, {}, self.search_box.width())
         else:
             self.search_popup.hide()
 

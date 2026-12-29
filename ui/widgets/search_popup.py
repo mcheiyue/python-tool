@@ -9,7 +9,7 @@ from ui.design_system import Colors, bind_theme_change
 
 class SearchResultItem(QWidget):
     """自定义搜索结果项组件"""
-    def __init__(self, result: SearchResult, icon: QIcon, parent=None):
+    def __init__(self, result: SearchResult, icon: QIcon | None = None, parent=None):
         super().__init__(parent)
         self.result = result
         
@@ -96,7 +96,12 @@ class SearchResultPopup(QListWidget):
             }}
         """)
 
-    def show_results(self, results: list[SearchResult], icons: dict[str, QIcon], parent_width: int):
+    def show_results(
+        self,
+        results: list[SearchResult],
+        icons: dict[str, QIcon] | None = None,
+        parent_width: int = 240,
+    ):
         """显示搜索结果"""
         self.clear()
         
@@ -104,6 +109,7 @@ class SearchResultPopup(QListWidget):
             self.hide()
             return
             
+        icon_map = icons or {}
         for res in results:
             item = QListWidgetItem(self)
             # 设置数据
@@ -111,7 +117,7 @@ class SearchResultPopup(QListWidget):
             set_list_item_accessible_text(item, res.name, res.description)
             
             # 创建自定义 Widget
-            icon = icons.get(res.name)
+            icon = icon_map.get(res.name)
             widget = SearchResultItem(res, icon)
             
             item.setSizeHint(QSize(parent_width - 20, 60))
