@@ -1,5 +1,4 @@
 import os
-import io
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFileDialog, QSizePolicy
 from PyQt6.QtGui import QPixmap, QImage, QAction, QKeySequence
 from PyQt6.QtCore import Qt, QTimer
@@ -110,13 +109,9 @@ class ClipboardInterface(QWidget):
     def refresh_preview(self):
         """刷新剪贴板预览"""
         try:
-            pil_img = self.handler.get_image()
-            if pil_img:
-                self.current_image = pil_img
-                # PIL -> QPixmap
-                im_data = io.BytesIO()
-                pil_img.save(im_data, format='PNG')
-                qimg = QImage.fromData(im_data.getvalue())
+            qimg = self.handler.get_qimage()
+            if qimg is not None and not qimg.isNull():
+                self.current_image = qimg
                 pixmap = QPixmap.fromImage(qimg)
                 
                 # 调整显示逻辑
@@ -126,8 +121,7 @@ class ClipboardInterface(QWidget):
                 self.save_btn.setEnabled(True)
                 
                 # 更新描述
-                w, h = pil_img.size
-                self.title.setText(f"剪贴板图片 ({w}x{h})")
+                self.title.setText(f"剪贴板图片 ({qimg.width()}x{qimg.height()})")
             else:
                 self.current_image = None
                 self.preview_label.hide()
@@ -146,14 +140,14 @@ class ClipboardInterface(QWidget):
 
     def save_to_file(self):
         """保存当前图片"""
-        if not self.current_image:
+        if self.current_image is None or (isinstance(self.current_image, QImage) and self.current_image.isNull()):
             return
             
         fmt = self.save_fmt_combo.currentText()
         path, _ = QFileDialog.getSaveFileName(self, "保存图片", f"clipboard_image.{fmt.lower()}", f"Image (*.{fmt.lower()})")
         
         if path:
-            if self.handler.save_image(path, fmt):
+            if self.handler.save_image(path, fmt, image=self.current_image):
                 notify_success(title="保存成功", content=f"图片已保存至 {path}", parent=self)
             else:
                 notify_error(title="保存失败", content="无法保存图片文件", parent=self)
