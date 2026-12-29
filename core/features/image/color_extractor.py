@@ -13,6 +13,8 @@ class ColorExtractor:
         try:
             log(f"正在加载图片: {image_path}")
             with Image.open(image_path) as img:
+                # 对 JPEG 启用 DCT 降采样，避免缩放前整帧解码
+                img.draft('RGB', (150, 150))
                 # 缩放以加快计算
                 img_resized = img.resize((150, 150))
                 # 转换为 RGB 模式
