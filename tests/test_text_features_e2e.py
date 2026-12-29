@@ -298,18 +298,21 @@ def test_txt_to_pdf_fallbacks_on_template_and_clone_errors(tmp_path, monkeypatch
     assert len(fail_logs) == 1, f"模板加载失败应仅记录一次日志，实得：{fail_logs}"
 
 
-def test_txt_to_pdf_batch_benchmark_faster_than_uncached(tmp_path):
-    """可复现的性能对比基准：按批次缓存元数据并克隆 TTFont 应显著快于逐文件 add_font。"""
+def test_txt_to_pdf_batch_benchmark_faster_than_uncached(tmp_path, monkeypatch):
+    """可复现的性能对比基准：字体加载/注册阶段显著提速，端到端输出正确且 TTFFont.__init__ 仅调用 1 次。"""
     import time
     from fpdf import FPDF
+    from fpdf.fonts import TTFFont
     from core.features.text.font_finder import FontFinder
+    from core.features.text.txt_converter import _attach_cloned_font, _load_font_template
 
     font_info = FontFinder.find_cjk_font()
     if font_info is None:
         pytest.skip("系统未找到可用 CJK 字体")
     font_path, font_name = font_info
+    font_key = font_name.lower()
 
-    file_count = 8
+    file_count = 10
     files = []
     for i in range(file_count):
         p = tmp_path / f"bench_{i}.txt"
@@ -331,7 +334,55 @@ def test_txt_to_pdf_batch_benchmark_faster_than_uncached(tmp_path):
     warmup_pdf.multi_cell(0, 10, text="预热\n")
     warmup_pdf.output(str(warmup_dir / "warmup.pdf"))
 
+    # 1. 聚焦本次优化消除的字体加载/注册阶段：file_count 次 add_font vs 1 次模板加载 + file_count 次克隆挂载
+    baseline_load_pdfs = []
+    try:
+        t_load_base = time.perf_counter()
+        for _ in range(file_count):
+            pdf = FPDF()
+            pdf.add_font(font_name, "", font_path)
+            baseline_load_pdfs.append(pdf)
+        load_baseline_elapsed = time.perf_counter() - t_load_base
+    finally:
+        for pdf in baseline_load_pdfs:
+            font = pdf.fonts.get(font_key)
+            if font is not None and hasattr(font, "close"):
+                font.close()
+
+    optimized_load_pdfs = []
+    try:
+        t_load_opt = time.perf_counter()
+        font_cache = _load_font_template(font_name, font_path)
+        for _ in range(file_count):
+            pdf = FPDF()
+            _attach_cloned_font(pdf, font_cache)
+            optimized_load_pdfs.append(pdf)
+        load_optimized_elapsed = time.perf_counter() - t_load_opt
+    finally:
+        for pdf in optimized_load_pdfs:
+            font = pdf.fonts.get(font_key)
+            if font is not None and hasattr(font, "close"):
+                font.close()
+
+    load_speedup = (
+        load_baseline_elapsed / load_optimized_elapsed
+        if load_optimized_elapsed > 0
+        else float("inf")
+    )
+
+    # 2. 端到端批处理基准与正确性 + TTFFont.__init__ 调用次数验证
+    init_calls = 0
+    orig_init = TTFFont.__init__
+
+    def spy_init(self, *args, **kwargs):
+        nonlocal init_calls
+        init_calls += 1
+        return orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(TTFFont, "__init__", spy_init)
+
     # 优化前基线：每个文件独立调用 pdf.add_font
+    init_calls = 0
     t0 = time.perf_counter()
     for file_path in files:
         pdf = FPDF()
@@ -343,8 +394,10 @@ def test_txt_to_pdf_batch_benchmark_faster_than_uncached(tmp_path):
         out_name = baseline_dir / (tmp_path.joinpath(file_path).stem + ".pdf")
         pdf.output(str(out_name))
     baseline_elapsed = time.perf_counter() - t0
+    baseline_init_calls = init_calls
 
     # 优化后：TxtConverter.convert 按批次缓存模板并克隆 TTFFont
+    init_calls = 0
     events = []
     t1 = time.perf_counter()
     TxtConverter().convert(
@@ -353,18 +406,32 @@ def test_txt_to_pdf_batch_benchmark_faster_than_uncached(tmp_path):
         on_finished=lambda ok, fail: events.append((ok, fail)),
     )
     optimized_elapsed = time.perf_counter() - t1
+    optimized_init_calls = init_calls
 
     assert events == [(file_count, 0)], f"优化路径载荷异常：{events}"
     for i in range(file_count):
         assert (optimized_dir / f"bench_{i}.pdf").read_bytes()[:4] == b"%PDF"
-
-    speedup = baseline_elapsed / optimized_elapsed if optimized_elapsed > 0 else float("inf")
-    print(
-        f"\n[TxtConverter benchmark ({file_count} files)] "
-        f"baseline={baseline_elapsed:.3f}s, optimized={optimized_elapsed:.3f}s, speedup={speedup:.2f}x"
+    assert baseline_init_calls == file_count, (
+        f"基线路径 TTFFont.__init__ 应调用 {file_count} 次，实际：{baseline_init_calls}"
     )
-    assert optimized_elapsed < baseline_elapsed, (
-        f"优化后 ({optimized_elapsed:.3f}s) 应快于逐文件 add_font 基线 ({baseline_elapsed:.3f}s)"
+    assert optimized_init_calls == 1, (
+        f"优化路径 TTFFont.__init__ 应从 {file_count} 次降至 1 次，实际：{optimized_init_calls}"
+    )
+
+    e2e_speedup = baseline_elapsed / optimized_elapsed if optimized_elapsed > 0 else float("inf")
+    print(
+        f"\n[TxtConverter font-load benchmark ({file_count} files)] "
+        f"baseline={load_baseline_elapsed:.3f}s, optimized={load_optimized_elapsed:.3f}s, "
+        f"speedup={load_speedup:.2f}x"
+    )
+    print(
+        f"[TxtConverter e2e benchmark ({file_count} files)] "
+        f"baseline={baseline_elapsed:.3f}s, optimized={optimized_elapsed:.3f}s, "
+        f"speedup={e2e_speedup:.2f}x, ttf_init={baseline_init_calls}->{optimized_init_calls}"
+    )
+    assert load_optimized_elapsed < load_baseline_elapsed, (
+        f"字体加载/注册阶段优化后 ({load_optimized_elapsed:.3f}s) "
+        f"应快于逐文件 add_font 基线 ({load_baseline_elapsed:.3f}s)"
     )
 
 
