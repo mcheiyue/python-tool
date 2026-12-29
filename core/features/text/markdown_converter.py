@@ -77,7 +77,13 @@ class MarkdownConverter:
                     out_path = os.path.splitext(file_path)[0] + ".html"
 
                 if use_pandoc and self.is_pandoc_available():
-                    result = self._md_to_html_pandoc(file_path, out_path, log, lang=lang)
+                    result = self._md_to_html_pandoc(
+                        file_path,
+                        out_path,
+                        log,
+                        lang=lang,
+                        include_css=include_css,
+                    )
                 else:
                     result = self._md_to_html_basic(file_path, out_path, include_css, log, lang=lang)
 
@@ -224,6 +230,7 @@ class MarkdownConverter:
         output_path: str,
         log,
         lang: str = DEFAULT_HTML_LANG,
+        include_css: bool = True,
     ) -> bool:
         pandoc_path = self.pandoc_tool.get_path()
         if not pandoc_path:
@@ -248,7 +255,12 @@ class MarkdownConverter:
             subprocess.run(cmd, check=True, capture_output=True)
             with open(safe_output_path, 'r', encoding='utf-8') as f:
                 raw_html = f.read()
-            sanitized_html = sanitize_pandoc_html_document(raw_html)
+            css = build_markdown_css(dark=False, standalone=True) if include_css else ""
+            sanitized_html = sanitize_pandoc_html_document(
+                raw_html,
+                css=css,
+                default_lang=resolved_lang,
+            )
             with open(safe_output_path, 'w', encoding='utf-8') as f:
                 f.write(sanitized_html)
             return True
