@@ -156,6 +156,285 @@ def test_txt_to_pdf_reports_missing_output_dir(tmp_path):
     assert events == [(0, 1)], f"输出目录缺失应报 (0,1)：{events}"
 
 
+def test_txt_to_pdf_batch_disjoint_cjk_subsets_isolated(tmp_path):
+    """多文件互不相交 CJK 字符集：验证各 PDF 的 SubsetMap 与字体子集完全隔离，不缺失字形。"""
+    from pypdf import PdfReader
+    from core.features.text.font_finder import FontFinder
+
+    if FontFinder.find_cjk_font() is None:
+        pytest.skip("系统未找到可用 CJK 字体")
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    samples = [
+        ("doc1.txt", "春眠不觉晓"),
+        ("doc2.txt", "处处闻啼鸟"),
+        ("doc3.txt", "夜来风雨声"),
+        ("doc4.txt", "花落知多少"),
+    ]
+    files = []
+    for name, text in samples:
+        p = tmp_path / name
+        p.write_text(text + "\n", encoding="utf-8")
+        files.append(str(p))
+
+    events = []
+    TxtConverter().convert(
+        files,
+        output_dir=str(out_dir),
+        on_finished=lambda ok, fail: events.append((ok, fail)),
+    )
+
+    assert events == [(len(samples), 0)], f"载荷异常：{events}"
+
+    all_texts = [text for _, text in samples]
+    for name, expected_text in samples:
+        pdf_path = out_dir / name.replace(".txt", ".pdf")
+        assert pdf_path.exists(), f"未产出 PDF: {pdf_path}"
+        assert pdf_path.read_bytes()[:4] == b"%PDF", "魔数应为 %PDF"
+
+        reader = PdfReader(str(pdf_path))
+        extracted = "".join(page.extract_text() or "" for page in reader.pages)
+        for ch in expected_text:
+            assert ch in extracted, f"{pdf_path.name} 缺失字符 {ch!r}，提取内容：{extracted!r}"
+        for other_text in all_texts:
+            if other_text != expected_text:
+                for ch in other_text:
+                    assert ch not in extracted, f"{pdf_path.name} 混入了其他文件字符 {ch!r}"
+
+
+def test_txt_to_pdf_batch_parses_ttf_font_only_once(tmp_path, monkeypatch):
+    """同一批次内 TTFFont.__init__ 仅调用一次；空批次跳过预加载。"""
+    from fpdf.fonts import TTFFont
+    from core.features.text.font_finder import FontFinder
+
+    if FontFinder.find_cjk_font() is None:
+        pytest.skip("系统未找到可用 CJK 字体")
+
+    init_count = 0
+    orig_init = TTFFont.__init__
+
+    def spy_init(self, *args, **kwargs):
+        nonlocal init_count
+        init_count += 1
+        return orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(TTFFont, "__init__", spy_init)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    # 空批次不应触发字体预加载
+    empty_events = []
+    TxtConverter().convert(
+        [],
+        output_dir=str(out_dir),
+        on_finished=lambda ok, fail: empty_events.append((ok, fail)),
+    )
+    assert empty_events == [(0, 0)]
+    assert init_count == 0, f"空批次不应解析字体，实际调用次数：{init_count}"
+
+    # 4 个文件同批转换仅应初始化 TTFFont 一次
+    files = []
+    for i in range(4):
+        p = tmp_path / f"batch_{i}.txt"
+        p.write_text(f"批次测试文档 {i}：山高月小，水落石出。\n", encoding="utf-8")
+        files.append(str(p))
+
+    events = []
+    TxtConverter().convert(
+        files,
+        output_dir=str(out_dir),
+        on_finished=lambda ok, fail: events.append((ok, fail)),
+    )
+
+    assert events == [(4, 0)], f"载荷异常：{events}"
+    assert init_count == 1, f"同一批次内 TTFFont.__init__ 应仅调用一次，实际：{init_count}"
+
+
+def test_txt_to_pdf_fallbacks_on_template_and_clone_errors(tmp_path, monkeypatch):
+    """验证模板加载失败回退 Arial、克隆失败回退 pdf.add_font。"""
+    import core.features.text.txt_converter as txt_mod
+    from core.features.text.font_finder import FontFinder
+
+    if FontFinder.find_cjk_font() is None:
+        pytest.skip("系统未找到可用 CJK 字体")
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    src = tmp_path / "ascii.txt"
+    src.write_text("Hello fallback\n", encoding="utf-8")
+
+    # 1. 克隆失败时安全回退至 pdf.add_font
+    def boom_clone(*args, **kwargs):
+        raise RuntimeError("mock clone failure")
+
+    monkeypatch.setattr(txt_mod, "_attach_cloned_font", boom_clone)
+    clone_events = []
+    TxtConverter().convert(
+        [str(src)],
+        output_dir=str(out_dir),
+        on_finished=lambda ok, fail: clone_events.append((ok, fail)),
+    )
+    assert clone_events == [(1, 0)], f"克隆失败应回退 add_font 并成功：{clone_events}"
+    assert (out_dir / "ascii.pdf").read_bytes()[:4] == b"%PDF"
+
+    # 2. 模板预加载失败时仅记一次日志并回退至 Arial
+    def boom_template(*args, **kwargs):
+        raise OSError("mock font read error")
+
+    src2 = tmp_path / "ascii_2.txt"
+    src2.write_text("Hello fallback 2\n", encoding="utf-8")
+    monkeypatch.setattr(txt_mod, "_load_font_template", boom_template)
+    logs, tpl_events = [], []
+    TxtConverter().convert(
+        [str(src), str(src2)],
+        output_dir=str(out_dir),
+        on_log=logs.append,
+        on_finished=lambda ok, fail: tpl_events.append((ok, fail)),
+    )
+    assert tpl_events == [(2, 0)], f"模板失败应回退 Arial 并成功：{tpl_events}"
+    fail_logs = [m for m in logs if "字体加载失败" in m]
+    assert len(fail_logs) == 1, f"模板加载失败应仅记录一次日志，实得：{fail_logs}"
+
+
+def test_txt_to_pdf_batch_benchmark_faster_than_uncached(tmp_path, monkeypatch):
+    """可复现的性能对比基准：字体加载/注册阶段显著提速，端到端输出正确且 TTFFont.__init__ 仅调用 1 次。"""
+    import time
+    from fpdf import FPDF
+    from fpdf.fonts import TTFFont
+    from core.features.text.font_finder import FontFinder
+    from core.features.text.txt_converter import _attach_cloned_font, _load_font_template
+
+    font_info = FontFinder.find_cjk_font()
+    if font_info is None:
+        pytest.skip("系统未找到可用 CJK 字体")
+    font_path, font_name = font_info
+    font_key = font_name.lower()
+
+    file_count = 10
+    files = []
+    for i in range(file_count):
+        p = tmp_path / f"bench_{i}.txt"
+        p.write_text(f"性能基准测试文档第 {i + 1} 份：落霞与孤鹜齐飞，秋水共长天一色。\n", encoding="utf-8")
+        files.append(str(p))
+
+    warmup_dir = tmp_path / "warmup"
+    baseline_dir = tmp_path / "baseline"
+    optimized_dir = tmp_path / "optimized"
+    warmup_dir.mkdir()
+    baseline_dir.mkdir()
+    optimized_dir.mkdir()
+
+    # 预热操作系统文件缓存与 fontTools/fpdf2 模块状态，降低 CI 虚拟化冷启动抖动
+    warmup_pdf = FPDF()
+    warmup_pdf.add_page()
+    warmup_pdf.add_font(font_name, "", font_path)
+    warmup_pdf.set_font(font_name, size=12)
+    warmup_pdf.multi_cell(0, 10, text="预热\n")
+    warmup_pdf.output(str(warmup_dir / "warmup.pdf"))
+
+    # 1. 聚焦本次优化消除的字体加载/注册阶段：file_count 次 add_font vs 1 次模板加载 + file_count 次克隆挂载
+    baseline_load_pdfs = []
+    try:
+        t_load_base = time.perf_counter()
+        for _ in range(file_count):
+            pdf = FPDF()
+            pdf.add_font(font_name, "", font_path)
+            baseline_load_pdfs.append(pdf)
+        load_baseline_elapsed = time.perf_counter() - t_load_base
+    finally:
+        for pdf in baseline_load_pdfs:
+            font = pdf.fonts.get(font_key)
+            if font is not None and hasattr(font, "close"):
+                font.close()
+
+    optimized_load_pdfs = []
+    try:
+        t_load_opt = time.perf_counter()
+        font_cache = _load_font_template(font_name, font_path)
+        for _ in range(file_count):
+            pdf = FPDF()
+            _attach_cloned_font(pdf, font_cache)
+            optimized_load_pdfs.append(pdf)
+        load_optimized_elapsed = time.perf_counter() - t_load_opt
+    finally:
+        for pdf in optimized_load_pdfs:
+            font = pdf.fonts.get(font_key)
+            if font is not None and hasattr(font, "close"):
+                font.close()
+
+    load_speedup = (
+        load_baseline_elapsed / load_optimized_elapsed
+        if load_optimized_elapsed > 0
+        else float("inf")
+    )
+
+    # 2. 端到端批处理基准与正确性 + TTFFont.__init__ 调用次数验证
+    init_calls = 0
+    orig_init = TTFFont.__init__
+
+    def spy_init(self, *args, **kwargs):
+        nonlocal init_calls
+        init_calls += 1
+        return orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(TTFFont, "__init__", spy_init)
+
+    # 优化前基线：每个文件独立调用 pdf.add_font
+    init_calls = 0
+    t0 = time.perf_counter()
+    for file_path in files:
+        pdf = FPDF()
+        pdf.add_page()
+        pdf.add_font(font_name, "", font_path)
+        pdf.set_font(font_name, size=12)
+        with open(file_path, "r", encoding="utf-8") as f:
+            pdf.multi_cell(0, 10, text=f.read())
+        out_name = baseline_dir / (tmp_path.joinpath(file_path).stem + ".pdf")
+        pdf.output(str(out_name))
+    baseline_elapsed = time.perf_counter() - t0
+    baseline_init_calls = init_calls
+
+    # 优化后：TxtConverter.convert 按批次缓存模板并克隆 TTFFont
+    init_calls = 0
+    events = []
+    t1 = time.perf_counter()
+    TxtConverter().convert(
+        files,
+        output_dir=str(optimized_dir),
+        on_finished=lambda ok, fail: events.append((ok, fail)),
+    )
+    optimized_elapsed = time.perf_counter() - t1
+    optimized_init_calls = init_calls
+
+    assert events == [(file_count, 0)], f"优化路径载荷异常：{events}"
+    for i in range(file_count):
+        assert (optimized_dir / f"bench_{i}.pdf").read_bytes()[:4] == b"%PDF"
+    assert baseline_init_calls == file_count, (
+        f"基线路径 TTFFont.__init__ 应调用 {file_count} 次，实际：{baseline_init_calls}"
+    )
+    assert optimized_init_calls == 1, (
+        f"优化路径 TTFFont.__init__ 应从 {file_count} 次降至 1 次，实际：{optimized_init_calls}"
+    )
+
+    e2e_speedup = baseline_elapsed / optimized_elapsed if optimized_elapsed > 0 else float("inf")
+    print(
+        f"\n[TxtConverter font-load benchmark ({file_count} files)] "
+        f"baseline={load_baseline_elapsed:.3f}s, optimized={load_optimized_elapsed:.3f}s, "
+        f"speedup={load_speedup:.2f}x"
+    )
+    print(
+        f"[TxtConverter e2e benchmark ({file_count} files)] "
+        f"baseline={baseline_elapsed:.3f}s, optimized={optimized_elapsed:.3f}s, "
+        f"speedup={e2e_speedup:.2f}x, ttf_init={baseline_init_calls}->{optimized_init_calls}"
+    )
+    assert load_optimized_elapsed < load_baseline_elapsed, (
+        f"字体加载/注册阶段优化后 ({load_optimized_elapsed:.3f}s) "
+        f"应快于逐文件 add_font 基线 ({load_baseline_elapsed:.3f}s)"
+    )
+
+
 # ---------- 8. PandocMarkdownToPdf：xelatex 缺失分支 ----------
 
 
