@@ -15,15 +15,11 @@ from core.external_tools.manager import ExternalToolManager
 from core.utils.subprocess_paths import normalize_subprocess_path
 
 try:
-    import pymupdf as fitz
+    import pymupdf
     PYMUPDF_AVAILABLE = True
 except ImportError:
-    try:
-        import fitz
-        PYMUPDF_AVAILABLE = True
-    except ImportError:
-        PYMUPDF_AVAILABLE = False
-        fitz = None
+    PYMUPDF_AVAILABLE = False
+    pymupdf = None
 
 
 class PDFPageRenderer:
@@ -81,7 +77,7 @@ class PDFPageRenderer:
         if not PYMUPDF_AVAILABLE:
             return 0
         try:
-            doc = fitz.open(pdf_path)
+            doc = pymupdf.open(pdf_path)
             count = len(doc)
             doc.close()
             return count
@@ -95,7 +91,7 @@ class PDFPageRenderer:
         
         pages = []
         try:
-            doc = fitz.open(pdf_path)
+            doc = pymupdf.open(pdf_path)
             for i, page in enumerate(doc):
                 rect = page.rect
                 pages.append({
@@ -454,7 +450,7 @@ class PDFPageRenderer:
                 if gs_enabled:
                     page_count = self._count_pages_with_ghostscript(pdf_path)
                 else:
-                    doc = fitz.open(pdf_path) if PYMUPDF_AVAILABLE else None
+                    doc = pymupdf.open(pdf_path) if PYMUPDF_AVAILABLE else None
                     page_count = len(doc) if doc is not None else 0
                 
                 # 确定页面范围
@@ -500,7 +496,7 @@ class PDFPageRenderer:
                 )
                 if should_fallback:
                     if doc is None:
-                        doc = fitz.open(pdf_path)
+                        doc = pymupdf.open(pdf_path)
                         if gs_enabled and page_count == 0:
                             page_count = len(doc)
                             start_page = 0
@@ -511,7 +507,7 @@ class PDFPageRenderer:
 
                     if start_page < end_page:
                         zoom = dpi / 72.0
-                        mat = fitz.Matrix(zoom, zoom)
+                        mat = pymupdf.Matrix(zoom, zoom)
                         fmt_lower = output_format.lower()
 
                         for page_num in range(start_page, end_page):

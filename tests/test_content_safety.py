@@ -1,5 +1,5 @@
 """内容安全类回归：Markdown 代码块原文、图片批量转 PDF 的部分失败、取消停止、WebP 输出。"""
-import fitz
+import pymupdf
 import pytest
 from PIL import Image
 from pypdf import PdfReader
@@ -75,7 +75,7 @@ class TestWorkerCancelStopsOwner:
 class TestRendererWebp:
     def test_pymupdf_default_path_writes_webp(self, tmp_path):
         pdf_path = tmp_path / "one.pdf"
-        doc = fitz.open()
+        doc = pymupdf.open()
         doc.new_page()
         doc.save(str(pdf_path))
         doc.close()

@@ -100,11 +100,11 @@ def test_render_all_batches_ghostscript_in_single_process_and_skips_fitz_open(tm
 
     monkeypatch.setattr(renderer, "render_with_ghostscript", fail_single_page)
 
-    if renderer_mod.fitz is not None:
-        def fail_fitz_open(*args, **kwargs):
-            raise AssertionError("Ghostscript 成功路径不应调用 fitz.open")
+    if renderer_mod.pymupdf is not None:
+        def fail_pymupdf_open(*args, **kwargs):
+            raise AssertionError("Ghostscript 成功路径不应调用 pymupdf.open")
 
-        monkeypatch.setattr(renderer_mod.fitz, "open", fail_fitz_open)
+        monkeypatch.setattr(renderer_mod.pymupdf, "open", fail_pymupdf_open)
 
     logs, progress_events, finished_events = [], [], []
     renderer.render_all(
@@ -142,11 +142,11 @@ def test_render_all_ghostscript_page_range_preserves_one_based_naming(tmp_path, 
     spawns = []
     monkeypatch.setattr(subprocess, "Popen", _fake_gs_popen_factory(spawns))
 
-    if renderer_mod.fitz is not None:
+    if renderer_mod.pymupdf is not None:
         monkeypatch.setattr(
-            renderer_mod.fitz,
+            renderer_mod.pymupdf,
             "open",
-            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("不应调用 fitz.open")),
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("不应调用 pymupdf.open")),
         )
 
     events = []
@@ -217,14 +217,14 @@ def test_render_all_ghostscript_failure_cleans_staging_and_falls_back_to_pymupdf
     # 只产出 1 个暂存文件后以非零状态码失败
     monkeypatch.setattr(subprocess, "Popen", _fake_gs_popen_factory(spawns, fail_after_pages=1))
 
-    orig_fitz_open = renderer_mod.fitz.open
-    fitz_open_calls = []
+    orig_pymupdf_open = renderer_mod.pymupdf.open
+    pymupdf_open_calls = []
 
-    def spy_fitz_open(*args, **kwargs):
-        fitz_open_calls.append(args)
-        return orig_fitz_open(*args, **kwargs)
+    def spy_pymupdf_open(*args, **kwargs):
+        pymupdf_open_calls.append(args)
+        return orig_pymupdf_open(*args, **kwargs)
 
-    monkeypatch.setattr(renderer_mod.fitz, "open", spy_fitz_open)
+    monkeypatch.setattr(renderer_mod.pymupdf, "open", spy_pymupdf_open)
 
     events = []
     renderer.render_all(
@@ -238,7 +238,7 @@ def test_render_all_ghostscript_failure_cleans_staging_and_falls_back_to_pymupdf
     )
 
     assert len(spawns) == 1
-    assert len(fitz_open_calls) == 1, "失败后应延迟打开一次 fitz.open 进行回退"
+    assert len(pymupdf_open_calls) == 1, "失败后应延迟打开一次 pymupdf.open 进行回退"
     assert events == [(1, 0)]
 
     out_dir = out / "fallback_pages"
@@ -289,9 +289,9 @@ def test_stop_terminates_active_batch_ghostscript_process(tmp_path, monkeypatch)
         subprocess, "Popen", _fake_gs_popen_factory(spawns, block_event=block_event)
     )
 
-    if renderer_mod.fitz is not None:
+    if renderer_mod.pymupdf is not None:
         monkeypatch.setattr(
-            renderer_mod.fitz,
+            renderer_mod.pymupdf,
             "open",
             lambda *a, **kw: (_ for _ in ()).throw(AssertionError("被 stop() 取消后不应回退 PyMuPDF")),
         )
