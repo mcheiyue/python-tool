@@ -3,8 +3,9 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QGridLayout, QFileDialog
 from PyQt6.QtGui import QFont
 from PyQt6.QtCore import Qt, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PushButton,
-                            PrimaryPushButton, TextEdit, LineEdit, InfoBar,
+                            PrimaryPushButton, TextEdit, LineEdit,
                             FluentIcon as FIF)
+from ui.widgets.notifications import notify_error, notify_success, notify_warning
 
 from core.features.pdf.pdf_splitter import PDFSplitter
 from core.operation_result import OperationStatus
@@ -130,7 +131,7 @@ class PDFSplitInterface(QWidget):
         output_dir = self.out_edit.text()
         
         if not ranges:
-            InfoBar.error("错误", "请输入页码范围", parent=self)
+            notify_error("错误", "请输入页码范围", parent=self)
             return
 
         self.start_btn.setEnabled(False)
@@ -172,10 +173,10 @@ class PDFSplitInterface(QWidget):
         # 检查是否被取消
         if cancelled:
             self.progress.set_complete(success=False, cancelled=True)
-            InfoBar.warning("已取消", "拆分任务已取消", duration=3000, parent=self)
+            notify_warning("已取消", "拆分任务已取消", parent=self)
         else:
             self.progress.set_complete(success=success, cancelled=False)
             if success:
-                InfoBar.success("完成", msg, parent=self)
+                notify_success("完成", msg, parent=self)
             else:
-                InfoBar.error("错误", msg, parent=self)
+                notify_error("错误", msg, parent=self)

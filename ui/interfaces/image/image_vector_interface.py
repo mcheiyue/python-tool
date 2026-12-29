@@ -5,8 +5,9 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QFil
 from PyQt6.QtGui import QFont, QAction, QKeySequence
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThreadPool
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, ComboBox, Slider,
-                            CheckBox, PushButton, PrimaryPushButton, TextEdit, InfoBar,
+                            CheckBox, PushButton, PrimaryPushButton, TextEdit,
                             FluentIcon as FIF)
+from ui.widgets.notifications import notify_success, notify_warning
 
 from core.features.image.image_vectorizer import ImageVectorizer
 from ui.accessibility import apply_accessible_metadata, bind_label
@@ -231,12 +232,8 @@ class ImageVectorInterface(QWidget):
             self.start_btn.setEnabled(True)
             self.log_text.append("所有任务已完成！")
 
-            # 创建带有操作按钮的 InfoBar
-            fail = self.total - self.success_count
-            if fail > 0: bar = InfoBar.warning(title="转换完成", content=f"成功 {self.success_count}, 失败 {fail}", duration=5000, parent=self)
-            else: bar = InfoBar.success(title="转换完成", content=f"成功处理 {self.success_count} 个文件", duration=5000, parent=self)
-
-            # 添加打开文件夹按钮
+            # 创建带有操作按钮的通知横幅
+            actions = []
             if self.last_output:
                 open_folder_btn = PushButton("打开所在文件夹")
                 def open_folder():
@@ -250,6 +247,20 @@ class ImageVectorInterface(QWidget):
                             QDesktopServices.openUrl(QUrl.fromLocalFile(folder_path))
                     QTimer.singleShot(300, do_open)
                 open_folder_btn.clicked.connect(open_folder)
-                bar.addWidget(open_folder_btn)
-            
-            bar.show()
+                actions.append(open_folder_btn)
+
+            fail = self.total - self.success_count
+            if fail > 0:
+                notify_warning(
+                    title="转换完成",
+                    content=f"成功 {self.success_count}, 失败 {fail}",
+                    parent=self,
+                    actions=actions,
+                )
+            else:
+                notify_success(
+                    title="转换完成",
+                    content=f"成功处理 {self.success_count} 个文件",
+                    parent=self,
+                    actions=actions,
+                )

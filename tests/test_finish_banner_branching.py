@@ -38,14 +38,23 @@ def _recorder():
 
 
 def _page(module_path, class_name, monkeypatch):
+    import ui.widgets.notifications as notif_mod
+
     mod = importlib.import_module(module_path)
     rec = _recorder()
-    monkeypatch.setattr(mod, "InfoBar", rec)
+    monkeypatch.setattr(notif_mod, "InfoBar", rec)
     return getattr(mod, class_name)(), rec
 
 
 def _kinds(rec):
     return [c[0] for c in rec.calls]
+
+
+def _content(call):
+    args, kwargs = call[1], call[2]
+    if "content" in kwargs:
+        return kwargs["content"]
+    return args[1] if len(args) > 1 else ""
 
 
 def test_markdown_pdf_batch_branches_on_fail(qapp, monkeypatch):
@@ -56,7 +65,7 @@ def test_markdown_pdf_batch_branches_on_fail(qapp, monkeypatch):
     )
     page.on_finished(2, 1)
     assert _kinds(rec) == ["warning"], f"有失败应 warning：{rec.calls}"
-    assert "失败 1" in rec.calls[0][1][1], rec.calls
+    assert "失败 1" in _content(rec.calls[0]), rec.calls
 
     rec.calls.clear()
     page.on_finished(3, 0)
@@ -72,7 +81,7 @@ def test_pdf_compress_branches_on_fail(qapp, monkeypatch):
     )
     page.on_finished(1, 3)
     assert _kinds(rec) == ["warning"], f"有失败应 warning：{rec.calls}"
-    assert "失败 3" in rec.calls[0][1][1], rec.calls
+    assert "失败 3" in _content(rec.calls[0]), rec.calls
 
     rec.calls.clear()
     page.on_finished(4, 0)
@@ -88,12 +97,12 @@ def test_pdf_render_branches_on_fail(qapp, monkeypatch):
     )
     page.on_finished(2, 5)
     assert _kinds(rec) == ["warning"], f"有失败应 warning：{rec.calls}"
-    assert "失败 5" in rec.calls[0][1][1], rec.calls
+    assert "失败 5" in _content(rec.calls[0]), rec.calls
 
     rec.calls.clear()
     page.on_finished(6, 0)
     assert _kinds(rec) == ["success"], f"全成功应 success：{rec.calls}"
-    assert "成功渲染 6 个文件" in rec.calls[0][1][1], rec.calls
+    assert "成功渲染 6 个文件" in _content(rec.calls[0]), rec.calls
     page.deleteLater()
 
 
@@ -121,7 +130,9 @@ def test_image_pdf_uses_converter_result(qapp, monkeypatch):
     )
     page.on_finished(False, "没有输入文件")
     assert _kinds(rec) == ["error"], f"失败应 error：{rec.calls}"
-    assert "没有输入文件" in rec.calls[0][1][1], rec.calls
+    assert "没有输入文件" in _content(rec.calls[0]), rec.calls
+    assert rec.calls[0][2]["duration"] == -1
+    assert rec.calls[0][2]["isClosable"] is True
 
     rec.calls.clear()
     page.on_finished(True, "C:/out.pdf")
@@ -159,7 +170,7 @@ def test_batch_rename_branches_on_partial_failure(qapp, monkeypatch):
     )
     page.on_rename_finished((2, 1))
     assert _kinds(rec) == ["warning"], f"部分失败应 warning：{rec.calls}"
-    assert "失败 1" in rec.calls[0][1][1], rec.calls
+    assert "失败 1" in _content(rec.calls[0]), rec.calls
 
     rec.calls.clear()
     page.on_rename_finished((5, 0))

@@ -5,8 +5,9 @@ from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
 from PyQt6.QtGui import QFont, QAction, QKeySequence, QPixmap, QImage
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThreadPool
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, 
-                            PushButton, PrimaryPushButton, TextEdit, InfoBar, 
+                            PushButton, PrimaryPushButton, TextEdit, 
                             FluentIcon as FIF, ImageLabel)
+from ui.widgets.notifications import notify_success, notify_warning
 
 from core.features.image.gemini_watermark_remover import GeminiWatermarkRemover
 from ui.threads import PoolTask
@@ -229,5 +230,5 @@ class WatermarkRemoveInterface(QWidget):
             self.log_text.append("所有任务已完成！")
 
             fail = self.total_count - self.success_count
-            if fail > 0: InfoBar.warning(title="处理完成", content=f"成功 {self.success_count}, 失败 {fail}", duration=3000, parent=self)
-            else: InfoBar.success(title="处理完成", content=f"成功处理 {self.total_count} 个图片", duration=3000, parent=self)
+            if fail > 0: notify_warning(title="处理完成", content=f"成功 {self.success_count}, 失败 {fail}", parent=self)
+            else: notify_success(title="处理完成", content=f"成功处理 {self.total_count} 个图片", parent=self)

@@ -2,8 +2,9 @@ import os
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QGridLayout, QFileDialog
 from PyQt6.QtCore import Qt, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PushButton, 
-                            PrimaryPushButton, TextEdit, LineEdit, InfoBar, 
+                            PrimaryPushButton, TextEdit, LineEdit, 
                             FluentIcon as FIF)
+from ui.widgets.notifications import notify_error, notify_success
 
 from core.features.text.code_extractor import CodeExtractor
 from ui.accessibility import apply_accessible_metadata, bind_label
@@ -103,15 +104,15 @@ class CodeExtractInterface(QWidget):
         out = self.out_edit.text()
 
         if not root or not os.path.exists(root):
-            InfoBar.error("错误", "无效的根目录", parent=self)
+            notify_error("错误", "无效的根目录", parent=self)
             return
         if not out:
-            InfoBar.error("错误", "请指定输出文件路径", parent=self)
+            notify_error("错误", "请指定输出文件路径", parent=self)
             return
 
         exts = [e.strip() for e in exts_str.split(',') if e.strip()]
         if not exts:
-            InfoBar.error("错误", "扩展名不能为空，如 .py,.c", parent=self)
+            notify_error("错误", "扩展名不能为空，如 .py,.c", parent=self)
             return
 
         self.start_btn.setEnabled(False)
@@ -127,6 +128,6 @@ class CodeExtractInterface(QWidget):
     def on_finished(self, success, msg):
         self.start_btn.setEnabled(True)
         if success:
-            InfoBar.success("完成", msg, parent=self)
+            notify_success("完成", msg, parent=self)
         else:
-            InfoBar.error("错误", msg, parent=self)
+            notify_error("错误", msg, parent=self)

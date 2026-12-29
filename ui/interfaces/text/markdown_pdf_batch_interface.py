@@ -8,8 +8,9 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QGri
 from PyQt6.QtGui import QFont
 from PyQt6.QtCore import Qt, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PrimaryPushButton,
-                            PushButton, TextEdit, InfoBar, InfoBarPosition,
+                            PushButton, TextEdit, InfoBarPosition,
                             LineEdit, ComboBox, IconWidget, FluentIcon as FIF)
+from ui.widgets.notifications import notify_error, notify_success, notify_warning
 
 from core.features.text.markdown_pdf_pandoc import PandocMarkdownToPdf
 from app.container import AppContainer
@@ -322,7 +323,7 @@ class MarkdownPdfBatchInterface(QWidget):
             self._pandoc_available = is_ready
             pandoc_path = (status or {}).get("path") if is_ready else None
             if not pandoc_path or not os.path.exists(pandoc_path):
-                InfoBar.error("错误", "无法找到 Pandoc 可执行文件", parent=self)
+                notify_error("错误", "无法找到 Pandoc 可执行文件", parent=self)
                 self.start_btn.setEnabled(True)
                 self.check_pandoc_status()
                 return
@@ -361,8 +362,8 @@ class MarkdownPdfBatchInterface(QWidget):
         self.start_btn.setText("开始转换")
         self.progress.stop()
         self.progress.hide()
-        if fail > 0: InfoBar.warning("完成", f"成功 {success}, 失败 {fail}", duration=3000, parent=self)
-        else: InfoBar.success("完成", f"成功 {success}, 失败 {fail}", duration=3000, parent=self)
+        if fail > 0: notify_warning("完成", f"成功 {success}, 失败 {fail}", parent=self)
+        else: notify_success("完成", f"成功 {success}, 失败 {fail}", parent=self)
 
     def _detect_and_set_default_engine(self):
         """检测可用的 PDF 引擎并设置默认值"""

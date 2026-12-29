@@ -3,7 +3,8 @@
         "theme_mode": "Auto",
         "language": "zh_CN",
         "version": "1.0.0",
-        "plugin_mode": "persistent"
+        "plugin_mode": "persistent",
+        "notification_timing": "extended"
     },
     "dependencies": {
         "ghostscript": {

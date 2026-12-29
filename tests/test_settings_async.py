@@ -48,3 +48,40 @@ def test_settings_detects_tools_off_main_thread(qtbot, monkeypatch):
             assert resolver.wait(3000)
     assert page is not None
     qtbot.waitUntil(lambda: any("未安装" in label.text() for label in page.tools_layout.itemAt(0).widget().findChildren(CaptionLabel)))
+
+
+def test_settings_notification_timing_persists_and_applies_immediately(qtbot, monkeypatch, tmp_path):
+    """SettingsInterface 切换通知显示时长应立即写入 ConfigLoader 并对新通知生效。"""
+    import config.loader as loader_mod
+    import ui.widgets.notifications as notif
+
+    monkeypatch.setattr(loader_mod, "get_data_root", lambda: tmp_path)
+    loader_mod.ConfigLoader.clear_cache()
+
+    manager = SimpleNamespace(get_all=lambda: [], get_status_all=lambda: [])
+    monkeypatch.setattr(settings_module, "AppContainer", lambda: SimpleNamespace(external_tool_manager=manager))
+
+    page = settings_module.SettingsInterface()
+    qtbot.addWidget(page)
+
+    assert page.notification_combo.currentIndex() == 0
+    assert notif.get_notification_timing_mode() == notif.NOTIFICATION_TIMING_EXTENDED
+
+    # 切换到 10 倍延长时长
+    page.notification_combo.setCurrentIndex(1)
+    assert notif.get_notification_timing_mode() == notif.NOTIFICATION_TIMING_10X
+    assert notif.resolve_notification_duration(notif.DEFAULT_WARNING_DURATION_MS) == (
+        notif.DEFAULT_WARNING_DURATION_MS * 10
+    )
+
+    # 切换到持久显示
+    page.notification_combo.setCurrentIndex(2)
+    assert notif.get_notification_timing_mode() == notif.NOTIFICATION_TIMING_PERSISTENT
+    assert notif.resolve_notification_duration(notif.DEFAULT_SUCCESS_DURATION_MS) == -1
+
+    # 重新打开设置页应回显已保存的偏好
+    page2 = settings_module.SettingsInterface()
+    qtbot.addWidget(page2)
+    assert page2.notification_combo.currentIndex() == 2
+
+    loader_mod.ConfigLoader.clear_cache()

@@ -3,8 +3,8 @@ import io
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFileDialog, QSizePolicy
 from PyQt6.QtGui import QPixmap, QImage, QAction, QKeySequence
 from PyQt6.QtCore import Qt, QTimer
-from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PushButton, PrimaryPushButton, 
-                            InfoBar, FluentIcon as FIF, ComboBox, ImageLabel)
+from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PushButton, PrimaryPushButton, FluentIcon as FIF, ComboBox, ImageLabel)
+from ui.widgets.notifications import notify_error, notify_success, notify_warning
 
 from core.features.image.clipboard_handler import ClipboardImageHandler
 from ui.widgets import DragDropListWidget
@@ -136,14 +136,13 @@ class ClipboardInterface(QWidget):
                 self.title.setText("剪贴板图片助手")
                 
                 # 提示
-                InfoBar.warning(
+                notify_warning(
                     title="无图片",
                     content="剪贴板中没有发现图片数据",
-                    parent=self,
-                    duration=2000
+                    parent=self
                 )
         except Exception as e:
-            InfoBar.error(title="错误", content=str(e), parent=self)
+            notify_error(title="错误", content=str(e), parent=self)
 
     def save_to_file(self):
         """保存当前图片"""
@@ -155,9 +154,9 @@ class ClipboardInterface(QWidget):
         
         if path:
             if self.handler.save_image(path, fmt):
-                InfoBar.success(title="保存成功", content=f"图片已保存至 {path}", parent=self)
+                notify_success(title="保存成功", content=f"图片已保存至 {path}", parent=self)
             else:
-                InfoBar.error(title="保存失败", content="无法保存图片文件", parent=self)
+                notify_error(title="保存失败", content="无法保存图片文件", parent=self)
 
     def copy_file_to_clipboard(self, paths):
         """将文件复制到剪贴板"""
@@ -166,7 +165,7 @@ class ClipboardInterface(QWidget):
         # 仅处理第一个文件
         path = paths[0]
         if self.handler.set_image(path):
-            InfoBar.success(
+            notify_success(
                 title="复制成功", 
                 content=f"已将 {os.path.basename(path)} 复制到剪贴板", 
                 parent=self
@@ -174,7 +173,7 @@ class ClipboardInterface(QWidget):
             # 顺便刷新预览看看
             self.refresh_preview()
         else:
-            InfoBar.error(title="复制失败", content="无法读取图片或格式不支持", parent=self)
+            notify_error(title="复制失败", content="无法读取图片或格式不支持", parent=self)
             
         # 清空列表，保持区域干净
         self.drop_area.clear()

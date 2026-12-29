@@ -11,9 +11,10 @@ except ImportError:
     QPageSize = None
 
 from PyQt6.QtCore import Qt, QUrl, QTimer
-from qfluentwidgets import (SubtitleLabel, BodyLabel, PrimaryPushButton, TextEdit, InfoBar,
+from qfluentwidgets import (SubtitleLabel, BodyLabel, PrimaryPushButton, TextEdit,
                             FluentIcon as FIF, isDarkTheme, qconfig, ComboBox, ToolButton, PushButton,
                             CaptionLabel, InfoBarPosition)
+from ui.widgets.notifications import notify_error, notify_info, notify_success, notify_warning
 
 from core.plugins import PluginManager
 from core.features.text.html_document import (
@@ -240,7 +241,7 @@ class MarkdownInterface(QWidget):
             self.preview_layout.addWidget(self.webview)
             self.update_preview()
         except Exception as e:
-            InfoBar.error("初始化失败", f"无法加载预览组件: {e}", parent=self)
+            notify_error("初始化失败", f"无法加载预览组件: {e}", parent=self)
 
     def _build_preview_html(
         self,
@@ -302,14 +303,14 @@ class MarkdownInterface(QWidget):
         # 1. DOCX 导出
         if fmt == "docx":
             if not self.docx_converter:
-                InfoBar.error("组件缺失", "没有可用的 DOCX 转换插件。\n请安装 Pandoc 或其他受支持的转换工具。", parent=self)
+                notify_error("组件缺失", "没有可用的 DOCX 转换插件。\n请安装 Pandoc 或其他受支持的转换工具。", parent=self)
                 return
                 
             path, _ = QFileDialog.getSaveFileName(self, "保存 Word 文档", "markdown_output.docx", "Word Files (*.docx)")
             if not path: return
 
             plugin_name = self.docx_converter.display_name
-            InfoBar.info("正在导出", f"正在使用 {plugin_name} 生成 DOCX...", duration=5000, parent=self)
+            notify_info("正在导出", f"正在使用 {plugin_name} 生成 DOCX...", parent=self)
             self.export_btn.setEnabled(False)
             self.export_btn.setText("正在导出...")
 
@@ -369,7 +370,7 @@ class MarkdownInterface(QWidget):
 
             if use_plugin:
                 plugin_name = self.pdf_converter.display_name
-                InfoBar.info("正在导出", f"正在使用 {plugin_name} 生成 PDF...", duration=5000, parent=self)
+                notify_info("正在导出", f"正在使用 {plugin_name} 生成 PDF...", parent=self)
                 self.export_btn.setEnabled(False)
                 self.export_btn.setText("正在导出...")
                 
@@ -394,12 +395,12 @@ class MarkdownInterface(QWidget):
             # 降级到内置转换 (QPrinter)
             else:
                 if self.pdf_converter and hasattr(self.pdf_converter, 'has_pdf_engine') and not self.pdf_converter.has_pdf_engine:
-                     InfoBar.warning("PDF 引擎缺失", "Pandoc 已安装但未检测到 PDF 引擎 (如 XeLaTeX)。\n已自动降级使用内置渲染引擎。", duration=5000, parent=self)
+                     notify_warning("PDF 引擎缺失", "Pandoc 已安装但未检测到 PDF 引擎 (如 XeLaTeX)。\n已自动降级使用内置渲染引擎。", parent=self)
                 else:
-                     InfoBar.info("使用内置引擎", "正在使用内置渲染引擎导出 PDF...", duration=3000, parent=self)
+                     notify_info("使用内置引擎", "正在使用内置渲染引擎导出 PDF...", parent=self)
                 
                 if not self.webview:
-                    InfoBar.warning("未就绪", "请先加载预览以使用内置 PDF 导出", parent=self)
+                    notify_warning("未就绪", "请先加载预览以使用内置 PDF 导出", parent=self)
                     return
                 try:
                     printer = QPrinter(QPrinter.PrinterMode.HighResolution)
@@ -428,10 +429,10 @@ class MarkdownInterface(QWidget):
                         
                     self.on_export_finished(True, path)
                 except Exception as e:
-                    InfoBar.error("导出失败", str(e), parent=self)
+                    notify_error("导出失败", str(e), parent=self)
 
         else:
-            InfoBar.error("导出失败", f"未知的导出格式: {fmt}\n请重新选择格式。", parent=self)
+            notify_error("导出失败", f"未知的导出格式: {fmt}\n请重新选择格式。", parent=self)
 
     def on_export_finished(self, success, message):
         self.export_btn.setEnabled(True)
@@ -439,19 +440,7 @@ class MarkdownInterface(QWidget):
         
         if success:
             path = message
-            
-            # 修正：InfoBar 添加 Widget 后布局可能需要调整，改用自定义方式或确保正确显示
-            # 使用更稳健的方式：直接显示成功信息，按钮稍微精简或使用 addWidget
-            # 注意：message 是路径
-            
-            bar = InfoBar.success(
-                title="导出成功",
-                content=f"文件已保存到: {os.path.basename(path)}",
-                duration=5000,
-                position=InfoBarPosition.TOP_RIGHT, # 明确位置
-                parent=self
-            )
-            
+            actions = []
             if path and os.path.exists(path):
                 # 强制转换为绝对路径，确保系统能正确打开文件
                 abs_path = os.path.abspath(path)
@@ -462,7 +451,7 @@ class MarkdownInterface(QWidget):
                         try:
                             # 确保文件存在且可读
                             if not os.path.exists(file_path):
-                                InfoBar.error("文件不存在", "导出的文件似乎已被删除或移动", parent=self)
+                                notify_error("文件不存在", "导出的文件似乎已被删除或移动", parent=self)
                                 return
                                 
                             if os.name == 'nt':
@@ -472,7 +461,7 @@ class MarkdownInterface(QWidget):
                             else:
                                 QDesktopServices.openUrl(QUrl.fromLocalFile(file_path))
                         except Exception as e:
-                            InfoBar.error("打开失败", str(e), parent=self)
+                            notify_error("打开失败", str(e), parent=self)
                     
                     # 使用 QTimer 延迟执行，确保文件完全写入
                     QTimer.singleShot(300, do_open)
@@ -486,7 +475,7 @@ class MarkdownInterface(QWidget):
                         else:
                             QDesktopServices.openUrl(QUrl.fromLocalFile(folder_path))
                     except Exception as e:
-                         InfoBar.error("打开目录失败", str(e), parent=self)
+                         notify_error("打开目录失败", str(e), parent=self)
 
                 # 增加样式以确保按钮紧凑
                 open_btn = PushButton("打开")
@@ -497,12 +486,17 @@ class MarkdownInterface(QWidget):
                 folder_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 folder_btn.clicked.connect(lambda: open_folder(os.path.dirname(abs_path)))
                 
-                bar.addWidget(open_btn)
-                bar.addWidget(folder_btn)
-            
-            bar.show()
+                actions.extend([open_btn, folder_btn])
+
+            notify_success(
+                title="导出成功",
+                content=f"文件已保存到: {os.path.basename(path)}",
+                position=InfoBarPosition.TOP_RIGHT, # 明确位置
+                parent=self,
+                actions=actions,
+            )
         else:
-            InfoBar.error("导出失败", message, parent=self)
+            notify_error("导出失败", message, parent=self)
 
     def refresh_capabilities(self):
         """重新获取首选插件（单一赋值源）"""

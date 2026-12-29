@@ -3,7 +3,8 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog
 from PyQt6.QtGui import QFont
 from PyQt6.QtCore import Qt, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, PrimaryPushButton, PushButton,
-                            TextEdit, LineEdit, InfoBar, FluentIcon as FIF)
+                            TextEdit, LineEdit, FluentIcon as FIF)
+from ui.widgets.notifications import notify_success, notify_warning
 
 from core.features.pdf.pdf_image_extractor import PDFImageExtractor
 from core.operation_result import OperationStatus
@@ -166,8 +167,8 @@ class PDFImageExtractInterface(QWidget):
         # 检查是否被取消
         if cancelled:
             self.progress.set_complete(success=False, cancelled=True)
-            InfoBar.warning("已取消", "提取任务已取消", duration=3000, parent=self)
+            notify_warning("已取消", "提取任务已取消", parent=self)
         else:
             self.progress.set_complete(success=fail == 0, cancelled=False)
-            if fail > 0: InfoBar.warning("完成", f"成功 {success}, 失败 {fail}", duration=3000, parent=self)
-            else: InfoBar.success("完成", f"成功处理 {success} 个文件", duration=3000, parent=self)
+            if fail > 0: notify_warning("完成", f"成功 {success}, 失败 {fail}", parent=self)
+            else: notify_success("完成", f"成功处理 {success} 个文件", parent=self)

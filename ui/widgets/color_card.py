@@ -1,9 +1,10 @@
 from PyQt6.QtWidgets import QVBoxLayout, QApplication, QLabel
 from PyQt6.QtCore import Qt
-from qfluentwidgets import StrongBodyLabel, BodyLabel, InfoBar
+from qfluentwidgets import StrongBodyLabel, BodyLabel
 
 from ui.accessibility import apply_accessible_metadata
 from ui.design_system import Colors, bind_theme_change
+from ui.widgets.notifications import notify_success
 from .accessible_card import AccessibleClickableCard
 
 
@@ -66,4 +67,4 @@ class ColorCard(AccessibleClickableCard):
 
     def copy_hex(self):
         QApplication.clipboard().setText(self.hex_code)
-        InfoBar.success("已复制", f"Hex 代码 {self.hex_code} 已复制到剪贴板", duration=1500, parent=self.window())
+        notify_success("已复制", f"Hex 代码 {self.hex_code} 已复制到剪贴板", parent=self.window())

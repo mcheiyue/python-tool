@@ -3,8 +3,8 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog
 from PyQt6.QtGui import QFont
 from PyQt6.QtCore import Qt
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, IconWidget,
-                            PrimaryPushButton, PushButton, TextEdit,
-                            InfoBar, FluentIcon as FIF)
+                            PrimaryPushButton, PushButton, TextEdit, FluentIcon as FIF)
+from ui.widgets.notifications import notify_success, notify_warning
 
 from app.container import AppContainer
 from ui.widgets import DragDropListWidget
@@ -160,8 +160,8 @@ class OfficeConvertInterface(QWidget):
         self.start_btn.setText("开始转换")
         self.progress.stop()
         self.progress.hide()
-        if fail > 0: InfoBar.warning("完成", f"成功 {success}, 失败 {fail}", duration=3000, parent=self)
-        else: InfoBar.success("完成", f"成功 {success}", duration=3000, parent=self)
+        if fail > 0: notify_warning("完成", f"成功 {success}, 失败 {fail}", parent=self)
+        else: notify_success("完成", f"成功 {success}", parent=self)
 
 
 class WordInterface(OfficeConvertInterface):

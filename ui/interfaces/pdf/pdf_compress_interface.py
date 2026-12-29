@@ -4,8 +4,9 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, QApp
 from PyQt6.QtGui import QFont
 from PyQt6.QtCore import QSettings # Keep QSettings for backward compatibility if needed, but we prefer ConfigLoader
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PushButton,
-                            PrimaryPushButton, TextEdit, InfoBar,
+                            PrimaryPushButton, TextEdit,
                             LineEdit, ComboBox, IconWidget, FluentIcon as FIF)
+from ui.widgets.notifications import notify_error, notify_success, notify_warning
 
 from core.engines.pdf.ghostscript import GhostscriptCompressor
 from app.container import AppContainer
@@ -260,7 +261,7 @@ class PDFCompressInterface(QWidget):
             self._gs_available = is_ready
             gs_path = (status or {}).get("path") if is_ready else None
             if not gs_path or not os.path.exists(gs_path):
-                InfoBar.error("错误", "无法找到 Ghostscript 可执行文件", parent=self)
+                notify_error("错误", "无法找到 Ghostscript 可执行文件", parent=self)
                 self.check_gs_status()  # Re-check
                 return
 
@@ -291,8 +292,8 @@ class PDFCompressInterface(QWidget):
         # 检查是否被取消
         if self.progress.is_cancelled:
             self.progress.set_complete(success=False)
-            InfoBar.warning("已取消", "压缩任务已取消", duration=3000, parent=self)
+            notify_warning("已取消", "压缩任务已取消", parent=self)
         else:
             self.progress.set_complete(success=fail == 0)
-            if fail > 0: InfoBar.warning("完成", f"成功 {success}, 失败 {fail}", duration=3000, parent=self)
-            else: InfoBar.success("完成", f"成功 {success}, 失败 {fail}", duration=3000, parent=self)
+            if fail > 0: notify_warning("完成", f"成功 {success}, 失败 {fail}", parent=self)
+            else: notify_success("完成", f"成功 {success}, 失败 {fail}", parent=self)

@@ -5,13 +5,23 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel
 from PyQt6.QtCore import QSettings, Qt, QTimer
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, IconWidget,
                              ComboBox, Theme, setTheme, FluentIcon as FIF,
-                             PushButton, ToolButton, CaptionLabel, InfoBar,
+                             PushButton, ToolButton, CaptionLabel,
                              InfoBarPosition)
 from app.container import AppContainer
 from core.external_tools.base import ExternalTool
 from config.loader import ConfigLoader
 from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.design_system import Colors, Margins, Spacing, bind_theme_change
+from ui.widgets.notifications import (
+    NOTIFICATION_TIMING_10X,
+    NOTIFICATION_TIMING_CONFIG_KEY,
+    NOTIFICATION_TIMING_EXTENDED,
+    NOTIFICATION_TIMING_PERSISTENT,
+    notify_error,
+    notify_info,
+    notify_success,
+    notify_warning,
+)
 
 class SettingsInterface(QWidget):
     def __init__(self, parent=None):
@@ -100,6 +110,53 @@ class SettingsInterface(QWidget):
         self.plugin_layout.addWidget(self.plugin_combo)
 
         self.vbox.addWidget(self.plugin_card)
+
+        # Notification Timing Card
+        self._notification_timing_values = (
+            NOTIFICATION_TIMING_EXTENDED,
+            NOTIFICATION_TIMING_10X,
+            NOTIFICATION_TIMING_PERSISTENT,
+        )
+        self.notification_card = CardWidget(self)
+        self.notification_layout = QHBoxLayout(self.notification_card)
+        self.notification_layout.setContentsMargins(20, 10, 20, 10)
+
+        self.notification_icon = IconWidget(FIF.RINGER)
+        self.notification_icon.setFixedSize(18, 18)
+
+        self.notification_label = BodyLabel("通知显示时长", self)
+
+        self.notification_combo = ComboBox(self)
+        self.notification_combo.addItems([
+            "延长默认时长 (6-8 秒)",
+            "10 倍延长时长",
+            "持久显示 (手动关闭)",
+        ])
+        self.notification_combo.setFixedWidth(180)
+        self.notification_combo.setToolTip(
+            "控制警告与完成提示横幅的自动关闭时长（错误提示始终持久显示直到手动关闭）"
+        )
+        bind_label(
+            self.notification_label,
+            self.notification_combo,
+            description="选择警告与成功通知横幅的显示时长模式，更改立即生效",
+        )
+
+        timing_mode = config.get(NOTIFICATION_TIMING_CONFIG_KEY, NOTIFICATION_TIMING_EXTENDED)
+        if timing_mode in self._notification_timing_values:
+            self.notification_combo.setCurrentIndex(self._notification_timing_values.index(timing_mode))
+        else:
+            self.notification_combo.setCurrentIndex(0)
+
+        self.notification_combo.currentIndexChanged.connect(self.on_notification_timing_changed)
+
+        self.notification_layout.addWidget(self.notification_icon)
+        self.notification_layout.addSpacing(10)
+        self.notification_layout.addWidget(self.notification_label)
+        self.notification_layout.addStretch(1)
+        self.notification_layout.addWidget(self.notification_combo)
+
+        self.vbox.addWidget(self.notification_card)
 
         # External Tools Section
         self._init_external_tools_section()
@@ -356,10 +413,10 @@ class SettingsInterface(QWidget):
 
         entry = self._manifest_entry(tool_name)
         if not entry:
-            InfoBar.warning("无法一键安装", "manifest 中没有该组件的条目",
+            notify_warning("无法一键安装", "manifest 中没有该组件的条目",
                             position=InfoBarPosition.TOP_RIGHT, parent=self)
             return
-        hint = InfoBar.info(
+        hint = notify_info(
             f"正在安装 {tool.display_name}",
             f"从官方地址下载 {entry.get('version', '')}".strip(),
             duration=-1, position=InfoBarPosition.TOP_RIGHT, parent=self,
@@ -376,10 +433,10 @@ class SettingsInterface(QWidget):
         def _finish(installed, _version):
             hint.close()
             if installed:
-                InfoBar.success("安装完成", tool.display_name,
+                notify_success("安装完成", tool.display_name,
                                 position=InfoBarPosition.TOP_RIGHT, parent=self)
             else:
-                InfoBar.error("安装失败", "下载或校验未通过，可改用「下载」手动安装",
+                notify_error("安装失败", "下载或校验未通过，可改用「下载」手动安装",
                               position=InfoBarPosition.TOP_RIGHT, parent=self)
             self.refresh_tools_ui()
 
@@ -430,3 +487,10 @@ class SettingsInterface(QWidget):
         config_loader = ConfigLoader()
         config_loader.set("app.plugin_mode", mode)
         self.restart_hint.show()
+
+    def on_notification_timing_changed(self, index):
+        if 0 <= index < len(self._notification_timing_values):
+            mode = self._notification_timing_values[index]
+        else:
+            mode = NOTIFICATION_TIMING_EXTENDED
+        ConfigLoader().set(NOTIFICATION_TIMING_CONFIG_KEY, mode)

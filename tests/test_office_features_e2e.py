@@ -317,18 +317,20 @@ def test_word_page_filters_extensions_and_toggles_start_button(qapp):
 def test_ppt_image_banner_shows_warning_when_any_failed(qapp, monkeypatch):
     from ui.interfaces.office import ppt_image_interface as mod
 
+    import ui.widgets.notifications as notif_mod
+
     class _Recorder:
         calls = []
 
         @classmethod
-        def success(cls, title, msg, **kwargs):
-            cls.calls.append(("success", msg))
+        def success(cls, title, content="", **kwargs):
+            cls.calls.append(("success", content))
 
         @classmethod
-        def warning(cls, title, msg, **kwargs):
-            cls.calls.append(("warning", msg))
+        def warning(cls, title, content="", **kwargs):
+            cls.calls.append(("warning", content))
 
-    monkeypatch.setattr(mod, "InfoBar", _Recorder)
+    monkeypatch.setattr(notif_mod, "InfoBar", _Recorder)
 
     page = mod.PPTImageInterface()
     page.on_finished(0, 2)

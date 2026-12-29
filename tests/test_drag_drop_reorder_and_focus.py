@@ -327,9 +327,10 @@ def test_image_pdf_interface_reorder_and_export_order_matches_list(qtbot, monkey
     assert page.list_widget.get_files() == [str(img_b), str(img_a), str(img_c)]
 
     # Export merged PDF and verify page widths match [B (200), A (100), C (300)]
+    import ui.widgets.notifications as notif_mod
     monkeypatch.setattr(mod.QFileDialog, "getSaveFileName", lambda *a, **k: (str(out_pdf), "PDF Files (*.pdf)"))
-    monkeypatch.setattr(mod.InfoBar, "success", lambda *a, **k: None)
-    monkeypatch.setattr(mod.InfoBar, "error", lambda *a, **k: None)
+    monkeypatch.setattr(notif_mod.InfoBar, "success", lambda *a, **k: None)
+    monkeypatch.setattr(notif_mod.InfoBar, "error", lambda *a, **k: None)
 
     page.start_conversion()
     qtbot.waitUntil(lambda: page.thread is None and page.start_btn.isEnabled(), timeout=10000)
@@ -367,10 +368,11 @@ def test_image_pdf_interface_disables_reorder_controls_while_busy(qtbot, monkeyp
         release.wait(10)
         return orig_convert(self_conv, image_paths, output_path, merge, on_log=on_log, on_finished=on_finished)
 
+    import ui.widgets.notifications as notif_mod
     monkeypatch.setattr(mod.ImageToPdfConverter, "convert", delayed_convert)
     monkeypatch.setattr(mod.QFileDialog, "getSaveFileName", lambda *a, **k: (str(out_pdf), "PDF Files (*.pdf)"))
-    monkeypatch.setattr(mod.InfoBar, "success", lambda *a, **k: None)
-    monkeypatch.setattr(mod.InfoBar, "error", lambda *a, **k: None)
+    monkeypatch.setattr(notif_mod.InfoBar, "success", lambda *a, **k: None)
+    monkeypatch.setattr(notif_mod.InfoBar, "error", lambda *a, **k: None)
 
     page = mod.ImagePdfInterface()
     qtbot.addWidget(page)

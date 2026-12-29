@@ -9,6 +9,7 @@ from PyQt6.QtCore import pyqtSignal
 from qfluentwidgets import PushButton, FluentIcon
 
 from ui.widgets.enhanced_progress import EnhancedProgressBar
+from ui.widgets.notifications import announce_status
 from ui.design_system import Spacing, Margins
 
 
@@ -82,6 +83,7 @@ class CancellableProgressWidget(QWidget):
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.setText("取消中...")
         self.progress_bar.status_label.setText("正在取消任务...")
+        announce_status(self, "正在取消任务...", assertive=False)
         self.cancel_clicked.emit()
     
     def start(self, total: int = 100):
@@ -109,9 +111,9 @@ class CancellableProgressWidget(QWidget):
         if not self._is_cancelled:
             self.progress_bar.update_progress(current, total, message)
     
-    def stop(self):
+    def stop(self, *, announce: bool = True):
         """停止任务（完成或失败）"""
-        self.progress_bar.stop()
+        self.progress_bar.stop(announce=announce)
         self.cancel_btn.setEnabled(False)
     
     def set_complete(self, success: bool = True, *, cancelled: bool | None = None):
@@ -123,17 +125,20 @@ class CancellableProgressWidget(QWidget):
         """
         if cancelled is not None:
             self._is_cancelled = cancelled
-        self.stop()
+        self.stop(announce=False)
         
         if self._is_cancelled:
             self.cancel_btn.setText("已取消")
             self.progress_bar.status_label.setText("任务已取消")
+            announce_status(self, "任务已取消", assertive=False)
         elif success:
             self.cancel_btn.setText("完成")
             self.progress_bar.status_label.setText("已完成")
+            announce_status(self, "已完成", assertive=False)
         else:
             self.cancel_btn.setText("失败")
             self.progress_bar.status_label.setText("处理失败")
+            announce_status(self, "处理失败", assertive=True)
     
     def reset(self):
         """重置到初始状态"""
