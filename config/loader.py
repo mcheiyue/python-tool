@@ -179,6 +179,27 @@ class ConfigLoader:
             else:
                 target[key] = value
 
+    def has_user_key(self, key_path: str) -> bool:
+        """判断用户 config.json 中是否显式定义了指定点号路径的键。"""
+        if not self.user_config_path.exists():
+            return False
+        with self._locked():
+            if not self.user_config_path.exists():
+                return False
+            try:
+                with open(self.user_config_path, 'r', encoding='utf-8') as f:
+                    user_config = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                return False
+        if not isinstance(user_config, dict):
+            return False
+        current: Any = user_config
+        for key in key_path.split('.'):
+            if not isinstance(current, dict) or key not in current:
+                return False
+            current = current[key]
+        return True
+
     def get(self, key_path: str, default: Any = None) -> Any:
         """
         获取配置项，支持点号路径访问
