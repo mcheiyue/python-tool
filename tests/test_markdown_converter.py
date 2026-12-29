@@ -505,11 +505,15 @@ def test_md_to_html_pandoc_sanitizes_xss_and_preserves_structure(tmp_path, monke
     assert events["finished"] == [(1, 0)]
     out_html = (tmp_path / "pandoc_doc.html").read_text(encoding="utf-8")
 
-    # 保留 Pandoc 完整文档结构与安全 <head> 元素
-    assert "<!DOCTYPE html>" in out_html
+    # 保留重建后的 HTML5 文档结构、安全 <head> 元素与应用受信任样式表
+    assert out_html.startswith("<!DOCTYPE html>\n")
+    assert '<html lang="zh-CN">\n' in out_html
+    assert "xmlns=" not in out_html
     assert '<meta charset="utf-8" />' in out_html
     assert '<meta name="generator" content="pandoc" />' in out_html
-    assert "code{white-space: pre-wrap;}" in out_html
+    assert "code{white-space: pre-wrap;}" not in out_html
+    assert "<style>" in out_html
+    assert "text-decoration: underline;" in out_html
     assert "<title>note&lt;title-marker&gt;&quot;q&quot;.md</title>" in out_html
     assert '<header id="title-block-header">' in out_html
     assert '<h1 class="title">文档标题</h1>' in out_html
@@ -550,5 +554,166 @@ def test_sanitize_pandoc_html_document_idempotent_title_and_fragment_fallback():
 
     fragment = "<script>alert(1)</script><p>frag</p>"
     assert sanitize_pandoc_html_document(fragment) == "<p>frag</p>"
+
+
+def test_sanitize_pandoc_html_document_blocks_head_breakout_and_trailing_markup():
+    raw_html = (
+        '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n'
+        '  <meta charset="utf-8" />\n  <title>doc</title>\n'
+        '  </head><div data-bypass="1">INERT_HEAD_BYPASS_MARKER</div>\n'
+        '  <script>alert("breakout")</script>\n'
+        '</head>\n<body><p>hello</p></body>\n'
+        '<div data-bypass="after">AFTER_BODY_MARKER</div>\n'
+        '<script>alert("after")</script>\n'
+        '</html>\n<img src="x" onerror="alert(1)">\n'
+    )
+    cleaned = sanitize_pandoc_html_document(raw_html)
+
+    assert 'data-bypass="1"' not in cleaned
+    assert "INERT_HEAD_BYPASS_MARKER" not in cleaned
+    assert "AFTER_BODY_MARKER" not in cleaned
+    assert "<script" not in cleaned
+    assert "onerror" not in cleaned
+    assert cleaned.lower().count("<head>") == 1
+    assert cleaned.lower().count("</head>") == 1
+    assert cleaned.lower().count("<body>") == 1
+    assert cleaned.lower().count("</body>") == 1
+    assert '<meta charset="utf-8" />' in cleaned
+    assert "<title>doc</title>" in cleaned
+    assert "<p>hello</p>" in cleaned
+
+
+def test_sanitize_pandoc_html_document_blocks_title_breakout_and_untrusted_style():
+    raw_html = (
+        '<!DOCTYPE html>\n'
+        '<html lang=\'en" onclick="alert(1)\' onclick="alert(2)" data-evil="1">\n'
+        "<head>\n"
+        '  <meta charset="utf-8" />\n'
+        '  <title>safe</title><script>alert("title-xss")</script>\n'
+        "  <title>duplicate-title</title>\n"
+        "  <style>body { background: url(https://evil.example/leak); }</style>\n"
+        '  <style type="text/css">.hide { display: none; }</style>\n'
+        '  <link rel="stylesheet" href="https://evil.example/a.css" />\n'
+        "</head>\n"
+        "<body><p>content</p></body>\n"
+        "</html>\n"
+    )
+    cleaned = sanitize_pandoc_html_document(raw_html)
+
+    assert '<html lang="en&quot; onclick=&quot;alert(1)">\n' in cleaned
+    assert "alert(2)" not in cleaned
+    assert 'data-evil="1"' not in cleaned
+    assert "<script" not in cleaned
+    assert "title-xss" not in cleaned
+    assert "<title>safe</title>" in cleaned
+    assert "duplicate-title" not in cleaned
+    assert "<style" not in cleaned
+    assert "evil.example" not in cleaned
+    assert "<link" not in cleaned
+    assert "<p>content</p>" in cleaned
+
+
+def test_sanitize_pandoc_html_document_handles_multiple_heads_bodies_and_missing_head():
+    multi_doc = (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '  <meta name="author" content="alice" />\n'
+        "  <!-- <body>comment-body</body> -->\n"
+        '  <meta name="desc" content="<body>meta-body</body>" />\n'
+        "  <title>first <body> title</title>\n"
+        "</head>\n"
+        "<head>\n"
+        '  <script>alert("second-head")</script>\n'
+        '  <meta name="generator" content="pandoc" />\n'
+        "</head>\n"
+        '<body onload="alert(1)"><p>part1</p></body>\n'
+        '<div data-bypass="mid">mid</div>\n'
+        '<body onclick="alert(2)"><script>alert(3)</script><p>part2</p></body>\n'
+        "</html>\n"
+    )
+    cleaned = sanitize_pandoc_html_document(multi_doc)
+
+    assert cleaned.lower().count("<head>") == 1
+    assert cleaned.lower().count("</head>") == 1
+    assert cleaned.lower().count("<body>") == 1
+    assert cleaned.lower().count("</body>") == 1
+    assert '<html lang="en">\n' in cleaned
+    assert '<meta name="author" content="alice" />' in cleaned
+    assert '<meta name="generator" content="pandoc" />' in cleaned
+    assert "<title>first &lt;body&gt; title</title>" in cleaned
+    assert "second-head" not in cleaned
+    assert "onload" not in cleaned
+    assert "onclick" not in cleaned
+    assert 'data-bypass="mid"' not in cleaned
+    assert "<script" not in cleaned
+    assert "<p>part1</p>" in cleaned
+    assert "<p>part2</p>" in cleaned
+
+    no_head_doc = '<!DOCTYPE html><html lang="fr"><body><p>bonjour</p></body></html>'
+    cleaned_no_head = sanitize_pandoc_html_document(no_head_doc)
+    assert cleaned_no_head.startswith('<!DOCTYPE html>\n<html lang="fr">\n<head>\n</head>\n')
+    assert "<body><p>bonjour</p></body>\n</html>\n" in cleaned_no_head
+
+
+def test_md_to_html_pandoc_respects_include_css_flag(tmp_path, monkeypatch):
+    class _StubPandocTool:
+        def check_installed(self):
+            return True
+
+        def get_path(self):
+            return "/usr/bin/pandoc"
+
+    converter = MarkdownConverter()
+    converter.pandoc_tool = _StubPandocTool()
+
+    src = tmp_path / "styled.md"
+    src.write_text("# 样式测试\n", encoding="utf-8")
+
+    fake_pandoc_html = (
+        '<!DOCTYPE html><html lang="zh-CN"><head>'
+        '<meta charset="utf-8" /><title>styled.md</title>'
+        "<style>.untrusted { color: red; }</style>"
+        "</head><body><h1>样式测试</h1></body></html>"
+    )
+
+    def _fake_subprocess_run(cmd, check=True, capture_output=True):
+        out_path = cmd[cmd.index("-o") + 1]
+        with open(out_path, "w", encoding="utf-8") as f:
+            f.write(fake_pandoc_html)
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr("subprocess.run", _fake_subprocess_run)
+
+    with_css_dir = tmp_path / "with_css"
+    no_css_dir = tmp_path / "no_css"
+    with_css_dir.mkdir()
+    no_css_dir.mkdir()
+
+    events_with_css = _run(
+        converter.convert_markdown_to_html,
+        files=[str(src)],
+        output_dir=str(with_css_dir),
+        use_pandoc=True,
+        include_css=True,
+    )
+    assert events_with_css["finished"] == [(1, 0)]
+    html_with_css = (with_css_dir / "styled.html").read_text(encoding="utf-8")
+    assert ".untrusted" not in html_with_css
+    assert "<style>" in html_with_css
+    assert "text-decoration: underline;" in html_with_css
+
+    events_no_css = _run(
+        converter.convert_markdown_to_html,
+        files=[str(src)],
+        output_dir=str(no_css_dir),
+        use_pandoc=True,
+        include_css=False,
+    )
+    assert events_no_css["finished"] == [(1, 0)]
+    html_no_css = (no_css_dir / "styled.html").read_text(encoding="utf-8")
+    assert ".untrusted" not in html_no_css
+    assert "<style>" not in html_no_css
+    assert "<h1>样式测试</h1>" in html_no_css
 
 
