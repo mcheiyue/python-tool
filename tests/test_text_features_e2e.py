@@ -283,10 +283,12 @@ def test_txt_to_pdf_fallbacks_on_template_and_clone_errors(tmp_path, monkeypatch
     def boom_template(*args, **kwargs):
         raise OSError("mock font read error")
 
+    src2 = tmp_path / "ascii_2.txt"
+    src2.write_text("Hello fallback 2\n", encoding="utf-8")
     monkeypatch.setattr(txt_mod, "_load_font_template", boom_template)
     logs, tpl_events = [], []
     TxtConverter().convert(
-        [str(src), str(src)],
+        [str(src), str(src2)],
         output_dir=str(out_dir),
         on_log=logs.append,
         on_finished=lambda ok, fail: tpl_events.append((ok, fail)),
@@ -307,17 +309,27 @@ def test_txt_to_pdf_batch_benchmark_faster_than_uncached(tmp_path):
         pytest.skip("系统未找到可用 CJK 字体")
     font_path, font_name = font_info
 
-    file_count = 6
+    file_count = 8
     files = []
     for i in range(file_count):
         p = tmp_path / f"bench_{i}.txt"
         p.write_text(f"性能基准测试文档第 {i + 1} 份：落霞与孤鹜齐飞，秋水共长天一色。\n", encoding="utf-8")
         files.append(str(p))
 
+    warmup_dir = tmp_path / "warmup"
     baseline_dir = tmp_path / "baseline"
     optimized_dir = tmp_path / "optimized"
+    warmup_dir.mkdir()
     baseline_dir.mkdir()
     optimized_dir.mkdir()
+
+    # 预热操作系统文件缓存与 fontTools/fpdf2 模块状态，降低 CI 虚拟化冷启动抖动
+    warmup_pdf = FPDF()
+    warmup_pdf.add_page()
+    warmup_pdf.add_font(font_name, "", font_path)
+    warmup_pdf.set_font(font_name, size=12)
+    warmup_pdf.multi_cell(0, 10, text="预热\n")
+    warmup_pdf.output(str(warmup_dir / "warmup.pdf"))
 
     # 优化前基线：每个文件独立调用 pdf.add_font
     t0 = time.perf_counter()
