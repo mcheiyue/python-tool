@@ -251,6 +251,8 @@ class MarkdownPdfBatchInterface(QWidget):
                 return
 
             self.log_text.clear()
+            self.progress.start(len(files))
+            self.progress.show()
 
             # 创建并启动线程
             self.thread = WorkerThread(

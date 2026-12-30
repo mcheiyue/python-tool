@@ -137,6 +137,30 @@ def _find_unannotated_controls(path: Path) -> list[str]:
     return violations
 
 
+def _find_unannounced_status_label_settext(path: Path) -> list[str]:
+    """查找直接调用 status_label.setText(...) 的静默状态更新。"""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    try:
+        rel = path.relative_to(PROJECT_ROOT).as_posix()
+    except ValueError:
+        rel = path.name
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        if node.func.attr != "setText":
+            continue
+        receiver = node.func.value
+        is_status_label = (
+            (isinstance(receiver, ast.Name) and receiver.id == "status_label")
+            or (isinstance(receiver, ast.Attribute) and receiver.attr == "status_label")
+        )
+        if is_status_label:
+            violations.append(f"{rel}:{node.lineno}: status_label.setText(...)")
+    return violations
+
+
 # ---------------------------------------------------------------------------
 # 1. ui/accessibility.py 单元测试 & QFluentWidgets 兼容性验证
 # ---------------------------------------------------------------------------
@@ -249,6 +273,34 @@ def test_ast_custom_widgets_declare_accessibility_helpers():
             missing.append(rel_path)
 
     assert not missing, "以下自定义组件未设置无障碍元数据:\n" + "\n".join(missing)
+
+
+def test_ast_no_unannounced_status_label_settext_in_interfaces():
+    """静态 AST 护栏：ui/interfaces/ 中禁止直接调用 status_label.setText(...)，应使用 set_status_text。"""
+    violations: list[str] = []
+    for path in sorted(INTERFACES_DIR.rglob("*.py")):
+        if path.name == "__init__.py":
+            continue
+        violations.extend(_find_unannounced_status_label_settext(path))
+
+    assert not violations, (
+        "以下界面存在静默 status_label.setText(...) 调用（请改用 ui.widgets.notifications.set_status_text）:\n"
+        + "\n".join(violations)
+    )
+
+
+def test_ast_status_label_guardrail_catches_silent_settext(tmp_path):
+    """验证 AST 护栏能够准确捕获直接调用 self.status_label.setText(...) 的回归代码。"""
+    sample = tmp_path / "dummy_interface.py"
+    sample.write_text(
+        "class Dummy:\n"
+        "    def update(self):\n"
+        "        self.status_label.setText('silent')\n",
+        encoding="utf-8",
+    )
+    hits = _find_unannounced_status_label_settext(sample)
+    assert len(hits) == 1
+    assert "status_label.setText" in hits[0]
 
 
 # ---------------------------------------------------------------------------
@@ -447,3 +499,389 @@ def test_additional_interfaces_runtime_buddy_and_names(qapp):
         for page in pages:
             page.deleteLater()
         QApplication.processEvents()
+
+
+# ---------------------------------------------------------------------------
+# 4. WCAG 2.2 SC 4.1.3 状态播报运行时验证（全部 8 个迁移界面）
+# ---------------------------------------------------------------------------
+
+
+def _capture_announcements(monkeypatch):
+    """捕获 ui.widgets.notifications.announce_status 的所有播报调用，同时允许真实 InfoBar 不弹窗干扰。"""
+    import ui.widgets.notifications as notif
+
+    notif.clear_status_announce_throttle()
+    notif.clear_active_error_banners()
+    recorded: list[tuple[object, str, bool]] = []
+    orig_announce = notif.announce_status
+
+    def _spy(target, message, *, assertive=False):
+        text = (message or "").strip()
+        if text:
+            recorded.append((target, text, bool(assertive)))
+        return orig_announce(target, message, assertive=assertive)
+
+    monkeypatch.setattr(notif, "announce_status", _spy)
+    for mod_name in (
+        "ui.interfaces.office.word_markdown_interface",
+        "ui.interfaces.text.markdown_html_interface",
+        "ui.interfaces.image.color_interface",
+        "ui.interfaces.settings_interface",
+        "ui.interfaces.office.ppt_image_interface",
+        "ui.widgets.enhanced_progress",
+    ):
+        import importlib
+        mod = importlib.import_module(mod_name)
+        if hasattr(mod, "announce_status"):
+            monkeypatch.setattr(mod, "announce_status", _spy)
+    return recorded, notif
+
+
+def test_word_markdown_and_markdown_html_status_announcements(qtbot, monkeypatch, tmp_path):
+    """WordMarkdownInterface 与 MarkdownHtmlInterface 应播报校验、进度节流、完成及 Pandoc 状态且不抢占焦点。"""
+    import ui.interfaces.office.word_markdown_interface as wm_mod
+    import ui.interfaces.text.markdown_html_interface as mh_mod
+    from core.external_tools.manager import ExternalToolManager
+
+    callbacks = []
+
+    class _ManualPandoc:
+        name = "pandoc"
+
+        def refresh_status_async(self, cb):
+            callbacks.append(cb)
+            return None
+
+    manager = ExternalToolManager()
+    monkeypatch.setattr(manager, "get_tool", lambda name: _ManualPandoc() if name == "pandoc" else None)
+
+    recorded, notif = _capture_announcements(monkeypatch)
+    fake_now = [100.0]
+    monkeypatch.setattr(notif.time, "time", lambda: fake_now[0])
+
+    # 1. WordMarkdownInterface
+    wm_page = wm_mod.WordMarkdownInterface()
+    qtbot.addWidget(wm_page)
+    wm_page.show()
+    wm_page.mode_combo.setFocus()
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is wm_page.mode_combo
+    assert any("正在检测 Pandoc" in msg and not assertive for _, msg, assertive in recorded)
+
+    # Pandoc 不可用 -> assertive 播报
+    recorded.clear()
+    callbacks[-1]({"installed": False, "disabled": False})
+    assert any(assertive for _, _, assertive in recorded)
+
+    # 空列表校验 -> warning 播报且不移动焦点
+    recorded.clear()
+    wm_page.start_convert()
+    assert any("请先添加文件" in msg and not assertive for _, msg, assertive in recorded)
+    assert QApplication.focusWidget() is wm_page.mode_combo
+
+    # Pandoc 不可用时带文件转换 -> assertive 错误播报
+    docx = tmp_path / "sample.docx"
+    docx.write_bytes(b"docx")
+    wm_page.add_dropped_files([str(docx)])
+    recorded.clear()
+    wm_page.start_convert()
+    assert any("Pandoc 未安装" in msg and assertive for _, msg, assertive in recorded)
+
+    # Pandoc 就绪 -> polite 播报
+    recorded.clear()
+    wm_page.update_pandoc_status()
+    callbacks[-1]({"installed": True, "disabled": False})
+    assert any("Pandoc 已就绪" in msg and not assertive for _, msg, assertive in recorded)
+
+    # 进度节流 + 完成播报
+    recorded.clear()
+    wm_page.on_progress(1, 100, "a.docx")
+    for i in range(2, 15):
+        fake_now[0] += 0.05
+        wm_page.on_progress(i, 100, f"f{i}.docx")
+    assert len(recorded) == 1
+    fake_now[0] += 3.5
+    wm_page.on_progress(15, 100, "f15.docx")
+    assert len(recorded) == 2
+
+    recorded.clear()
+    wm_page.on_finished(2, 0)
+    assert any("任务完成" in msg and not assertive for _, msg, assertive in recorded)
+    recorded.clear()
+    wm_page.on_finished(0, 2)
+    assert any("任务完成" in msg and assertive for _, msg, assertive in recorded)
+
+    # 2. MarkdownHtmlInterface
+    recorded.clear()
+    mh_page = mh_mod.MarkdownHtmlInterface()
+    qtbot.addWidget(mh_page)
+    mh_page.show()
+    mh_page.convert_btn.setFocus()
+    QApplication.processEvents()
+    assert any("正在检测 Pandoc" in msg for _, msg, _ in recorded)
+
+    recorded.clear()
+    callbacks[-1]({"installed": True, "disabled": False})
+    assert any("已就绪" in msg and not assertive for _, msg, assertive in recorded)
+
+    recorded.clear()
+    mh_page.start_convert()
+    assert any("请先添加文件" in msg and not assertive for _, msg, assertive in recorded)
+    assert QApplication.focusWidget() is mh_page.convert_btn
+
+    recorded.clear()
+    mh_page.on_progress(1, 100, "a.md")
+    for i in range(2, 15):
+        fake_now[0] += 0.05
+        mh_page.on_progress(i, 100, f"f{i}.md")
+    assert len(recorded) == 1
+
+    recorded.clear()
+    mh_page.on_finished(1, 0)
+    assert any("任务完成" in msg and not assertive for _, msg, assertive in recorded)
+
+
+def test_batch_interfaces_tool_status_and_progress_start_announcements(qtbot, monkeypatch, tmp_path):
+    """三个批量界面应播报工具状态（busy/ready/error），且 MarkdownPdfBatch 与 LibreOfficeBatch 应启动并显示进度条。"""
+    import shutil
+    import ui.interfaces.text.markdown_pdf_batch_interface as mdpdf_mod
+    import ui.interfaces.pdf.pdf_compress_interface as compress_mod
+    import ui.interfaces.office.libreoffice_batch_interface as lo_mod
+    from core.external_tools.manager import ExternalToolManager
+
+    monkeypatch.setattr(shutil, "which", lambda cmd: "/usr/bin/xelatex" if cmd == "xelatex" else None)
+
+    callbacks = {}
+
+    class _ManualTool:
+        def __init__(self, name):
+            self.name = name
+
+        def refresh_status_async(self, cb):
+            callbacks.setdefault(self.name, []).append(cb)
+            return None
+
+    tools = {
+        "pandoc": _ManualTool("pandoc"),
+        "ghostscript": _ManualTool("ghostscript"),
+        "libreoffice": _ManualTool("libreoffice"),
+    }
+    manager = ExternalToolManager()
+    monkeypatch.setattr(manager, "get_tool", lambda name: tools.get(name))
+    fake_container = SimpleNamespace(external_tool_manager=manager)
+    for mod in (mdpdf_mod, compress_mod, lo_mod):
+        monkeypatch.setattr(mod, "AppContainer", lambda: fake_container)
+
+    started_threads = []
+
+    class _FakeWorker:
+        def __init__(self, *args, **kwargs):
+            self.error = SimpleNamespace(connect=lambda cb: None)
+
+        def start(self):
+            started_threads.append(self)
+
+        def isRunning(self):
+            return False
+
+    monkeypatch.setattr(mdpdf_mod, "WorkerThread", _FakeWorker)
+    monkeypatch.setattr(lo_mod, "WorkerThread", _FakeWorker)
+
+    recorded, _ = _capture_announcements(monkeypatch)
+
+    # 1. PDFCompressInterface: busy -> ready -> error
+    compress_page = compress_mod.PDFCompressInterface()
+    qtbot.addWidget(compress_page)
+    assert any("正在准备 Ghostscript" in msg and not assertive for _, msg, assertive in recorded)
+    recorded.clear()
+    callbacks["ghostscript"][-1]({"installed": True, "disabled": False, "source": "portable"})
+    assert any("已就绪" in msg and not assertive for _, msg, assertive in recorded)
+    recorded.clear()
+    compress_page.check_gs_status()
+    callbacks["ghostscript"][-1]({"installed": False, "disabled": False})
+    assert any("缺少 Ghostscript" in msg and assertive for _, msg, assertive in recorded)
+
+    # 2. MarkdownPdfBatchInterface: busy -> ready + start_conversion 启动并显示 progress
+    fake_pandoc = tmp_path / "pandoc.exe"
+    fake_pandoc.write_text("bin", encoding="utf-8")
+    md_file = tmp_path / "doc.md"
+    md_file.write_text("# hi", encoding="utf-8")
+
+    recorded.clear()
+    mdpdf_page = mdpdf_mod.MarkdownPdfBatchInterface()
+    qtbot.addWidget(mdpdf_page)
+    callbacks["pandoc"][-1]({"installed": True, "disabled": False, "source": "portable", "path": str(fake_pandoc)})
+    assert any("已就绪" in msg and not assertive for _, msg, assertive in recorded)
+
+    mdpdf_page.on_files_dropped([str(md_file)])
+    recorded.clear()
+    mdpdf_page.start_conversion()
+    callbacks["pandoc"][-1]({"installed": True, "disabled": False, "path": str(fake_pandoc)})
+    assert mdpdf_page.progress.progress_bar.maximum() == 1
+    assert not mdpdf_page.progress.isHidden()
+    assert any("开始处理" in msg and not assertive for _, msg, assertive in recorded)
+
+    # 3. LibreOfficeBatchInterface: busy -> ready + start_conversion 启动并显示 progress
+    docx_file = tmp_path / "doc.docx"
+    docx_file.write_bytes(b"docx")
+
+    recorded.clear()
+    lo_page = lo_mod.LibreOfficeBatchInterface()
+    qtbot.addWidget(lo_page)
+    callbacks["libreoffice"][-1]({"installed": True, "disabled": False, "source": "system", "version": "7.6"})
+    assert any("LibreOffice 已就绪" in msg and not assertive for _, msg, assertive in recorded)
+
+    lo_page.on_files_dropped([str(docx_file)])
+    recorded.clear()
+    lo_page.start_conversion()
+    callbacks["libreoffice"][-1]({"installed": True, "disabled": False})
+    assert lo_page.progress.progress_bar.maximum() == 1
+    assert not lo_page.progress.isHidden()
+    assert any("开始处理" in msg and not assertive for _, msg, assertive in recorded)
+    assert len(started_threads) == 2
+
+
+def test_color_settings_and_ppt_image_status_announcements(qtbot, monkeypatch, tmp_path):
+    """ColorInterface、SettingsInterface 与 PPTImageInterface 应播报加载、完成、工具刷新、节流进度与重启提示。"""
+    import config.loader as loader_mod
+    import core.external_tools.base as et_base
+    import ui.interfaces.image.color_interface as color_mod
+    import ui.interfaces.office.ppt_image_interface as ppt_mod
+    import ui.interfaces.settings_interface as settings_mod
+
+    monkeypatch.setattr(loader_mod, "get_data_root", lambda: tmp_path)
+    loader_mod.ConfigLoader.clear_cache()
+
+    recorded, notif = _capture_announcements(monkeypatch)
+    fake_now = [300.0]
+    monkeypatch.setattr(notif.time, "time", lambda: fake_now[0])
+
+    # 1. ColorInterface
+    class _StubWorker:
+        def __init__(self, *args, **kwargs):
+            self.error = SimpleNamespace(connect=lambda cb: None)
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(color_mod, "WorkerThread", _StubWorker)
+    color_page = color_mod.ColorInterface()
+    qtbot.addWidget(color_page)
+    color_page.show()
+    color_page.slider.setFocus()
+    QApplication.processEvents()
+
+    recorded.clear()
+    color_page.start_extraction(str(tmp_path / "img.png"))
+    assert any("正在分析图片颜色" in msg and not assertive for _, msg, assertive in recorded)
+    assert QApplication.focusWidget() is color_page.slider
+
+    recorded.clear()
+    color_page.on_finished(
+        [{"hex": "#FF0000", "rgb": (255, 0, 0), "proportion": 0.6}, {"hex": "#00FF00", "rgb": (0, 255, 0), "proportion": 0.4}],
+        "",
+    )
+    assert any("已提取 2 种主色调" in msg and not assertive for _, msg, assertive in recorded)
+    assert QApplication.focusWidget() is color_page.slider
+
+    # 2. SettingsInterface
+    tool_callbacks = []
+
+    class _FakeTool:
+        name = "pandoc"
+        display_name = "Pandoc"
+        features = "Markdown 转换"
+        download_url = "https://example.com"
+        is_disabled = False
+
+        def refresh_status_async(self, cb):
+            tool_callbacks.append(cb)
+            return None
+
+        def clear_cache(self):
+            pass
+
+    fake_tool = _FakeTool()
+    fake_mgr = SimpleNamespace(get_all=lambda: [fake_tool], get_tool=lambda n: fake_tool if n == "pandoc" else None)
+    monkeypatch.setattr(settings_mod, "AppContainer", lambda: SimpleNamespace(external_tool_manager=fake_mgr))
+    monkeypatch.setattr(settings_mod.SettingsInterface, "_manifest_entry", staticmethod(lambda name: {"version": "3.1"}))
+
+    settings_page = settings_mod.SettingsInterface()
+    qtbot.addWidget(settings_page)
+    settings_page.show()
+    settings_page.plugin_combo.setFocus()
+    QApplication.processEvents()
+
+    # 异步工具卡片就绪播报
+    recorded.clear()
+    tool_callbacks[-1]({"name": "pandoc", "display_name": "Pandoc", "features": "Markdown 转换", "download_url": "", "installed": True, "source": "portable"})
+    assert any("Pandoc：已就绪 (便携版)" in msg and not assertive for _, msg, assertive in recorded)
+
+    # 异步工具检测失败 -> assertive
+    settings_page.refresh_tools_ui()
+    recorded.clear()
+    tool_callbacks[-1](None)
+    assert any("检测失败" in msg and assertive for _, msg, assertive in recorded)
+
+    # restart_hint 显示并播报，不移动焦点
+    recorded.clear()
+    settings_page.on_plugin_mode_changed(0)
+    assert not settings_page.restart_hint.isHidden()
+    assert any("需重启生效" in msg and not assertive for _, msg, assertive in recorded)
+    assert QApplication.focusWidget() is settings_page.plugin_combo
+
+    # _install_tool_async 下载进度节流播报
+    progress_handlers = []
+    finish_handlers = []
+
+    class _FakeInstallWorker:
+        def __init__(self, tool):
+            self.signals = SimpleNamespace(
+                progress=SimpleNamespace(connect=lambda cb: progress_handlers.append(cb)),
+                finished=SimpleNamespace(connect=lambda cb: finish_handlers.append(cb)),
+            )
+            self.finished = SimpleNamespace(connect=lambda cb: None)
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(et_base, "_ToolInstallWorker", _FakeInstallWorker)
+    recorded.clear()
+    settings_page._install_tool_async("pandoc")
+    recorded.clear()  # 忽略初始 notify_info，仅检查进度节流
+    progress_handlers[-1](1_000_000, 100_000_000)
+    for mb in range(2, 15):
+        fake_now[0] += 0.05
+        progress_handlers[-1](mb * 1_000_000, 100_000_000)
+    assert len(recorded) == 1
+    fake_now[0] += 3.5
+    progress_handlers[-1](16_000_000, 100_000_000)
+    assert len(recorded) == 2
+
+    # 3. PPTImageInterface
+    monkeypatch.setattr(ppt_mod, "WorkerThread", _StubWorker)
+    ppt_page = ppt_mod.PPTImageInterface()
+    qtbot.addWidget(ppt_page)
+    ppt_file = tmp_path / "deck.pptx"
+    ppt_file.write_bytes(b"pptx")
+    ppt_page.on_files_dropped([str(ppt_file)])
+
+    recorded.clear()
+    ppt_page.start_export()
+    assert any("开始导出 1 个 PPT 文件" in msg and not assertive for _, msg, assertive in recorded)
+
+    recorded.clear()
+    ppt_page.update_progress(1, 100, "slide 1")
+    for i in range(2, 15):
+        fake_now[0] += 0.05
+        ppt_page.update_progress(i, 100, f"slide {i}")
+    assert ppt_page.start_btn.text() == "处理中... 14/100"
+    assert len(recorded) == 1
+    fake_now[0] += 3.5
+    ppt_page.update_progress(15, 100, "slide 15")
+    assert len(recorded) == 2
+
+    recorded.clear()
+    ppt_page.on_finished(1, 0)
+    assert any("成功处理 1 个文件" in msg and not assertive for _, msg, assertive in recorded)
+    loader_mod.ConfigLoader.clear_cache()

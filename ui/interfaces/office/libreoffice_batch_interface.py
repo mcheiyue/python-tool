@@ -284,6 +284,9 @@ class LibreOfficeBatchInterface(QWidget):
             self.append_log(f"📦 共 {file_count} 个文件")
             self.append_log("")
 
+            self.progress.start(len(files))
+            self.progress.show()
+
             self.thread = WorkerThread(
                 self.converter.convert_batch, files, output_format,
                 on_log=self._log_bridged.emit,

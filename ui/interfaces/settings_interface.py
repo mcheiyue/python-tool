@@ -1,6 +1,7 @@
 import os
 import webbrowser
 import subprocess
+from PyQt6 import sip
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel
 from PyQt6.QtCore import Qt, QTimer
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, IconWidget,
@@ -13,14 +14,19 @@ from config.loader import ConfigLoader
 from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.design_system import Colors, Margins, Spacing, bind_theme_change
 from ui.widgets.notifications import (
+    DEFAULT_STATUS_ANNOUNCE_INTERVAL_SEC,
+    DEFAULT_STATUS_ANNOUNCE_PERCENT_STEP,
     NOTIFICATION_TIMING_10X,
     NOTIFICATION_TIMING_CONFIG_KEY,
     NOTIFICATION_TIMING_EXTENDED,
     NOTIFICATION_TIMING_PERSISTENT,
+    announce_status,
+    clear_status_announce_throttle,
     notify_error,
     notify_info,
     notify_success,
     notify_warning,
+    set_status_text,
 )
 
 class SettingsInterface(QWidget):
@@ -201,7 +207,7 @@ class SettingsInterface(QWidget):
             self.tools_layout.addWidget(card)
 
             def ready(result, name=tool.name, pending=status, request=generation):
-                if request != self._refresh_generation:
+                if request != self._refresh_generation or sip.isdeleted(self):
                     return
                 old_card = self._tool_cards[name]
                 index = self.tools_layout.indexOf(old_card)
@@ -211,6 +217,19 @@ class SettingsInterface(QWidget):
                 new_card = self._create_tool_card(resolved)
                 self._tool_cards[name] = new_card
                 self.tools_layout.insertWidget(index, new_card)
+
+                display_name = resolved.get("display_name", name)
+                if resolved.get("disabled"):
+                    status_summary, is_error = "已禁用", False
+                elif resolved.get("error"):
+                    status_summary, is_error = "检测失败，请重新检测", True
+                elif resolved.get("installed"):
+                    source = resolved.get("source", "system")
+                    status_summary = "已就绪 (便携版)" if source == "portable" else "已就绪 (系统安装)"
+                    is_error = False
+                else:
+                    status_summary, is_error = "未安装 (功能受限)", False
+                announce_status(self, f"{display_name}：{status_summary}", assertive=is_error)
 
             tool.refresh_status_async(ready)
 
@@ -421,15 +440,28 @@ class SettingsInterface(QWidget):
             duration=-1, position=InfoBarPosition.TOP_RIGHT, parent=self,
         )
         content = getattr(hint, "contentLabel", None)
+        throttle_key = f"install:{tool_name}"
+        clear_status_announce_throttle(self, throttle_key)
 
         def _on_progress(downloaded, total):
             if content is None:
                 return
             text = (f"已下载 {downloaded / 1e6:.1f} MB" if total is None
                     else f"已下载 {downloaded / 1e6:.1f} / {total / 1e6:.1f} MB")
-            content.setText(text)
+            percent = int(downloaded * 100 / total) if total and total > 0 else None
+            set_status_text(
+                content,
+                text,
+                target=self,
+                assertive=False,
+                throttle_sec=DEFAULT_STATUS_ANNOUNCE_INTERVAL_SEC,
+                throttle_key=throttle_key,
+                percent=percent,
+                percent_step=DEFAULT_STATUS_ANNOUNCE_PERCENT_STEP,
+            )
 
         def _finish(installed, _version):
+            clear_status_announce_throttle(self, throttle_key)
             hint.close()
             if installed:
                 notify_success("安装完成", tool.display_name,
@@ -486,6 +518,7 @@ class SettingsInterface(QWidget):
         config_loader = ConfigLoader()
         config_loader.set("app.plugin_mode", mode)
         self.restart_hint.show()
+        announce_status(self, "插件加载模式已更改，需重启生效", assertive=False)
 
     def on_notification_timing_changed(self, index):
         if 0 <= index < len(self._notification_timing_values):

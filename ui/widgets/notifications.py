@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import time
 from typing import Any, Optional
 
 from PyQt6 import QtGui, sip
@@ -43,6 +44,11 @@ QAccessibleAnnouncementEvent = getattr(QtGui, "QAccessibleAnnouncementEvent", No
 
 # 正在显示的错误横幅缓存，用于防止相同错误重复堆叠
 _active_error_banners: dict[tuple[int, str, str], Any] = {}
+
+# 节流状态播报缓存：(target_id, throttle_key) -> (last_announce_time, last_percent)
+_status_announce_throttle_state: dict[tuple[int, str], tuple[float, int]] = {}
+DEFAULT_STATUS_ANNOUNCE_INTERVAL_SEC = 3.0
+DEFAULT_STATUS_ANNOUNCE_PERCENT_STEP = 20
 
 
 def get_notification_timing_mode() -> str:
@@ -118,6 +124,24 @@ def _prune_inactive_error_banners() -> None:
 def clear_active_error_banners() -> None:
     """清空活动错误横幅记录（主要用于测试隔离）。"""
     _active_error_banners.clear()
+
+
+def clear_status_announce_throttle(
+    target: Optional[QWidget] = None,
+    throttle_key: Optional[str] = None,
+) -> None:
+    """清空状态播报节流记录（用于任务起止重置或测试隔离）。"""
+    if target is None and throttle_key is None:
+        _status_announce_throttle_state.clear()
+        return
+    target_id = id(target) if target is not None else None
+    stale_keys = [
+        key for key in list(_status_announce_throttle_state.keys())
+        if (target_id is None or key[0] == target_id)
+        and (throttle_key is None or key[1] == throttle_key)
+    ]
+    for key in stale_keys:
+        _status_announce_throttle_state.pop(key, None)
 
 
 def _update_fallback_live_region(target: Any, text: str) -> None:
@@ -204,6 +228,70 @@ def announce_status(
                 return True
 
     return False
+
+
+def set_status_text(
+    label: Optional[QWidget],
+    text: str,
+    *,
+    target: Optional[QWidget] = None,
+    assertive: bool = False,
+    announce: bool = True,
+    throttle_sec: Optional[float] = None,
+    throttle_key: Optional[str] = None,
+    percent: Optional[int] = None,
+    percent_step: Optional[int] = None,
+) -> bool:
+    """更新状态标签文本并在不移动焦点的前提下通过 announce_status 向屏幕阅读器播报。
+
+    支持按时间间隔（throttle_sec）或百分比步长（percent + percent_step）节流，
+    避免高频进度更新导致屏幕阅读器语音队列积压。
+    """
+    if _is_widget_alive(label) and hasattr(label, "setText"):
+        label.setText(text)
+
+    clean_text = (text or "").strip()
+    if not announce or not clean_text:
+        return False
+
+    announce_target = target if target is not None else label
+    if throttle_sec is None and percent_step is None:
+        return announce_status(announce_target, clean_text, assertive=assertive)
+
+    now = time.time()
+    target_id = id(announce_target) if announce_target is not None else 0
+    state_key = (target_id, throttle_key or "")
+    prev_state = _status_announce_throttle_state.get(state_key)
+
+    should_announce = False
+    if prev_state is None:
+        should_announce = True
+    else:
+        last_time, last_percent = prev_state
+        reached_interval = throttle_sec is not None and (now - last_time) >= throttle_sec
+        reached_step = (
+            percent is not None
+            and percent_step is not None
+            and (
+                last_percent < 0
+                or percent < last_percent
+                or (percent - last_percent) >= percent_step
+            )
+        )
+        reached_end = percent is not None and percent >= 100 and last_percent < 100
+        should_announce = reached_interval or reached_step or reached_end
+
+    if not should_announce:
+        return False
+
+    announced = announce_status(announce_target, clean_text, assertive=assertive)
+    if prev_state is None and _is_widget_alive(announce_target) and hasattr(announce_target, "destroyed"):
+        announce_target.destroyed.connect(
+            lambda _obj=None, k=state_key: _status_announce_throttle_state.pop(k, None)
+        )
+    next_percent = percent if percent is not None else (prev_state[1] if prev_state is not None else -1)
+    _status_announce_throttle_state[state_key] = (now, next_percent)
+    return announced
 
 
 def _attach_actions(bar: Any, actions: Optional[Sequence[QWidget]]) -> None:
