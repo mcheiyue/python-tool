@@ -2,7 +2,14 @@ import os
 import webbrowser
 import subprocess
 from PyQt6 import sip
-from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel
+from PyQt6.QtWidgets import (
+    QAbstractButton,
+    QApplication,
+    QWidget,
+    QVBoxLayout,
+    QHBoxLayout,
+    QLabel,
+)
 from PyQt6.QtCore import Qt, QTimer
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, IconWidget,
                              ComboBox, Theme, setTheme, FluentIcon as FIF,
@@ -30,6 +37,9 @@ from ui.widgets.notifications import (
 )
 
 class SettingsInterface(QWidget):
+    _TOOL_ACTION_KEY_PROP = "tool_action_key"
+    _TOOL_CARD_RETIRING_PROP = "_tool_card_retiring"
+
     def __init__(self, parent=None):
         super().__init__(parent=parent)
         self.setObjectName("settings_interface")
@@ -183,19 +193,90 @@ class SettingsInterface(QWidget):
         self._install_workers = []
         self._tool_cards = {}
         self._refresh_generation = 0
+        self._pending_focus_target = None
 
         self.refresh_tools_ui()
+
+    @staticmethod
+    def _widget_in_card(widget, card) -> bool:
+        if widget is None or card is None:
+            return False
+        if sip.isdeleted(widget) or sip.isdeleted(card):
+            return False
+        return widget is card or card.isAncestorOf(widget)
+
+    def _is_focus_in_retiring_card(self, widget) -> bool:
+        if widget is None or sip.isdeleted(widget):
+            return False
+        current = widget
+        while current is not None and not sip.isdeleted(current):
+            if current.property(self._TOOL_CARD_RETIRING_PROP):
+                return True
+            if current is self:
+                break
+            current = current.parentWidget()
+        return False
+
+    def _capture_focused_tool_action(self, target_card=None):
+        """若当前焦点位于工具卡片内，返回 (tool_name, action_key)，否则返回 None。"""
+        focus_widget = QApplication.focusWidget()
+        if focus_widget is None or sip.isdeleted(focus_widget):
+            return None
+        action_key = focus_widget.property(self._TOOL_ACTION_KEY_PROP)
+        if target_card is not None:
+            if self._widget_in_card(focus_widget, target_card):
+                for tool_name, card in self._tool_cards.items():
+                    if card is target_card:
+                        return (tool_name, action_key)
+            return None
+        for tool_name, card in self._tool_cards.items():
+            if self._widget_in_card(focus_widget, card):
+                return (tool_name, action_key)
+        return None
+
+    def _restore_card_focus(self, card, action_key) -> bool:
+        """将焦点恢复到 card 上匹配 action_key 的按钮，若不存在则回退到首个可用可聚焦按钮。"""
+        if sip.isdeleted(self) or card is None or sip.isdeleted(card):
+            return False
+        buttons = [
+            btn for btn in card.findChildren(QAbstractButton)
+            if not sip.isdeleted(btn)
+            and btn.isEnabled()
+            and btn.focusPolicy() != Qt.FocusPolicy.NoFocus
+        ]
+        if not buttons:
+            return False
+        target_btn = None
+        if action_key:
+            for btn in buttons:
+                if btn.property(self._TOOL_ACTION_KEY_PROP) == action_key:
+                    target_btn = btn
+                    break
+        if target_btn is None:
+            target_btn = buttons[0]
+        target_btn.setFocus(Qt.FocusReason.OtherFocusReason)
+        return True
 
     def refresh_tools_ui(self):
         """先展示准备态，再由后台逐项刷新组件状态。"""
         self._refresh_generation += 1
         generation = self._refresh_generation
+
+        captured_focus = self._capture_focused_tool_action()
+        if captured_focus is not None:
+            self._pending_focus_target = captured_focus
+        else:
+            focus_widget = QApplication.focusWidget()
+            if focus_widget is not None and not self._is_focus_in_retiring_card(focus_widget):
+                self._pending_focus_target = None
+
         self._tool_cards.clear()
         # Clear existing items
         while self.tools_layout.count():
             item = self.tools_layout.takeAt(0)
             widget = item.widget()
             if widget:
+                widget.setProperty(self._TOOL_CARD_RETIRING_PROP, True)
                 widget.deleteLater()
         
         manager = AppContainer().external_tool_manager
@@ -206,17 +287,50 @@ class SettingsInterface(QWidget):
             self._tool_cards[tool.name] = card
             self.tools_layout.addWidget(card)
 
+            # 禁用卡片在刷新时已同步构建操作按钮，若原焦点属于该卡片则立即恢复
+            if (
+                tool.is_disabled
+                and self._pending_focus_target is not None
+                and self._pending_focus_target[0] == tool.name
+            ):
+                focus_widget = QApplication.focusWidget()
+                if focus_widget is None or self._is_focus_in_retiring_card(focus_widget):
+                    if self._restore_card_focus(card, self._pending_focus_target[1]):
+                        self._pending_focus_target = None
+                else:
+                    self._pending_focus_target = None
+
             def ready(result, name=tool.name, pending=status, request=generation):
                 if request != self._refresh_generation or sip.isdeleted(self):
                     return
-                old_card = self._tool_cards[name]
+                old_card = self._tool_cards.get(name)
+                if old_card is None or sip.isdeleted(old_card):
+                    return
+
+                focus_widget = QApplication.focusWidget()
+                restore_action_key = None
+                should_restore = False
+
+                if self._widget_in_card(focus_widget, old_card):
+                    should_restore = True
+                    restore_action_key = focus_widget.property(self._TOOL_ACTION_KEY_PROP)
+                elif self._pending_focus_target is not None and self._pending_focus_target[0] == name:
+                    if focus_widget is None or self._is_focus_in_retiring_card(focus_widget):
+                        should_restore = True
+                        restore_action_key = self._pending_focus_target[1]
+                    self._pending_focus_target = None
+
                 index = self.tools_layout.indexOf(old_card)
                 self.tools_layout.takeAt(index)
+                old_card.setProperty(self._TOOL_CARD_RETIRING_PROP, True)
                 old_card.deleteLater()
                 resolved = result if result is not None else dict(pending, checking=False, error=True)
                 new_card = self._create_tool_card(resolved)
                 self._tool_cards[name] = new_card
                 self.tools_layout.insertWidget(index, new_card)
+
+                if should_restore:
+                    self._restore_card_focus(new_card, restore_action_key)
 
                 display_name = resolved.get("display_name", name)
                 if resolved.get("disabled"):
@@ -303,12 +417,19 @@ class SettingsInterface(QWidget):
         
         # Actions
         manager = AppContainer().external_tool_manager
+        display_name = status["display_name"]
 
         if status.get("checking") and not is_disabled:
             layout.addWidget(BodyLabel("正在准备…", card))
         elif is_disabled:
             # Enable Button
             enable_btn = PushButton(FIF.RINGER, "启用", self)
+            enable_btn.setProperty(self._TOOL_ACTION_KEY_PROP, "enable")
+            apply_accessible_metadata(
+                enable_btn,
+                f"启用 {display_name}",
+                f"启用外部工具 {display_name}",
+            )
             enable_btn.clicked.connect(lambda: self._enable_tool(status["name"]))
             layout.addWidget(enable_btn)
         
@@ -317,6 +438,12 @@ class SettingsInterface(QWidget):
             if status.get("source") == "portable":
                 uninstall_btn = PushButton(FIF.DELETE, "卸载", self)
                 uninstall_btn.setToolTip("删除便携版文件")
+                uninstall_btn.setProperty(self._TOOL_ACTION_KEY_PROP, "uninstall")
+                apply_accessible_metadata(
+                    uninstall_btn,
+                    f"卸载 {display_name}",
+                    f"删除外部工具 {display_name} 的便携版文件",
+                )
                 # Red style for delete
                 # uninstall_btn.setStyleSheet("PushButton { color: white; background-color: #C42B1C; border: 1px solid #C42B1C; }")
                 uninstall_btn.clicked.connect(lambda: self._uninstall_tool(status["name"]))
@@ -324,6 +451,12 @@ class SettingsInterface(QWidget):
 
             # Disable Button
             disable_btn = PushButton(FIF.CANCEL, "禁用", self)
+            disable_btn.setProperty(self._TOOL_ACTION_KEY_PROP, "disable")
+            apply_accessible_metadata(
+                disable_btn,
+                f"禁用 {display_name}",
+                f"禁用外部工具 {display_name}",
+            )
             disable_btn.clicked.connect(lambda: self._disable_tool(status["name"]))
             layout.addWidget(disable_btn)
             
@@ -331,17 +464,35 @@ class SettingsInterface(QWidget):
             # Not Installed Actions
             open_libs_btn = PushButton(FIF.FOLDER, "打开目录", self)
             open_libs_btn.setToolTip("打开组件存放目录 (libs)")
+            open_libs_btn.setProperty(self._TOOL_ACTION_KEY_PROP, "open_libs")
+            apply_accessible_metadata(
+                open_libs_btn,
+                f"打开 {display_name} 组件目录",
+                f"打开外部工具 {display_name} 的组件存放目录 (libs)",
+            )
             open_libs_btn.clicked.connect(self._open_libs_folder)
             layout.addWidget(open_libs_btn)
             
             if status["download_url"]:
                 download_btn = PushButton(FIF.DOWNLOAD, "下载", self)
+                download_btn.setProperty(self._TOOL_ACTION_KEY_PROP, "download")
+                apply_accessible_metadata(
+                    download_btn,
+                    f"下载 {display_name}",
+                    f"打开外部工具 {display_name} 的官方下载页面",
+                )
                 download_btn.clicked.connect(lambda: self._open_download_url(status["download_url"]))
                 layout.addWidget(download_btn)
 
             if self._manifest_entry(status["name"]):
                 install_btn = PushButton(FIF.CLOUD_DOWNLOAD, "一键安装", self)
                 install_btn.setToolTip("从官方地址下载并安装到 libs 便携目录")
+                install_btn.setProperty(self._TOOL_ACTION_KEY_PROP, "install")
+                apply_accessible_metadata(
+                    install_btn,
+                    f"一键安装 {display_name}",
+                    f"从官方地址下载并安装外部工具 {display_name} 到 libs 便携目录",
+                )
                 install_btn.clicked.connect(
                     lambda: self._install_tool_async(status["name"])
                 )
@@ -350,10 +501,11 @@ class SettingsInterface(QWidget):
             # Refresh Button (only useful when checking for installation)
             refresh_btn = ToolButton(FIF.SYNC, self)
             refresh_btn.setToolTip("重新检测")
+            refresh_btn.setProperty(self._TOOL_ACTION_KEY_PROP, "refresh")
             apply_accessible_metadata(
                 refresh_btn,
-                f"重新检测 {status['display_name']}",
-                f"重新检测外部工具 {status['display_name']} 的安装状态",
+                f"重新检测 {display_name}",
+                f"重新检测外部工具 {display_name} 的安装状态",
             )
             refresh_btn.clicked.connect(lambda: self._refresh_single_tool(status["name"]))
             layout.addWidget(refresh_btn)

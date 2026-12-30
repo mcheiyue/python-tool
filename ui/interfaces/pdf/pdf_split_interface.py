@@ -46,6 +46,7 @@ class PDFSplitInterface(QWidget):
         self.file_edit.setPlaceholderText("请选择 PDF 文件...")
         bind_label(self.file_label, self.file_edit, description="选择要拆分的源 PDF 文件")
         self.file_btn = PushButton(FIF.FOLDER, "浏览", self)
+        apply_accessible_metadata(self.file_btn, "浏览源文件", "选择要拆分的源 PDF 文件")
         self.file_btn.clicked.connect(self.browse_file)
 
         self.range_label = BodyLabel("页码范围:", self)
@@ -57,6 +58,7 @@ class PDFSplitInterface(QWidget):
         self.out_edit = LineEdit(self)
         bind_label(self.out_label, self.out_edit, description="指定拆分后 PDF 文件的保存目录")
         self.out_btn = PushButton(FIF.FOLDER, "浏览", self)
+        apply_accessible_metadata(self.out_btn, "浏览输出目录", "选择拆分后 PDF 文件的保存目录")
         self.out_btn.clicked.connect(self.browse_output)
 
         self.card_layout.addWidget(self.file_label, 0, 0)

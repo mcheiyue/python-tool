@@ -106,6 +106,8 @@ class WatermarkRemoveInterface(QWidget):
         apply_accessible_metadata(self.list_widget, "待去水印图片列表", self.list_widget.placeholder_text)
         self.list_widget.files_dropped.connect(self.on_files_dropped)
         self.list_widget.itemClicked.connect(self.on_item_clicked)
+        self.list_widget.currentItemChanged.connect(self.on_current_item_changed)
+        self.list_widget.itemActivated.connect(self.on_item_activated)
         
         # 日志区域
         self.log_text = TextEdit(self)
@@ -147,6 +149,7 @@ class WatermarkRemoveInterface(QWidget):
         self.preview_pool = QThreadPool(self)
         self.preview_pool.setMaxThreadCount(1)
         self._preview_request_id = 0
+        self._last_preview_path = None
         
         # 连接信号
         self._log_bridged.connect(self.log_text.append)
@@ -168,14 +171,24 @@ class WatermarkRemoveInterface(QWidget):
             self.start_btn.setEnabled(self.pool.waitForDone(0))
             # 自动选择第一个文件预览
             self.list_widget.setCurrentRow(0)
-            first_path = self.list_widget.item(0).data(Qt.ItemDataRole.UserRole)
-            if first_path:
-                self.update_preview(first_path)
+            self._preview_item(self.list_widget.item(0))
+
+    def _preview_item(self, item):
+        if item is None:
+            return
+        path = item.data(Qt.ItemDataRole.UserRole)
+        if not path or path == self._last_preview_path:
+            return
+        self.update_preview(path)
 
     def on_item_clicked(self, item):
-        path = item.data(Qt.ItemDataRole.UserRole)
-        if path:
-            self.update_preview(path)
+        self._preview_item(item)
+
+    def on_current_item_changed(self, current, previous):
+        self._preview_item(current)
+
+    def on_item_activated(self, item):
+        self._preview_item(item)
 
     def _build_preview(self, path: str) -> tuple[QImage, QImage, int, int]:
         """单次解码原图，全分辨率去水印后再缩略至 300x300 以内并转为独立 QImage。"""
@@ -233,6 +246,7 @@ class WatermarkRemoveInterface(QWidget):
         self.log_text.append(f"预览失败: {error_msg}")
 
     def update_preview(self, path):
+        self._last_preview_path = path
         self._preview_request_id += 1
         request_id = self._preview_request_id
         task = PoolTask(
@@ -245,6 +259,7 @@ class WatermarkRemoveInterface(QWidget):
 
     def clear_files(self):
         self._preview_request_id += 1
+        self._last_preview_path = None
         self.list_widget.clear()
         self.log_text.clear()
         self.start_btn.setEnabled(False)

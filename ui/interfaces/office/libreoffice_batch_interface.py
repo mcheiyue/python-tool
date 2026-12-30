@@ -2,11 +2,11 @@
 
 import os
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QFileDialog
-from PyQt6.QtGui import QFont
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtGui import QAction, QFont
+from PyQt6.QtCore import Qt, QPoint, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PushButton, 
                             PrimaryPushButton, TextEdit,
-                            ComboBox, FluentIcon as FIF)
+                            ComboBox, MenuAnimationType, FluentIcon as FIF)
 from ui.widgets.notifications import notify_error, notify_success, notify_warning
 
 from core.features.office.libreoffice_converter import LibreOfficeFormatConverter
@@ -16,6 +16,128 @@ from ui.widgets.enhanced_progress import EnhancedProgressBar
 from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.design_system import Margins, Spacing
 from ui.threads import WorkerThread, is_busy
+
+
+class _FormatComboBox(ComboBox):
+    """支持不可选中分隔符，并在键盘/滚轮导航时自动跳过分隔符的格式下拉框。"""
+
+    def addSeparator(self) -> None:
+        self.addItem("", userData=None)
+        self.setItemEnabled(self.count() - 1, False)
+
+    def isSeparator(self, index: int) -> bool:
+        return (
+            0 <= index < len(self.items)
+            and not self.items[index].isEnabled
+            and self.items[index].userData is None
+        )
+
+    def _first_enabled_index(self) -> int:
+        for i, item in enumerate(self.items):
+            if item.isEnabled:
+                return i
+        return -1
+
+    def _last_enabled_index(self) -> int:
+        for i in range(len(self.items) - 1, -1, -1):
+            if self.items[i].isEnabled:
+                return i
+        return -1
+
+    def _step_enabled(self, step: int) -> bool:
+        if not self.items or step == 0:
+            return False
+        idx = self.currentIndex() + step
+        while 0 <= idx < len(self.items):
+            if self.items[idx].isEnabled:
+                self.setCurrentIndex(idx)
+                return True
+            idx += step
+        return False
+
+    def setCurrentIndex(self, index: int):
+        if 0 <= index < len(self.items) and not self.items[index].isEnabled:
+            return
+        super().setCurrentIndex(index)
+
+    def keyPressEvent(self, e):
+        if self.isEnabled():
+            key = e.key()
+            if key == Qt.Key.Key_Down:
+                self._step_enabled(1)
+                e.accept()
+                return
+            if key == Qt.Key.Key_Up:
+                self._step_enabled(-1)
+                e.accept()
+                return
+            if key == Qt.Key.Key_Home:
+                first = self._first_enabled_index()
+                if first >= 0:
+                    self.setCurrentIndex(first)
+                e.accept()
+                return
+            if key == Qt.Key.Key_End:
+                last = self._last_enabled_index()
+                if last >= 0:
+                    self.setCurrentIndex(last)
+                e.accept()
+                return
+        super().keyPressEvent(e)
+
+    def wheelEvent(self, e):
+        if self.isEnabled():
+            delta = e.angleDelta().y()
+            if delta > 0:
+                self._step_enabled(-1)
+                e.accept()
+                return
+            if delta < 0:
+                self._step_enabled(1)
+                e.accept()
+                return
+        super().wheelEvent(e)
+
+    def _showComboMenu(self):
+        if not self.items:
+            return
+
+        menu = self._createComboMenu()
+        action_by_index = {}
+        for i, item in enumerate(self.items):
+            if self.isSeparator(i):
+                menu.addSeparator()
+                continue
+            action = QAction(item.icon, item.text, triggered=lambda _c=False, x=i: self._onItemClicked(x))
+            action.setEnabled(item.isEnabled)
+            menu.addAction(action)
+            action_by_index[i] = action
+
+        if menu.view.width() < self.width():
+            menu.view.setMinimumWidth(self.width())
+            menu.adjustSize()
+
+        menu.setMaxVisibleItems(self.maxVisibleItems())
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        menu.closedSignal.connect(self._onDropMenuClosed)
+        self.dropMenu = menu
+
+        if self.currentIndex() in action_by_index:
+            menu.setDefaultAction(action_by_index[self.currentIndex()])
+
+        x = -menu.width() // 2 + menu.layout().contentsMargins().left() + self.width() // 2
+        pd = self.mapToGlobal(QPoint(x, self.height()))
+        hd = menu.view.heightForAnimation(pd, MenuAnimationType.DROP_DOWN)
+
+        pu = self.mapToGlobal(QPoint(x, 0))
+        hu = menu.view.heightForAnimation(pu, MenuAnimationType.PULL_UP)
+
+        if hd >= hu:
+            menu.view.adjustSize(pd, MenuAnimationType.DROP_DOWN)
+            menu.exec(pd, aniType=MenuAnimationType.DROP_DOWN)
+        else:
+            menu.view.adjustSize(pu, MenuAnimationType.PULL_UP)
+            menu.exec(pu, aniType=MenuAnimationType.PULL_UP)
 
 
 class LibreOfficeBatchInterface(QWidget):
@@ -83,7 +205,7 @@ class LibreOfficeBatchInterface(QWidget):
         # 输出格式选择行
         self.format_layout = QHBoxLayout()
         self.format_label = BodyLabel("输出格式:", self)
-        self.format_combo = ComboBox(self)
+        self.format_combo = _FormatComboBox(self)
         self._populate_format_combo()
         self.format_combo.setCurrentIndex(0)  # 默认 PDF
         bind_label(self.format_label, self.format_combo, description="选择 LibreOffice 批量转换的目标格式")
@@ -152,26 +274,25 @@ class LibreOfficeBatchInterface(QWidget):
         self.check_lo_status()
     
     def _populate_format_combo(self):
-        """填充格式下拉框"""
-        for group_name, formats in self.FORMAT_GROUPS.items():
-            # 添加分组标题（使用分隔符）
+        """填充格式下拉框（分组间插入不可选中分隔符，扩展名存入 userData）"""
+        for _group_name, formats in self.FORMAT_GROUPS.items():
             if self.format_combo.count() > 0:
-                self.format_combo.addItem("─" * 30)  # 分隔线
-            
+                self.format_combo.addSeparator()
+
             for display_name, ext in formats:
-                self.format_combo.addItem(display_name)
+                self.format_combo.addItem(display_name, userData=ext)
     
     def _get_selected_format(self) -> str:
         """获取选中的输出格式扩展名"""
-        text = self.format_combo.currentText()
-        
-        # 从所有格式中查找匹配的扩展名
-        for group_name, formats in self.FORMAT_GROUPS.items():
-            for display_name, ext in formats:
-                if display_name == text:
-                    return ext
-        
-        # 默认返回 pdf
+        ext = self.format_combo.currentData()
+        if isinstance(ext, str) and ext:
+            return ext
+
+        for i in range(self.format_combo.count()):
+            item_ext = self.format_combo.itemData(i)
+            if isinstance(item_ext, str) and item_ext:
+                return item_ext
+
         return 'pdf'
     
     @property

@@ -900,3 +900,207 @@ def test_color_settings_and_ppt_image_status_announcements(qtbot, monkeypatch, t
     ppt_page.on_finished(1, 0)
     assert any("成功处理 1 个文件" in msg and not assertive for _, msg, assertive in recorded)
     loader_mod.ConfigLoader.clear_cache()
+
+
+# ---------------------------------------------------------------------------
+# 5. 七视图局部无障碍修复回归测试（WCAG 2.2 SC 2.1.1 / 1.3.1 / 4.1.2）
+# ---------------------------------------------------------------------------
+
+
+def test_watermark_remove_keyboard_selection_and_dedup_preview(qtbot, monkeypatch, tmp_path):
+    """WatermarkRemoveInterface 应支持方向键与回车更新预览，做好 None 防护且避免重复加载。"""
+    from ui.interfaces.image.watermark_remove_interface import WatermarkRemoveInterface
+
+    page = WatermarkRemoveInterface()
+    qtbot.addWidget(page)
+    page.show()
+
+    previewed_paths = []
+    orig_update_preview = page.update_preview
+
+    def _spy_update_preview(path):
+        previewed_paths.append(path)
+        page._last_preview_path = path
+        page._preview_request_id += 1
+
+    monkeypatch.setattr(page, "update_preview", _spy_update_preview)
+    assert orig_update_preview is not None
+
+    img1 = str(tmp_path / "a.png")
+    img2 = str(tmp_path / "b.png")
+    page.on_files_dropped([img1, img2])
+    assert previewed_paths == [img1]
+
+    # 方向键下移 -> currentItemChanged 触发新预览
+    page.list_widget.setFocus()
+    QApplication.processEvents()
+    qtbot.keyClick(page.list_widget, Qt.Key.Key_Down)
+    QApplication.processEvents()
+    assert page.list_widget.currentRow() == 1
+    assert previewed_paths == [img1, img2]
+
+    # 对同一项触发鼠标点击信号 -> 不应重复加载
+    page.list_widget.itemClicked.emit(page.list_widget.item(1))
+    assert previewed_paths == [img1, img2]
+
+    # None 项防御检查
+    page.on_current_item_changed(None, None)
+    page.on_item_clicked(None)
+    page.on_item_activated(None)
+    assert previewed_paths == [img1, img2]
+
+    # clear_files 重置记录后，通过 itemActivated（回车）重新触发预览
+    page.clear_files()
+    assert page._last_preview_path is None
+    page.list_widget.add_files([img1, img2])
+    page.list_widget.itemActivated.emit(page.list_widget.item(1))
+    assert previewed_paths == [img1, img2, img2]
+
+
+def test_libreoffice_batch_format_combo_non_selectable_separators_and_userdata(qtbot, monkeypatch):
+    """LibreOfficeBatchInterface 格式下拉框分隔符不可选中、键盘与滚轮跳过分隔符，且通过 userData 返回格式。"""
+    from PyQt6.QtCore import QPoint, QPointF
+    from PyQt6.QtGui import QWheelEvent
+    import ui.interfaces.office.libreoffice_batch_interface as lo_mod
+
+    class _StubTool:
+        name = "libreoffice"
+
+        def refresh_status_async(self, cb):
+            return None
+
+    fake_mgr = SimpleNamespace(get_tool=lambda name: _StubTool() if name == "libreoffice" else None)
+    monkeypatch.setattr(lo_mod, "AppContainer", lambda: SimpleNamespace(external_tool_manager=fake_mgr))
+
+    page = lo_mod.LibreOfficeBatchInterface()
+    qtbot.addWidget(page)
+    page.show()
+    combo = page.format_combo
+
+    # 确认不再包含短横线分隔项，且所有有效项均有 userData
+    separator_indices = []
+    for i in range(combo.count()):
+        assert "─" not in combo.itemText(i)
+        if combo.isSeparator(i):
+            separator_indices.append(i)
+            assert not combo.items[i].isEnabled
+            assert combo.itemData(i) is None
+        else:
+            assert combo.items[i].isEnabled
+            assert isinstance(combo.itemData(i), str) and combo.itemData(i)
+
+    assert len(separator_indices) == len(page.FORMAT_GROUPS) - 1
+    first_sep = separator_indices[0]
+
+    # 直接 setCurrentIndex 到分隔符应被拒绝
+    combo.setCurrentIndex(first_sep - 1)
+    assert page._get_selected_format() == "txt"
+    combo.setCurrentIndex(first_sep)
+    assert combo.currentIndex() == first_sep - 1
+    assert page._get_selected_format() == "txt"
+
+    # 键盘向下键跳过分隔符，落到下一组首项 xlsx
+    combo.setFocus()
+    QApplication.processEvents()
+    qtbot.keyClick(combo, Qt.Key.Key_Down)
+    assert combo.currentIndex() == first_sep + 1
+    assert page._get_selected_format() == "xlsx"
+
+    # 键盘向上键跳过分隔符，回到上一组末项 txt
+    qtbot.keyClick(combo, Qt.Key.Key_Up)
+    assert combo.currentIndex() == first_sep - 1
+    assert page._get_selected_format() == "txt"
+
+    # 滚轮向下滚动跳过分隔符，落到 xlsx
+    wheel_down = QWheelEvent(
+        QPointF(10, 10),
+        QPointF(10, 10),
+        QPoint(0, 0),
+        QPoint(0, -120),
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+    QApplication.sendEvent(combo, wheel_down)
+    assert combo.currentIndex() == first_sep + 1
+    assert page._get_selected_format() == "xlsx"
+
+    # 下拉菜单中的分隔符应为不可选中的 NoItemFlags 项
+    combo._showComboMenu()
+    try:
+        assert combo.dropMenu is not None
+        menu_items = [combo.dropMenu.view.item(i) for i in range(combo.dropMenu.view.count())]
+        sep_menu_items = [it for it in menu_items if it.data(Qt.ItemDataRole.DecorationRole) == "seperator"]
+        assert len(sep_menu_items) == len(separator_indices)
+        for it in sep_menu_items:
+            assert it.flags() == Qt.ItemFlag.NoItemFlags
+    finally:
+        combo._closeComboMenu()
+        QApplication.processEvents()
+
+
+def test_pdf_split_and_code_extract_browse_buttons_have_distinct_accessible_names(qapp):
+    """PDFSplitInterface 与 CodeExtractInterface 的多个“浏览”按钮应具备区分性的 accessibleName。"""
+    from ui.interfaces.pdf.pdf_split_interface import PDFSplitInterface
+    from ui.interfaces.text.code_extract_interface import CodeExtractInterface
+
+    pdf_split = PDFSplitInterface()
+    code_ext = CodeExtractInterface()
+    try:
+        assert pdf_split.file_btn.accessibleName()
+        assert pdf_split.out_btn.accessibleName()
+        assert pdf_split.file_btn.accessibleName() != pdf_split.out_btn.accessibleName()
+        assert pdf_split.file_btn.accessibleName() != "浏览"
+        assert pdf_split.out_btn.accessibleName() != "浏览"
+
+        assert code_ext.dir_btn.accessibleName()
+        assert code_ext.out_btn.accessibleName()
+        assert code_ext.dir_btn.accessibleName() != code_ext.out_btn.accessibleName()
+        assert code_ext.dir_btn.accessibleName() != "浏览"
+        assert code_ext.out_btn.accessibleName() != "浏览"
+    finally:
+        pdf_split.deleteLater()
+        code_ext.deleteLater()
+        QApplication.processEvents()
+
+
+@pytest.mark.parametrize(
+    "iface_path,cls_name,other_widget_attr",
+    [
+        ("ui.interfaces.image.image_convert_interface", "ImageConvertInterface", "format_combo"),
+        ("ui.interfaces.image.image_vector_interface", "ImageVectorInterface", "mode_combo"),
+    ],
+)
+def test_image_interfaces_scope_delete_shortcut_to_list_widget(qtbot, iface_path, cls_name, other_widget_attr):
+    """ImageConvertInterface 与 ImageVectorInterface 的 Delete 快捷键仅应作用于 list_widget 及其子控件。"""
+    import importlib
+
+    mod = importlib.import_module(iface_path)
+    page = getattr(mod, cls_name)()
+    qtbot.addWidget(page)
+    page.show()
+
+    assert page.del_action.shortcutContext() == Qt.ShortcutContext.WidgetWithChildrenShortcut
+    assert page.del_action in page.list_widget.actions()
+    assert page.del_action not in page.actions()
+
+    page.on_files_dropped(["/tmp/first.png", "/tmp/second.png"])
+    page.list_widget.setCurrentRow(0)
+    page.list_widget.item(0).setSelected(True)
+
+    # 焦点在列表外的其他控件上时，按 Delete 不得删除列表项
+    other_widget = getattr(page, other_widget_attr)
+    other_widget.setFocus()
+    QApplication.processEvents()
+    qtbot.keyClick(other_widget, Qt.Key.Key_Delete)
+    QApplication.processEvents()
+    assert page.list_widget.count() == 2
+
+    # 焦点回到 list_widget 时，按 Delete 正常移除选中项
+    page.list_widget.setFocus()
+    QApplication.processEvents()
+    qtbot.keyClick(page.list_widget, Qt.Key.Key_Delete)
+    QApplication.processEvents()
+    assert page.list_widget.count() == 1
+
