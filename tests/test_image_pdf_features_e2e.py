@@ -6,6 +6,7 @@
 本机实测：pypdf / PIL / PyMuPDF 全可用；Ghostscript 未装
 → use_ghostscript=True 应静默回退 PyMuPDF 而非报错。
 """
+import io
 import re
 
 import pytest
@@ -370,12 +371,36 @@ def _extract_first_xobject_image(page):
     return image_ref.get_object()
 
 
+def _make_jpeg_segment(marker: int, payload: bytes) -> bytes:
+    seg_len = len(payload) + 2
+    return bytes((0xFF, marker, (seg_len >> 8) & 0xFF, seg_len & 0xFF)) + payload
+
+
+def _inject_jpeg_segments_after_soi(jpeg_bytes: bytes, *segments: bytes) -> bytes:
+    assert jpeg_bytes[:2] == b"\xff\xd8"
+    return jpeg_bytes[:2] + b"".join(segments) + jpeg_bytes[2:]
+
+
+def _replace_sof0_and_sos_component_ids(jpeg_bytes: bytes, component_ids: tuple[int, int, int]) -> bytes:
+    mut = bytearray(jpeg_bytes)
+    sof0_idx = jpeg_bytes.find(b"\xff\xc0")
+    sos_idx = jpeg_bytes.find(b"\xff\xda")
+    assert sof0_idx != -1 and sos_idx != -1
+    mut[sof0_idx + 10] = component_ids[0]
+    mut[sof0_idx + 13] = component_ids[1]
+    mut[sof0_idx + 16] = component_ids[2]
+    mut[sos_idx + 5] = component_ids[0]
+    mut[sos_idx + 7] = component_ids[1]
+    mut[sos_idx + 9] = component_ids[2]
+    return bytes(mut)
+
+
 @pytest.mark.parametrize("merge", [True, False])
 @pytest.mark.parametrize("orientation", [None, 1])
 def test_image_to_pdf_baseline_rgb_jpeg_passthrough_skips_decode_and_reencode(
     tmp_path, monkeypatch, merge, orientation
 ):
-    """回归测试：基线 RGB JPEG（无 EXIF 或方向=1）在合并/单图模式下零解码直通，精确嵌入原始字节。"""
+    """回归测试：基线 RGB JPEG（无 EXIF 或方向=1）在合并/单图模式下零解码直通，纯净图字节一致、含 EXIF 图剥离元数据。"""
     src = tmp_path / f"photo_ori_{orientation}.jpg"
     img = Image.new("RGB", (180, 120), (35, 110, 210))
     for x in range(0, 180, 10):
@@ -385,6 +410,7 @@ def test_image_to_pdf_baseline_rgb_jpeg_passthrough_skips_decode_and_reencode(
     if orientation is not None:
         exif = img.getexif()
         exif[274] = orientation
+        exif[271] = "CameraMakeSecret"
         save_kwargs["exif"] = exif
     img.save(src, **save_kwargs)
     raw_jpeg_bytes = src.read_bytes()
@@ -421,16 +447,141 @@ def test_image_to_pdf_baseline_rgb_jpeg_passthrough_skips_decode_and_reencode(
     assert xobj["/Filter"] == "/DCTDecode"
     assert xobj["/ColorSpace"] == "/DeviceRGB"
     assert int(xobj["/BitsPerComponent"]) == 8
-    assert xobj.get_data() == raw_jpeg_bytes, "直通嵌入的 DCTDecode 流必须与输入 JPEG 字节完全一致"
+    embedded_bytes = xobj.get_data()
+    if orientation is None:
+        assert embedded_bytes == raw_jpeg_bytes, "不含元数据段的纯净基线 RGB JPEG 嵌入字节必须与输入一致"
+    else:
+        assert len(embedded_bytes) < len(raw_jpeg_bytes), "含 EXIF 的基线 RGB JPEG 直通后应剥离元数据段"
+        assert b"Exif\x00\x00" not in embedded_bytes
+        assert b"CameraMakeSecret" not in embedded_bytes
+        with Image.open(io.BytesIO(embedded_bytes)) as decoded:
+            decoded.load()
+            assert decoded.format == "JPEG"
+            assert decoded.mode == "RGB"
+            assert decoded.size == (180, 120)
+            assert len(decoded.getexif()) == 0
+
+
+@pytest.mark.parametrize("merge", [True, False])
+def test_image_to_pdf_passthrough_strips_exif_gps_xmp_app2_com_without_decode(
+    tmp_path, monkeypatch, merge
+):
+    """回归测试：含 EXIF/GPS/XMP/APP2/COM 元数据段的基线 RGB JPEG 走零解码直通，且嵌入流已剥离元数据并可正常解码。"""
+    base_path = tmp_path / "base.jpg"
+    img = Image.new("RGB", (96, 64), (50, 140, 220))
+    exif = img.getexif()
+    exif[274] = 1
+    exif[271] = "SecretCameraMake"
+    exif[34853] = {1: "N", 3: "W"}  # GPSInfo IFD
+    img.save(base_path, format="JPEG", quality=92, exif=exif)
+
+    xmp_seg = _make_jpeg_segment(
+        0xE1, b"http://ns.adobe.com/xap/1.0/\x00<x:xmpmeta>SecretXmpGpsPayload</x:xmpmeta>"
+    )
+    app2_seg = _make_jpeg_segment(0xE2, b"ICC_PROFILE\x00\x01\x01SecretIccProfilePayload")
+    com_seg = _make_jpeg_segment(0xFE, b"SecretCommentMetadata")
+    rich_bytes = _inject_jpeg_segments_after_soi(base_path.read_bytes(), xmp_seg, app2_seg, com_seg)
+
+    src = tmp_path / "rich_metadata.jpg"
+    src.write_bytes(rich_bytes)
+
+    def forbid_load(self):
+        raise AssertionError("含元数据基线 RGB JPEG 直通路径不应调用 Image.Image.load()")
+
+    def forbid_save(self, *args, **kwargs):
+        raise AssertionError("含元数据基线 RGB JPEG 直通路径不应调用 Image.Image.save()")
+
+    out_target = tmp_path / "merged_stripped.pdf" if merge else tmp_path / "single_stripped"
+    events = []
+    with monkeypatch.context() as mp:
+        mp.setattr(Image.Image, "load", forbid_load)
+        mp.setattr(Image.Image, "save", forbid_save)
+        ImageToPdfConverter().convert(
+            [str(src)],
+            str(out_target),
+            merge=merge,
+            on_finished=lambda ok, msg: events.append((ok, msg)),
+        )
+
+    assert events and events[0][0] is True, f"含元数据直通转换失败：{events}"
+    pdf_path = out_target if merge else out_target / f"{src.stem}.pdf"
+    xobj = _extract_first_xobject_image(PdfReader(str(pdf_path)).pages[0])
+    embedded_bytes = xobj.get_data()
+
+    assert len(embedded_bytes) < len(rich_bytes)
+    for forbidden in (
+        b"Exif\x00\x00",
+        b"SecretCameraMake",
+        b"SecretXmpGpsPayload",
+        b"SecretIccProfilePayload",
+        b"SecretCommentMetadata",
+    ):
+        assert forbidden not in embedded_bytes, f"元数据未被剥离：{forbidden!r}"
+
+    with Image.open(io.BytesIO(embedded_bytes)) as decoded:
+        decoded.load()
+        assert decoded.format == "JPEG"
+        assert decoded.mode == "RGB"
+        assert decoded.size == (96, 64)
+        assert len(decoded.getexif()) == 0
+        assert "xmp" not in decoded.info
+        assert "comment" not in decoded.info
+        assert "icc_profile" not in decoded.info
+        px = decoded.getpixel((10, 10))
+        assert all(abs(a - b) <= 10 for a, b in zip(px, (50, 140, 220))), f"解码像素异常：{px}"
+
+
+@pytest.mark.parametrize("merge", [True, False])
+def test_image_to_pdf_adobe_app14_transform_1_allows_passthrough(tmp_path, monkeypatch, merge):
+    """回归测试：带合法 Adobe APP14（transform=1, YCbCr）的基线 RGB JPEG 允许零解码直通。"""
+    base_buf = io.BytesIO()
+    Image.new("RGB", (64, 48), (180, 90, 40)).save(base_buf, format="JPEG", quality=90)
+    app14_ycbcr = _make_jpeg_segment(0xEE, b"Adobe\x00\x64\x00\x00\x00\x00\x01")
+    src_bytes = _inject_jpeg_segments_after_soi(base_buf.getvalue(), app14_ycbcr)
+
+    src = tmp_path / "adobe_ycbcr.jpg"
+    src.write_bytes(src_bytes)
+
+    def forbid_load(self):
+        raise AssertionError("Adobe APP14 transform=1 直通路径不应调用 Image.Image.load()")
+
+    def forbid_save(self, *args, **kwargs):
+        raise AssertionError("Adobe APP14 transform=1 直通路径不应调用 Image.Image.save()")
+
+    out_target = tmp_path / "adobe_ycbcr.pdf" if merge else tmp_path / "single_adobe_ycbcr"
+    events = []
+    with monkeypatch.context() as mp:
+        mp.setattr(Image.Image, "load", forbid_load)
+        mp.setattr(Image.Image, "save", forbid_save)
+        ImageToPdfConverter().convert(
+            [str(src)],
+            str(out_target),
+            merge=merge,
+            on_finished=lambda ok, msg: events.append((ok, msg)),
+        )
+
+    assert events and events[0][0] is True, f"Adobe APP14 transform=1 转换失败：{events}"
+    pdf_path = out_target if merge else out_target / f"{src.stem}.pdf"
+    xobj = _extract_first_xobject_image(PdfReader(str(pdf_path)).pages[0])
+    assert xobj.get_data() == src_bytes
 
 
 @pytest.mark.parametrize("merge", [True, False])
 @pytest.mark.parametrize(
     "case_name",
-    ["progressive_jpg", "grayscale_jpg", "cmyk_jpg", "exif_rotated_jpg", "rgba_png", "webp"],
+    [
+        "progressive_jpg",
+        "grayscale_jpg",
+        "cmyk_jpg",
+        "exif_rotated_jpg",
+        "adobe_app14_rgb_jpg",
+        "non_standard_sof0_rgb_ids_jpg",
+        "rgba_png",
+        "webp",
+    ],
 )
 def test_image_to_pdf_ineligible_inputs_fallback_safely(tmp_path, merge, case_name):
-    """回归测试：渐进式/灰度/CMYK/EXIF旋转 JPEG 及 PNG/WebP 均安全回退编码，不触发直通。"""
+    """回归测试：渐进式/灰度/CMYK/EXIF旋转/Adobe RGB/非标准分量ID JPEG 及 PNG/WebP 均安全回退编码，不触发直通。"""
     if case_name == "progressive_jpg":
         src = tmp_path / "progressive.jpg"
         Image.new("RGB", (64, 48), (180, 40, 60)).save(src, format="JPEG", quality=90, progressive=True)
@@ -446,6 +597,17 @@ def test_image_to_pdf_ineligible_inputs_fallback_safely(tmp_path, merge, case_na
         exif = img.getexif()
         exif[274] = 6
         img.save(src, format="JPEG", quality=95, exif=exif)
+    elif case_name == "adobe_app14_rgb_jpg":
+        src = tmp_path / "adobe_rgb.jpg"
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 48), (200, 40, 20)).save(buf, format="JPEG", quality=90)
+        app14_rgb = _make_jpeg_segment(0xEE, b"Adobe\x00\x64\x00\x00\x00\x00\x00")
+        src.write_bytes(_inject_jpeg_segments_after_soi(buf.getvalue(), app14_rgb))
+    elif case_name == "non_standard_sof0_rgb_ids_jpg":
+        src = tmp_path / "sof0_rgb_ids.jpg"
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 48), (200, 40, 20)).save(buf, format="JPEG", quality=90)
+        src.write_bytes(_replace_sof0_and_sos_component_ids(buf.getvalue(), (0x52, 0x47, 0x42)))
     elif case_name == "rgba_png":
         src = tmp_path / "alpha.png"
         _make_transparent_png(src, "RGBA")
@@ -542,6 +704,35 @@ def test_baseline_rgb_jpeg_bytes_validator_rejects_malformed_and_unsupported_str
     assert validate(b"\xff\xd8\xff\xe0\x00\x20\xff\xd9") is False
     # Valid SOI + EOI without SOF0/SOS
     assert validate(b"\xff\xd8\xff\xd9") is False
+
+    # Non-standard SOF0 component IDs (e.g. 'R','G','B' or 0,1,2) must be rejected
+    rgb_id_bytes = _replace_sof0_and_sos_component_ids(valid_bytes, (0x52, 0x47, 0x42))
+    assert validate(rgb_id_bytes, expected_size=(32, 24)) is False
+    zero_based_id_bytes = _replace_sof0_and_sos_component_ids(valid_bytes, (0, 1, 2))
+    assert validate(zero_based_id_bytes, expected_size=(32, 24)) is False
+
+    # Adobe APP14 transform validation: only transform=1 (YCbCr) is accepted
+    app14_t1 = _make_jpeg_segment(0xEE, b"Adobe\x00\x64\x00\x00\x00\x00\x01")
+    app14_t0 = _make_jpeg_segment(0xEE, b"Adobe\x00\x64\x00\x00\x00\x00\x00")
+    app14_t2 = _make_jpeg_segment(0xEE, b"Adobe\x00\x64\x00\x00\x00\x00\x02")
+    app14_short = _make_jpeg_segment(0xEE, b"Adobe\x00\x64")
+    assert validate(_inject_jpeg_segments_after_soi(valid_bytes, app14_t1), expected_size=(32, 24)) is True
+    assert validate(_inject_jpeg_segments_after_soi(valid_bytes, app14_t0), expected_size=(32, 24)) is False
+    assert validate(_inject_jpeg_segments_after_soi(valid_bytes, app14_t2), expected_size=(32, 24)) is False
+    assert validate(_inject_jpeg_segments_after_soi(valid_bytes, app14_short), expected_size=(32, 24)) is False
+
+    # Sanitizer strips APP1 (EXIF/XMP), APP2, COM while keeping pure bytes identical
+    sanitize = ImageToPdfConverter._sanitize_baseline_rgb_jpeg_bytes
+    assert sanitize(valid_bytes, expected_size=(32, 24)) == valid_bytes
+    with_meta = _inject_jpeg_segments_after_soi(
+        valid_bytes,
+        _make_jpeg_segment(0xE1, b"Exif\x00\x00fake-exif"),
+        _make_jpeg_segment(0xE1, b"http://ns.adobe.com/xap/1.0/\x00fake-xmp"),
+        _make_jpeg_segment(0xE2, b"ICC_PROFILE\x00\x01\x01fake-icc"),
+        _make_jpeg_segment(0xFE, b"fake-comment"),
+    )
+    cleaned = sanitize(with_meta, expected_size=(32, 24))
+    assert cleaned == valid_bytes
 
 
 # ---------- 12. ColorExtractor：纯色图取主色（内存分析，无产出文件） ----------

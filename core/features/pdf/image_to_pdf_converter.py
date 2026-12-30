@@ -9,6 +9,7 @@ from core.utils.atomic_output import atomic_output
 
 class ImageToPdfConverter:
     _EXIF_ORIENTATION_TAG = 274
+    _STANDARD_YCBCR_COMPONENT_IDS = (1, 2, 3)
     _UNSUPPORTED_JPEG_MARKERS = frozenset(
         {
             0xC1,
@@ -82,6 +83,9 @@ class ImageToPdfConverter:
             return False
         if img.info.get("progressive") or img.info.get("progression"):
             return False
+        adobe_transform = img.info.get("adobe_transform")
+        if adobe_transform is not None and adobe_transform != 1:
+            return False
         try:
             orientation = img.getexif().get(cls._EXIF_ORIENTATION_TAG)
         except Exception:
@@ -89,71 +93,113 @@ class ImageToPdfConverter:
         return orientation in (None, 1)
 
     @classmethod
-    def _is_valid_baseline_rgb_jpeg_bytes(cls, data: bytes, expected_size=None) -> bool:
-        """严格校验原始字节流是否为合法且完整的基线 8-bit 3 通道 JPEG。"""
+    def _sanitize_baseline_rgb_jpeg_bytes(cls, data: bytes, expected_size=None):
+        """严格校验基线 8-bit 3 通道 YCbCr JPEG，并在零解码前提下剥离非必要元数据段。
+
+        校验通过时返回剥离 EXIF/XMP/APP2/COM 等元数据段后的纯净 JPEG 字节流
+        （若原流不含可剥离元数据段则直接返回原始 bytes）；校验失败返回 None。
+        """
         length = len(data)
         if length < 4 or data[:2] != b"\xff\xd8" or data[-2:] != b"\xff\xd9":
-            return False
+            return None
 
         pos = 2
         has_sof0 = False
         has_sos = False
+        stripped = False
+        kept_spans = [(0, 2)]
 
         while pos < length:
+            seg_start = pos
             if data[pos] != 0xFF:
-                return False
+                return None
             while pos < length and data[pos] == 0xFF:
                 pos += 1
             if pos >= length:
-                return False
+                return None
 
             marker = data[pos]
             pos += 1
 
             if marker == 0xD9:
-                return has_sof0 and has_sos and pos == length
+                if not (has_sof0 and has_sos and pos == length):
+                    return None
+                kept_spans.append((seg_start, pos))
+                if not stripped:
+                    return data
+                return b"".join(data[start:end] for start, end in kept_spans)
             if marker == 0x01:
+                kept_spans.append((seg_start, pos))
                 continue
             if marker == 0x00 or marker == 0xD8 or 0xD0 <= marker <= 0xD7:
-                return False
+                return None
 
             if pos + 2 > length:
-                return False
+                return None
             seg_len = (data[pos] << 8) | data[pos + 1]
             if seg_len < 2 or pos + seg_len > length:
-                return False
+                return None
+            seg_end = pos + seg_len
 
             if marker == 0xC0:
                 if has_sof0 or seg_len != 17:
-                    return False
+                    return None
                 precision = data[pos + 2]
                 height = (data[pos + 3] << 8) | data[pos + 4]
                 width = (data[pos + 5] << 8) | data[pos + 6]
                 num_components = data[pos + 7]
                 if precision != 8 or num_components != 3 or width <= 0 or height <= 0:
-                    return False
+                    return None
                 if expected_size is not None and (width, height) != expected_size:
-                    return False
+                    return None
+                component_ids = (data[pos + 8], data[pos + 11], data[pos + 14])
+                if component_ids != cls._STANDARD_YCBCR_COMPONENT_IDS:
+                    return None
                 has_sof0 = True
-                pos += seg_len
+                kept_spans.append((seg_start, seg_end))
+                pos = seg_end
                 continue
 
             if marker in cls._UNSUPPORTED_JPEG_MARKERS:
-                return False
+                return None
+
+            if marker == 0xEE:
+                payload = data[pos + 2 : seg_end]
+                if payload.startswith(b"Adobe"):
+                    if len(payload) < 12 or payload[11] != 1:
+                        return None
+                    kept_spans.append((seg_start, seg_end))
+                else:
+                    stripped = True
+                pos = seg_end
+                continue
+
+            if marker == 0xE0:
+                if data[pos + 2 : pos + 7] == b"JFXX\x00":
+                    stripped = True
+                else:
+                    kept_spans.append((seg_start, seg_end))
+                pos = seg_end
+                continue
+
+            if marker == 0xFE or (0xE1 <= marker <= 0xEF):
+                stripped = True
+                pos = seg_end
+                continue
 
             if marker == 0xDA:
                 if not has_sof0 or seg_len < 8:
-                    return False
+                    return None
                 num_scan_components = data[pos + 2]
                 if num_scan_components < 1 or seg_len != 6 + 2 * num_scan_components:
-                    return False
+                    return None
                 has_sos = True
-                pos += seg_len
+                pos = seg_end
 
                 while True:
                     ff_pos = data.find(b"\xff", pos)
                     if ff_pos == -1 or ff_pos + 1 >= length:
-                        return False
+                        return None
                     next_pos = ff_pos + 1
                     next_byte = data[next_pos]
                     if next_byte == 0x00 or 0xD0 <= next_byte <= 0xD7:
@@ -163,22 +209,29 @@ class ImageToPdfConverter:
                         while next_pos < length and data[next_pos] == 0xFF:
                             next_pos += 1
                         if next_pos >= length:
-                            return False
+                            return None
                         next_byte = data[next_pos]
                         if next_byte == 0x00:
-                            return False
+                            return None
                         if 0xD0 <= next_byte <= 0xD7:
                             pos = next_pos + 1
                             continue
-                        pos = next_pos - 1
+                        pos = ff_pos
                         break
                     pos = ff_pos
                     break
+                kept_spans.append((seg_start, pos))
                 continue
 
-            pos += seg_len
+            kept_spans.append((seg_start, seg_end))
+            pos = seg_end
 
-        return False
+        return None
+
+    @classmethod
+    def _is_valid_baseline_rgb_jpeg_bytes(cls, data: bytes, expected_size=None) -> bool:
+        """严格校验原始字节流是否为合法且完整的基线 8-bit 3 通道 YCbCr JPEG。"""
+        return cls._sanitize_baseline_rgb_jpeg_bytes(data, expected_size=expected_size) is not None
 
     def _read_image_jpeg_payload(self, path):
         with Image.open(path) as img:
@@ -186,8 +239,11 @@ class ImageToPdfConverter:
                 width, height = img.size
                 with open(path, "rb") as raw_file:
                     raw_bytes = raw_file.read()
-                if self._is_valid_baseline_rgb_jpeg_bytes(raw_bytes, expected_size=(width, height)):
-                    return raw_bytes, width, height
+                sanitized_bytes = self._sanitize_baseline_rgb_jpeg_bytes(
+                    raw_bytes, expected_size=(width, height)
+                )
+                if sanitized_bytes is not None:
+                    return sanitized_bytes, width, height
 
             converted_img = self._prepare_rgb_image(img, copy_rgb=False)
             try:
