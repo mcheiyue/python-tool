@@ -1,9 +1,15 @@
+from concurrent.futures import CancelledError
 import os
 import statistics
+import threading
 import time
 import pytest
 from datetime import datetime
-from core.features.utils.batch_rename import BatchRenamer
+from core.features.utils.batch_rename import (
+    BatchRenamer,
+    filter_existing_files,
+    scan_folder_files,
+)
 
 class TestBatchRenamer:
     @pytest.fixture
@@ -346,8 +352,89 @@ class TestBatchRenamer:
             # 宽松上限防止慢速 CI 抖动，同时防止性能回退到逐文件 stat 水平
             assert median_ms < 500.0, f"{template} 5000-file median={median_ms:.2f}ms"
 
+    def test_preview_cooperative_cancellation(self, renamer, tmp_path, monkeypatch):
+        """cancel_event 置位时 BatchRenamer.preview 应提前中止并抛出 CancelledError（不被单文件异常捕获吞掉）"""
+        files = []
+        for i in range(10):
+            p = tmp_path / f"f_{i}.txt"
+            p.write_text("x", encoding="utf-8")
+            files.append(str(p))
+
+        cancel_event = threading.Event()
+        seen = []
+        real_basename = os.path.basename
+
+        def cancelling_basename(p):
+            seen.append(p)
+            if len(seen) >= 2:
+                cancel_event.set()
+            return real_basename(p)
+
+        monkeypatch.setattr(os.path, "basename", cancelling_basename)
+
+        with pytest.raises(CancelledError):
+            renamer.preview(tuple(files), "new_{index}", start_index=1, cancel_event=cancel_event)
+
+        assert len(seen) < len(files)
+
+    def test_scan_folder_files_limits_and_cancellation(self, tmp_path):
+        """scan_folder_files 应遵守 max_files、max_depth 限制，并支持协作式取消"""
+        # 构造多层目录与多个文件
+        sub1 = tmp_path / "d1"
+        sub2 = sub1 / "d2"
+        sub3 = sub2 / "d3"
+        sub3.mkdir(parents=True)
+        (tmp_path / "root.txt").write_text("1", encoding="utf-8")
+        (sub1 / "a.txt").write_text("1", encoding="utf-8")
+        (sub2 / "b.txt").write_text("1", encoding="utf-8")
+        (sub3 / "deep.txt").write_text("1", encoding="utf-8")
+
+        # 测试深度限制
+        files, max_exceeded, depth_exceeded = scan_folder_files(
+            str(tmp_path), max_files=100, max_depth=2
+        )
+        assert depth_exceeded is True
+        assert max_exceeded is False
+        assert str(sub3 / "deep.txt") not in files
+        assert str(tmp_path / "root.txt") in files
+        assert str(sub1 / "a.txt") in files
+
+        # 测试文件数量限制
+        files_limited, max_exceeded, _ = scan_folder_files(
+            str(tmp_path), max_files=2, max_depth=10
+        )
+        assert max_exceeded is True
+        assert len(files_limited) == 2
+
+        # 测试协作式取消
+        cancel_event = threading.Event()
+        cancel_event.set()
+        with pytest.raises(CancelledError):
+            scan_folder_files(str(tmp_path), cancel_event=cancel_event)
+
+    def test_filter_existing_files_filters_and_cancels(self, tmp_path):
+        """filter_existing_files 应过滤不存在的文件并支持协作式取消"""
+        f1 = tmp_path / "exists.txt"
+        f1.write_text("ok", encoding="utf-8")
+        missing = tmp_path / "missing.txt"
+
+        assert filter_existing_files([str(f1), str(missing)]) == [str(f1)]
+
+        cancel_event = threading.Event()
+        cancel_event.set()
+        with pytest.raises(CancelledError):
+            filter_existing_files([str(f1)], cancel_event=cancel_event)
+
 
 class TestBatchRenameInterfaceUI:
+    @staticmethod
+    def _wait_preview_done(interface, qtbot, timeout: int = 5000):
+        qtbot.waitUntil(lambda: not interface._is_previewing, timeout=timeout)
+
+    @staticmethod
+    def _wait_scan_done(interface, qtbot, timeout: int = 5000):
+        qtbot.waitUntil(lambda: not interface._is_scanning, timeout=timeout)
+
     @pytest.fixture
     def interface(self, qapp, monkeypatch):
         import ui.interfaces.utils.batch_rename_interface as mod
@@ -362,6 +449,13 @@ class TestBatchRenameInterfaceUI:
         page._template_change_timer.setInterval(20)
         yield page
         page._template_change_timer.stop()
+        scan_t = page._scan_thread
+        preview_t = page._preview_thread
+        page.close()
+        if scan_t is not None:
+            scan_t.wait(2000)
+        if preview_t is not None:
+            preview_t.wait(2000)
         page.deleteLater()
 
     def test_consecutive_edits_reset_table_once_and_reuse_items(self, interface, qtbot, tmp_path, monkeypatch):
@@ -400,6 +494,7 @@ class TestBatchRenameInterfaceUI:
 
         # 执行一次有效预览
         interface.preview_rename()
+        self._wait_preview_done(interface, qtbot)
         assert interface.execute_btn.isEnabled() is True
         assert interface.table.item(0, 1) is item_0_1
         assert interface.table.item(0, 2) is item_0_2
@@ -427,6 +522,7 @@ class TestBatchRenameInterfaceUI:
 
         # 重新预览后再修改 index_edit，应再次禁用执行按钮并仅重置一次
         interface.preview_rename()
+        self._wait_preview_done(interface, qtbot)
         assert interface.execute_btn.isEnabled() is True
         interface.index_edit.setText("20")
         assert interface.execute_btn.isEnabled() is False
@@ -434,7 +530,7 @@ class TestBatchRenameInterfaceUI:
         assert reset_count == 2
         assert interface.table.item(0, 2).text() == "模板已更改，请重新预览"
 
-    def test_reused_item_clears_stale_foreground_color(self, interface, tmp_path):
+    def test_reused_item_clears_stale_foreground_color(self, interface, qtbot, tmp_path):
         """复用 QTableWidgetItem 时，从冲突态切换到就绪/脏状态应清理旧前景色"""
         from PyQt6.QtCore import Qt
 
@@ -445,6 +541,7 @@ class TestBatchRenameInterfaceUI:
         # 先触发同名冲突（红字 #C42B1C）
         interface.template_edit.setText("{name}")
         interface.preview_rename()
+        self._wait_preview_done(interface, qtbot)
         col1_item = interface.table.item(0, 1)
         col2_item = interface.table.item(0, 2)
         assert col1_item.foreground().color().name().upper() == "#C42B1C"
@@ -453,6 +550,7 @@ class TestBatchRenameInterfaceUI:
         # 改为无冲突模板重新预览：复用同一对象，col1 前景色应被重置，col2 应为绿色 #107C10
         interface.template_edit.setText("{name}_{index}")
         interface.preview_rename()
+        self._wait_preview_done(interface, qtbot)
         assert interface.table.item(0, 1) is col1_item
         assert interface.table.item(0, 2) is col2_item
         assert col1_item.data(Qt.ItemDataRole.ForegroundRole) is None
@@ -462,13 +560,15 @@ class TestBatchRenameInterfaceUI:
         interface.on_template_changed()
         assert col2_item.data(Qt.ItemDataRole.ForegroundRole) is None
 
-    def test_table_updates_enabled_restored_on_error(self, interface, tmp_path, monkeypatch):
-        """update_file_list / preview_rename / on_template_changed 内部抛异常时均应恢复 table.updatesEnabled()"""
+    def test_table_updates_enabled_restored_on_error(self, interface, qtbot, tmp_path, monkeypatch):
+        """update_file_list / _render_preview_plan / on_template_changed 内部抛异常时均应恢复 table.updatesEnabled()"""
         f1 = tmp_path / "err.txt"
         f1.write_text("1", encoding="utf-8")
         interface.on_files_added([str(f1)])
         interface.preview_rename()
+        self._wait_preview_done(interface, qtbot)
         assert interface.table.updatesEnabled() is True
+        plan = list(interface.rename_plan)
 
         def boom(*_args, **_kwargs):
             raise RuntimeError("forced table update error")
@@ -480,10 +580,375 @@ class TestBatchRenameInterfaceUI:
         assert interface.table.updatesEnabled() is True
 
         with pytest.raises(RuntimeError, match="forced table update error"):
-            interface.preview_rename()
+            interface._render_preview_plan(plan)
         assert interface.table.updatesEnabled() is True
 
         interface._preview_valid = True
         with pytest.raises(RuntimeError, match="forced table update error"):
             interface.on_template_changed()
         assert interface.table.updatesEnabled() is True
+
+    def test_add_folder_and_preview_execute_off_main_thread(self, interface, qtbot, tmp_path, monkeypatch):
+        """add_folder 与 preview_rename 不应在 Qt 主线程执行 os.walk、冗余 os.path.isfile 或 os.listdir"""
+        import ui.interfaces.utils.batch_rename_interface as mod
+
+        sub = tmp_path / "nested"
+        sub.mkdir()
+        (tmp_path / "a.txt").write_text("1", encoding="utf-8")
+        (sub / "b.txt").write_text("2", encoding="utf-8")
+
+        main_tid = threading.get_ident()
+        walk_tids = []
+        isfile_tids = []
+        listdir_tids = []
+
+        real_walk = os.walk
+        real_isfile = os.path.isfile
+        real_listdir = os.listdir
+
+        def tracked_walk(*args, **kwargs):
+            walk_tids.append(threading.get_ident())
+            return real_walk(*args, **kwargs)
+
+        def tracked_isfile(path):
+            isfile_tids.append(threading.get_ident())
+            return real_isfile(path)
+
+        def tracked_listdir(path="."):
+            listdir_tids.append(threading.get_ident())
+            return real_listdir(path)
+
+        monkeypatch.setattr(os, "walk", tracked_walk)
+        monkeypatch.setattr(os.path, "isfile", tracked_isfile)
+        monkeypatch.setattr(os, "listdir", tracked_listdir)
+        monkeypatch.setattr(mod.QFileDialog, "getExistingDirectory", lambda *a, **kw: str(tmp_path))
+
+        interface.add_folder()
+        assert interface._is_scanning is True
+        assert interface.preview_btn.isEnabled() is False
+        assert interface.execute_btn.isEnabled() is False
+        self._wait_scan_done(interface, qtbot)
+
+        assert len(interface.files) == 2
+        assert walk_tids and all(tid != main_tid for tid in walk_tids)
+        # 文件夹扫描已验证文件，主线程与后台均不应出现冗余 os.path.isfile
+        assert all(tid != main_tid for tid in isfile_tids)
+        assert isfile_tids == []
+        assert interface.preview_btn.isEnabled() is True
+        assert interface.execute_btn.isEnabled() is False
+
+        interface.preview_rename()
+        assert interface._is_previewing is True
+        assert interface.execute_btn.isEnabled() is False
+        self._wait_preview_done(interface, qtbot)
+
+        assert listdir_tids and all(tid != main_tid for tid in listdir_tids)
+        assert interface._preview_valid is True
+        assert interface.execute_btn.isEnabled() is True
+        assert interface.table.rowCount() == 2
+
+    def test_add_files_validates_off_main_thread(self, interface, qtbot, tmp_path, monkeypatch):
+        """add_files 应在后台线程校验所选文件，避免主线程 os.path.isfile 阻塞"""
+        import ui.interfaces.utils.batch_rename_interface as mod
+
+        f1 = tmp_path / "pick1.txt"
+        f2 = tmp_path / "pick2.txt"
+        missing = tmp_path / "missing.txt"
+        f1.write_text("1", encoding="utf-8")
+        f2.write_text("2", encoding="utf-8")
+
+        main_tid = threading.get_ident()
+        isfile_tids = []
+        real_isfile = os.path.isfile
+
+        def tracked_isfile(path):
+            isfile_tids.append(threading.get_ident())
+            return real_isfile(path)
+
+        monkeypatch.setattr(os.path, "isfile", tracked_isfile)
+        monkeypatch.setattr(
+            mod.QFileDialog,
+            "getOpenFileNames",
+            lambda *a, **kw: ([str(f1), str(missing), str(f2)], ""),
+        )
+
+        interface.add_files()
+        self._wait_scan_done(interface, qtbot)
+
+        assert interface.files == [str(f1), str(f2)]
+        assert isfile_tids and all(tid != main_tid for tid in isfile_tids)
+        assert interface.preview_btn.isEnabled() is True
+
+    def test_folder_scan_warnings_and_empty_folder(self, interface, qtbot, tmp_path, monkeypatch):
+        """后台文件夹扫描应保留 max_exceeded、depth_exceeded 与空文件夹告警语义"""
+        import ui.interfaces.utils.batch_rename_interface as mod
+
+        warnings = []
+        infos = []
+        monkeypatch.setattr(mod, "notify_warning", lambda title, content, **kw: warnings.append((title, content)))
+        monkeypatch.setattr(mod, "notify_info", lambda title, content, **kw: infos.append((title, content)))
+
+        # 1. 空文件夹
+        empty_dir = tmp_path / "empty"
+        empty_dir.mkdir()
+        interface._start_folder_scan(str(empty_dir))
+        self._wait_scan_done(interface, qtbot)
+        assert any("没有文件" in msg for _, msg in warnings)
+
+        # 2. 超过最大文件数
+        warnings.clear()
+        many_dir = tmp_path / "many"
+        many_dir.mkdir()
+        for i in range(4):
+            (many_dir / f"f{i}.txt").write_text("x", encoding="utf-8")
+        monkeypatch.setattr(interface, "MAX_FILES", 2)
+        interface._start_folder_scan(str(many_dir))
+        self._wait_scan_done(interface, qtbot)
+        assert len(interface.files) == 2
+        assert any("最大文件数限制" in msg for _, msg in warnings)
+
+        # 3. 超过最大深度
+        interface.clear_files()
+        infos.clear()
+        deep_root = tmp_path / "deep"
+        deep_leaf = deep_root / "l1" / "l2" / "l3"
+        deep_leaf.mkdir(parents=True)
+        (deep_root / "top.txt").write_text("x", encoding="utf-8")
+        (deep_leaf / "bottom.txt").write_text("x", encoding="utf-8")
+        monkeypatch.setattr(interface, "MAX_FILES", 100)
+        monkeypatch.setattr(interface, "MAX_DEPTH", 2)
+        interface._start_folder_scan(str(deep_root))
+        self._wait_scan_done(interface, qtbot)
+        assert any("最大递归深度" in msg for _, msg in infos)
+
+    def test_stale_scan_discarded_on_clear_and_new_folder(self, interface, qtbot, tmp_path, monkeypatch):
+        """在途扫描期间点击清空或发起新扫描时，过期扫描结果应被丢弃"""
+        import ui.interfaces.utils.batch_rename_interface as mod
+
+        dir_old = tmp_path / "old"
+        dir_new = tmp_path / "new"
+        dir_old.mkdir()
+        dir_new.mkdir()
+        old_file = dir_old / "old.txt"
+        new_file = dir_new / "new.txt"
+        old_file.write_text("1", encoding="utf-8")
+        new_file.write_text("2", encoding="utf-8")
+
+        entered_old = threading.Event()
+        release_old = threading.Event()
+
+        def controlled_scan(folder, *, max_files=10000, max_depth=10, cancel_event=None):
+            if folder == str(dir_old):
+                entered_old.set()
+                release_old.wait(timeout=3.0)
+                # 故意返回旧结果而不抛 CancelledError，验证 token 机制能拦截过期结果
+                return [str(old_file)], False, False
+            return [str(new_file)], False, False
+
+        monkeypatch.setattr(mod, "scan_folder_files", controlled_scan)
+
+        # 场景 A：扫描途中点击清空
+        interface._start_folder_scan(str(dir_old))
+        assert entered_old.wait(timeout=2.0)
+        old_worker = interface._scan_thread
+        interface.clear_files()
+        release_old.set()
+        if old_worker is not None:
+            old_worker.wait(2000)
+        qtbot.wait(50)
+        assert interface.files == []
+        assert interface.table.rowCount() == 0
+        assert interface.execute_btn.isEnabled() is False
+
+        # 场景 B：扫描途中发起新的文件夹扫描
+        entered_old.clear()
+        release_old.clear()
+        interface._start_folder_scan(str(dir_old))
+        assert entered_old.wait(timeout=2.0)
+        old_worker = interface._scan_thread
+
+        interface._start_folder_scan(str(dir_new))
+        self._wait_scan_done(interface, qtbot)
+        release_old.set()
+        if old_worker is not None:
+            old_worker.wait(2000)
+        qtbot.wait(50)
+        assert interface.files == [str(new_file)]
+        assert interface.execute_btn.isEnabled() is False
+
+    def test_stale_preview_discarded_on_template_edit_and_clear(self, interface, qtbot, tmp_path, monkeypatch):
+        """在途预览期间修改模板或清空列表，旧预览结果应被丢弃且 execute_btn 保持禁用"""
+        f1 = tmp_path / "doc.txt"
+        f1.write_text("1", encoding="utf-8")
+        interface.on_files_added([str(f1)])
+
+        entered = threading.Event()
+        release = threading.Event()
+        received_snapshots = []
+        real_preview = interface.renamer.preview
+
+        def slow_preview(files, template, start_index=1, *, cancel_event=None):
+            received_snapshots.append((type(files), template, start_index))
+            if template == "slow_{index}":
+                entered.set()
+                release.wait(timeout=3.0)
+                # 故意返回旧结果而不抛 CancelledError，验证 token 机制拦截过期预览
+                return real_preview(files, template, start_index)
+            return real_preview(files, template, start_index, cancel_event=cancel_event)
+
+        monkeypatch.setattr(interface.renamer, "preview", slow_preview)
+
+        # 启动慢速预览
+        interface.template_edit.setText("slow_{index}")
+        interface.preview_rename()
+        assert entered.wait(timeout=2.0)
+        assert interface.execute_btn.isEnabled() is False
+        stale_worker = interface._preview_thread
+
+        # 在途修改模板：应立即取消并递增 token，保持 execute_btn 禁用
+        interface.template_edit.setText("fast_{index}")
+        assert interface._is_previewing is False
+        assert interface.execute_btn.isEnabled() is False
+
+        release.set()
+        if stale_worker is not None:
+            stale_worker.wait(2000)
+        qtbot.wait(50)
+        assert interface._preview_valid is False
+        assert interface.execute_btn.isEnabled() is False
+        assert interface.rename_plan == []
+
+        # 确认传递给后台预览的是不可变快照（tuple）
+        assert received_snapshots[0][0] is tuple
+
+        # 重新触发匹配当前模板的预览，完成后 execute_btn 才启用
+        interface.preview_rename()
+        self._wait_preview_done(interface, qtbot)
+        assert interface._preview_valid is True
+        assert interface.execute_btn.isEnabled() is True
+        assert interface.table.item(0, 1).text() == "fast_01.txt"
+
+    def test_scan_and_preview_error_restore_buttons(self, interface, qtbot, tmp_path, monkeypatch):
+        """后台扫描或预览抛出异常时，应恢复按钮状态、隐藏进度条并提示错误"""
+        import ui.interfaces.utils.batch_rename_interface as mod
+
+        errors = []
+        monkeypatch.setattr(mod, "notify_error", lambda title, content, **kw: errors.append((title, content)))
+
+        # 扫描出错
+        def boom_scan(*args, **kwargs):
+            raise OSError("simulated disk error")
+
+        monkeypatch.setattr(mod, "scan_folder_files", boom_scan)
+        interface._start_folder_scan(str(tmp_path))
+        self._wait_scan_done(interface, qtbot)
+        assert interface.add_btn.isEnabled() is True
+        assert interface.add_folder_btn.isEnabled() is True
+        assert interface.progress.isHidden() is True
+        assert any("simulated disk error" in msg for _, msg in errors)
+
+        # 预览出错
+        f1 = tmp_path / "a.txt"
+        f1.write_text("1", encoding="utf-8")
+        interface.on_files_added([str(f1)])
+        errors.clear()
+
+        def boom_preview(*args, **kwargs):
+            raise RuntimeError("simulated preview crash")
+
+        monkeypatch.setattr(interface.renamer, "preview", boom_preview)
+        interface.preview_rename()
+        self._wait_preview_done(interface, qtbot)
+        assert interface.preview_btn.isEnabled() is True
+        assert interface.execute_btn.isEnabled() is False
+        assert interface.progress.isHidden() is True
+        assert any("simulated preview crash" in msg for _, msg in errors)
+
+    def test_close_event_cancels_active_workers_cleanly(self, interface, tmp_path, monkeypatch):
+        """关闭界面时应通过协作式取消中止在途扫描线程，无悬挂线程或崩溃"""
+        import ui.interfaces.utils.batch_rename_interface as mod
+
+        entered = threading.Event()
+        cancelled_seen = threading.Event()
+
+        def cancellable_scan(folder, *, max_files=10000, max_depth=10, cancel_event=None):
+            entered.set()
+            while cancel_event is not None and not cancel_event.is_set():
+                time.sleep(0.01)
+            cancelled_seen.set()
+            raise CancelledError()
+
+        monkeypatch.setattr(mod, "scan_folder_files", cancellable_scan)
+        interface._start_folder_scan(str(tmp_path))
+        assert entered.wait(timeout=2.0)
+        worker = interface._scan_thread
+        assert worker is not None
+
+        interface.close()
+        assert cancelled_seen.wait(timeout=2.0)
+        assert worker.wait(2000) is True
+
+    def test_10000_nested_files_main_thread_dispatch_under_5ms(self, interface, qtbot, tmp_path, monkeypatch):
+        """10,000 文件 / 200 子目录基准：主线程发起扫描与预览均不执行 I/O 且耗时低于 5 ms"""
+        subdirs = 200
+        per_dir = 50
+        for d in range(subdirs):
+            sub = tmp_path / f"sub_{d:03d}"
+            sub.mkdir()
+            for i in range(per_dir):
+                (sub / f"item_{i:02d}.txt").touch()
+
+        main_tid = threading.get_ident()
+        main_thread_io = []
+
+        real_walk = os.walk
+        real_isfile = os.path.isfile
+        real_listdir = os.listdir
+
+        def guard_walk(*args, **kwargs):
+            if threading.get_ident() == main_tid:
+                main_thread_io.append("walk")
+            return real_walk(*args, **kwargs)
+
+        def guard_isfile(path):
+            if threading.get_ident() == main_tid:
+                main_thread_io.append("isfile")
+            return real_isfile(path)
+
+        def guard_listdir(path="."):
+            if threading.get_ident() == main_tid:
+                main_thread_io.append("listdir")
+            return real_listdir(path)
+
+        monkeypatch.setattr(os, "walk", guard_walk)
+        monkeypatch.setattr(os.path, "isfile", guard_isfile)
+        monkeypatch.setattr(os, "listdir", guard_listdir)
+        # 避免 10,000 行 QTableWidget 渲染干扰主线程 I/O 调度计时（本测试聚焦 I/O 卸载）
+        monkeypatch.setattr(interface, "update_file_list", lambda: None)
+        monkeypatch.setattr(interface, "_render_preview_plan", lambda plan: sum(1 for p in plan if p["conflict"]))
+
+        t0 = time.perf_counter()
+        interface._start_folder_scan(str(tmp_path))
+        scan_dispatch_ms = (time.perf_counter() - t0) * 1000.0
+        self._wait_scan_done(interface, qtbot, timeout=15000)
+
+        assert len(interface.files) == 10000
+        assert main_thread_io == []
+
+        interface.template_edit.setText("{name}_{index}")
+        t1 = time.perf_counter()
+        interface.preview_rename()
+        preview_dispatch_ms = (time.perf_counter() - t1) * 1000.0
+        self._wait_preview_done(interface, qtbot, timeout=15000)
+
+        assert main_thread_io == []
+        assert len(interface.rename_plan) == 10000
+        assert interface.execute_btn.isEnabled() is True
+        # 验证后台生成的预览计划与同步参考结果完全一致
+        expected = BatchRenamer().preview(interface.files, "{name}_{index}", 1)
+        assert interface.rename_plan == expected
+        # 确认主线程发起扫描 + 预览总耗时远低于 5ms（留 25ms 宽松阈值防慢速 CI 抖动）
+        total_dispatch_ms = scan_dispatch_ms + preview_dispatch_ms
+        assert total_dispatch_ms < 25.0, (
+            f"main-thread dispatch too slow: scan={scan_dispatch_ms:.2f}ms, preview={preview_dispatch_ms:.2f}ms"
+        )

@@ -2,12 +2,70 @@
 批量文件重命名引擎
 支持模板变量的批量重命名功能
 """
+from concurrent.futures import CancelledError
 import os
 import re
+import threading
 from datetime import datetime
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 _ILLEGAL_CHARS_RE = re.compile(r'[<>:"/\\|?*]')
+
+
+def scan_folder_files(
+    folder: str,
+    *,
+    max_files: int = 10000,
+    max_depth: int = 10,
+    cancel_event: Optional[threading.Event] = None,
+) -> Tuple[List[str], bool, bool]:
+    """在后台递归扫描文件夹中的文件，支持文件数、递归深度与协作式取消限制。"""
+    files: List[str] = []
+    depth_exceeded = False
+    max_exceeded = False
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise CancelledError()
+
+    for root, dirs, filenames in os.walk(folder, followlinks=False):  # 不跟随符号链接
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError()
+
+        # 计算当前深度
+        depth = root.replace(folder, '').count(os.sep)
+
+        if depth >= max_depth:
+            depth_exceeded = True
+            dirs.clear()  # 阻止继续深入
+            continue
+
+        for filename in filenames:
+            if cancel_event is not None and cancel_event.is_set():
+                raise CancelledError()
+            if len(files) >= max_files:
+                max_exceeded = True
+                break
+            files.append(os.path.join(root, filename))
+
+        if max_exceeded:
+            break
+
+    return files, max_exceeded, depth_exceeded
+
+
+def filter_existing_files(
+    paths: Sequence[str],
+    *,
+    cancel_event: Optional[threading.Event] = None,
+) -> List[str]:
+    """在后台过滤存在的文件路径，支持协作式取消。"""
+    valid: List[str] = []
+    for path in paths:
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError()
+        if os.path.isfile(path):
+            valid.append(path)
+    return valid
 
 
 class BatchRenamer:
@@ -76,15 +134,26 @@ class BatchRenamer:
         # 清理非法字符（Windows 文件名限制）
         return _ILLEGAL_CHARS_RE.sub('_', result)
     
-    def preview(self, files: List[str], template: str, start_index: int = 1) -> List[Dict]:
+    def preview(
+        self,
+        files: Sequence[str],
+        template: str,
+        start_index: int = 1,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> List[Dict]:
         """
         预览重命名结果
         
         :param files: 文件路径列表
         :param template: 重命名模板
         :param start_index: 起始序号
+        :param cancel_event: 可选的协作式取消事件
         :return: 重命名计划列表
         """
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError()
+
         results = []
         if not files:
             return results
@@ -93,6 +162,8 @@ class BatchRenamer:
         dir_entries_cache: Dict[str, Optional[Set[str]]] = {}
         
         for i, path in enumerate(files):
+            if cancel_event is not None and cancel_event.is_set():
+                raise CancelledError()
             try:
                 basename = os.path.basename(path)
                 new_name = self._apply_prepared_template(
@@ -117,6 +188,8 @@ class BatchRenamer:
                 else:
                     dir_key = os.path.normcase(dir_path)
                     if dir_key not in dir_entries_cache:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise CancelledError()
                         try:
                             dir_entries_cache[dir_key] = {
                                 os.path.normcase(entry)
@@ -142,6 +215,8 @@ class BatchRenamer:
                     'conflict': conflict,
                     'conflict_msg': conflict_msg
                 })
+            except CancelledError:
+                raise
             except Exception as e:
                 results.append({
                     'original': path,
