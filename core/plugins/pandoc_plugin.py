@@ -2,9 +2,69 @@ import subprocess
 import os
 import tempfile
 import shutil
-from typing import Dict, Any, Optional
+import threading
+from typing import Dict, Any, Optional, Callable, List
+from PyQt6.QtCore import pyqtSignal
+from core import task_registry
+from core.task_registry import ManagedThread
 from .base import PluginBase
-from app.container import AppContainer
+
+_PDF_ENGINE_CANDIDATES = ("xelatex", "pdflatex", "wkhtmltopdf")
+
+
+def _probe_pdf_engine_in_path() -> Optional[str]:
+    """按优先级扫描 PATH 中的 PDF 引擎，返回首个命中的引擎名称。"""
+    for engine in _PDF_ENGINE_CANDIDATES:
+        if shutil.which(engine):
+            return engine
+    return None
+
+
+class _PdfEngineResolver(ManagedThread):
+    """常驻 PDF 引擎后台探测线程：在工作线程扫描 PATH，在主线程扇出回调。"""
+
+    resolved = pyqtSignal(object)
+
+    def __init__(self):
+        super().__init__()
+        self._waiters: List[Callable[[Optional[str]], None]] = []
+        self._waiters_lock = threading.Lock()
+        self.finished.connect(self._restart_pending)
+
+    def _restart_pending(self):
+        with self._waiters_lock:
+            if task_registry.registry.closing:
+                self._waiters.clear()
+                return
+            pending = bool(self._waiters)
+        if pending and not self.isRunning():
+            self.start()
+
+    def add_callback(self, callback: Callable[[Optional[str]], None]):
+        with self._waiters_lock:
+            self._waiters.append(callback)
+
+    def run(self):
+        try:
+            if self.isInterruptionRequested():
+                return
+            engine = _probe_pdf_engine_in_path()
+        except Exception:
+            engine = None
+        if not self.isInterruptionRequested():
+            self.resolved.emit(engine)
+
+    def _fan_out(self, engine: Optional[str]):
+        with self._waiters_lock:
+            waiters, self._waiters = self._waiters, []
+        if task_registry.registry.closing:
+            return
+        for callback in waiters:
+            try:
+                callback(engine)
+            except Exception:
+                pass
+
 
 class PandocPlugin(PluginBase):
     name = "pandoc"
@@ -19,21 +79,115 @@ class PandocPlugin(PluginBase):
     capabilities = ["markdown_to_pdf", "markdown_to_docx", "html_to_docx"]
     priority = 10  # 高优先级
 
+    def __init__(self):
+        super().__init__()
+        self._pdf_engine_lock = threading.RLock()
+        self._pdf_engine_checked: bool = False
+        self._cached_pdf_engine: Optional[str] = None
+        self._pdf_engine_resolver: Optional[_PdfEngineResolver] = None
+
+    def detect_pdf_engine(self, *, force_refresh: bool = False) -> Optional[str]:
+        """探测可用的 PDF 引擎并缓存结果；force_refresh=True 时重新扫描 PATH。"""
+        with self._pdf_engine_lock:
+            if self._pdf_engine_checked and not force_refresh:
+                return self._cached_pdf_engine
+
+        engine = _probe_pdf_engine_in_path()
+        with self._pdf_engine_lock:
+            self._cached_pdf_engine = engine
+            self._pdf_engine_checked = True
+        return engine
+
+    def invalidate_pdf_engine_cache(self) -> None:
+        """使已缓存的 PDF 引擎探测结果失效。"""
+        with self._pdf_engine_lock:
+            self._pdf_engine_checked = False
+            self._cached_pdf_engine = None
+
+    def invalidate_availability_cache(self) -> None:
+        """同时使插件可用性快照与 PDF 引擎缓存失效。"""
+        super().invalidate_availability_cache()
+        self.invalidate_pdf_engine_cache()
+
+    def get_cached_pdf_engine(self) -> Optional[str]:
+        """非阻塞读取已缓存的 PDF 引擎名称；未探测或无可用引擎时返回 None。"""
+        with self._pdf_engine_lock:
+            if not self._pdf_engine_checked:
+                return None
+            return self._cached_pdf_engine
+
+    @property
+    def cached_has_pdf_engine(self) -> Optional[bool]:
+        """非阻塞读取已缓存的 PDF 引擎可用性；尚未探测时返回 None。"""
+        available = self.is_available_cached()
+        if available is False:
+            return False
+        with self._pdf_engine_lock:
+            if available is True and self._pdf_engine_checked:
+                return self._cached_pdf_engine is not None
+        return None
+
+    def _refresh_pdf_engine_async(
+        self,
+        callback: Callable[[Optional[str]], None],
+    ) -> Optional[_PdfEngineResolver]:
+        """在后台线程重新探测 PDF 引擎并更新缓存，完成后在主线程回调。"""
+        if task_registry.registry.closing:
+            return None
+        with self._pdf_engine_lock:
+            resolver = self._pdf_engine_resolver
+            if resolver is None:
+                resolver = _PdfEngineResolver()
+                resolver.resolved.connect(resolver._fan_out)
+                self._pdf_engine_resolver = resolver
+
+        def _on_engine(engine: Optional[str]):
+            with self._pdf_engine_lock:
+                self._cached_pdf_engine = engine
+                self._pdf_engine_checked = True
+            callback(engine)
+
+        resolver.add_callback(_on_engine)
+        if not resolver.isRunning():
+            resolver.start()
+        return resolver
+
+    def refresh_availability_async(
+        self,
+        callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ):
+        """异步刷新 Pandoc 状态，并在可用时同步刷新 PDF 引擎缓存（全程不阻塞主线程）。"""
+        def _after_pandoc(result: Dict[str, Any]):
+            if not result.get("available"):
+                with self._pdf_engine_lock:
+                    self._cached_pdf_engine = None
+                    self._pdf_engine_checked = True
+                snapshot = dict(result)
+                snapshot["has_pdf_engine"] = False
+                snapshot["pdf_engine"] = None
+                snapshot = self._store_availability_snapshot(snapshot)
+                if callback is not None:
+                    callback(snapshot)
+                return
+
+            def _after_pdf_engine(engine: Optional[str]):
+                snapshot = dict(result)
+                snapshot["has_pdf_engine"] = engine is not None
+                snapshot["pdf_engine"] = engine
+                snapshot = self._store_availability_snapshot(snapshot)
+                if callback is not None:
+                    callback(snapshot)
+
+            self._refresh_pdf_engine_async(_after_pdf_engine)
+
+        return super().refresh_availability_async(_after_pandoc)
+
     @property
     def has_pdf_engine(self) -> bool:
-        """检查是否有可用的 PDF 引擎 (如 xelatex)"""
+        """检查是否有可用的 PDF 引擎 (如 xelatex)，复用缓存直到显式刷新或失效。"""
         if not self.is_available:
             return False
-        # 优先检查 xelatex (对中文支持最好)
-        if shutil.which("xelatex"):
-            return True
-        # 其次检查 pdflatex
-        if shutil.which("pdflatex"):
-            return True
-        # 检查 wkhtmltopdf
-        if shutil.which("wkhtmltopdf"):
-            return True
-        return False
+        return self.detect_pdf_engine() is not None
 
     def convert(self, content: str, input_format: str = "markdown", output_format: str = "pdf", output_path: str = None, extra_args: list = None):
         """
@@ -51,14 +205,15 @@ class PandocPlugin(PluginBase):
         cmd = [pandoc_exe, "-f", input_format, "-t", output_format]
         
         if output_format == "pdf":
-            # 智能选择 PDF 引擎
-            if shutil.which("xelatex"):
+            # 智能选择 PDF 引擎（复用已缓存的 PATH 探测结果）
+            engine = self.detect_pdf_engine()
+            if engine == "xelatex":
                 cmd.extend(["--pdf-engine=xelatex"])
                 cmd.extend(["-V", "CJKmainfont=Microsoft YaHei"])
-            elif shutil.which("pdflatex"):
+            elif engine == "pdflatex":
                 # pdflatex 对中文支持较差，但聊胜于无
                 pass
-            elif shutil.which("wkhtmltopdf"):
+            elif engine == "wkhtmltopdf":
                 cmd.extend(["--pdf-engine=wkhtmltopdf"])
             else:
                 # 如果没有引擎，Pandoc 可能会报错，或者尝试默认。
