@@ -1,6 +1,7 @@
 import markdown
 import os
 import subprocess
+from PyQt6 import sip
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QTextBrowser, QSplitter, QFileDialog, QMenu, QLabel
 from PyQt6.QtPrintSupport import QPrinter
 from PyQt6.QtGui import QFont, QAction, QKeySequence, QDesktopServices
@@ -74,13 +75,17 @@ class MarkdownInterface(QWidget):
         self.engine_status_label = CaptionLabel("", self)
         self.engine_status_label.setTextColor(Colors.TEXT_MUTED_LIGHT, Colors.TEXT_MUTED_DARK)
         
-        # 检查能力插件 (使用新的能力注册机制)
+        # 检查能力插件 (导出能力采用异步刷新，避免主线程同步探测外部工具)
         self.docx_converter = None
         self.pdf_converter = None
         self.highlight_plugin = None
         self.math_plugin = None
         self._css_cache = {}
-        self.refresh_capabilities()
+        self._pdf_has_engine = None
+        self._capabilities_checking = False
+        self._capabilities_resolved = False
+        self._capabilities_generation = 0
+        self._user_changed_format = False
         
         self.export_btn = PrimaryPushButton(FIF.SAVE, "导出文件", self)
         self.export_btn.setToolTip("导出为选中格式 (Ctrl+S)")
@@ -165,16 +170,12 @@ class MarkdownInterface(QWidget):
         
         self.vbox.addWidget(self.splitter, 1)
         
-        # 如果有 DOCX 转换器，自动选择 DOCX 作为默认（因为它通常依赖外部工具，优先级较高）
-        # 注意：这会触发 currentIndexChanged，所以必须在连接信号之前设置，或者确保 update_ui_state 能处理未初始化的组件
-        if self.docx_converter:
-            self.format_combo.setCurrentIndex(1)
-            
         # 初始化样式
         self.update_style()
         
         # 延迟连接信号，防止初始化时组件未就绪导致崩溃
-        self.format_combo.currentIndexChanged.connect(self.update_ui_state)
+        self.format_combo.currentIndexChanged.connect(self._on_format_changed)
+        self.refresh_capabilities()
         self.update_ui_state() # 初始化 UI 状态
         
         # 默认文本
@@ -319,7 +320,10 @@ class MarkdownInterface(QWidget):
         # 1. DOCX 导出
         if fmt == "docx":
             if not self.docx_converter:
-                notify_error("组件缺失", "没有可用的 DOCX 转换插件。\n请安装 Pandoc 或其他受支持的转换工具。", parent=self)
+                if self._capabilities_checking and not self._capabilities_resolved:
+                    notify_info("正在检测", "正在后台检测 DOCX 转换插件，请稍候...", parent=self)
+                else:
+                    notify_error("组件缺失", "没有可用的 DOCX 转换插件。\n请安装 Pandoc 或其他受支持的转换工具。", parent=self)
                 return
                 
             path, _ = QFileDialog.getSaveFileName(self, "保存 Word 文档", "markdown_output.docx", "Word Files (*.docx)")
@@ -373,16 +377,8 @@ class MarkdownInterface(QWidget):
             path, _ = QFileDialog.getSaveFileName(self, "保存 PDF", "markdown_output.pdf", "PDF Files (*.pdf)")
             if not path: return
             
-            # 优先使用插件 (Pandoc)，但必须检查是否有 PDF 引擎
-            use_plugin = False
-            if self.pdf_converter:
-                # 检查 has_pdf_engine 属性 (如果插件支持)
-                if hasattr(self.pdf_converter, 'has_pdf_engine'):
-                    if self.pdf_converter.has_pdf_engine:
-                        use_plugin = True
-                else:
-                    # 旧版本插件，假设可用
-                    use_plugin = True
+            # 优先使用插件 (Pandoc)，直接读取已缓存的 PDF 引擎可用性
+            use_plugin = self._has_cached_pdf_engine()
 
             if use_plugin:
                 plugin_name = self.pdf_converter.display_name
@@ -410,7 +406,7 @@ class MarkdownInterface(QWidget):
             
             # 降级到内置转换 (QPrinter)
             else:
-                if self.pdf_converter and hasattr(self.pdf_converter, 'has_pdf_engine') and not self.pdf_converter.has_pdf_engine:
+                if self.pdf_converter and not use_plugin:
                      notify_warning("PDF 引擎缺失", "Pandoc 已安装但未检测到 PDF 引擎 (如 XeLaTeX)。\n已自动降级使用内置渲染引擎。", parent=self)
                 else:
                      notify_info("使用内置引擎", "正在使用内置渲染引擎导出 PDF...", parent=self)
@@ -516,36 +512,140 @@ class MarkdownInterface(QWidget):
         else:
             notify_error("导出失败", message, parent=self)
 
-    def refresh_capabilities(self):
-        """重新获取首选插件（单一赋值源）并清空 CSS 缓存"""
+    _EXPORT_CAPABILITIES = ("markdown_to_docx", "markdown_to_pdf")
+    _PREVIEW_CAPABILITIES = ("syntax_highlight", "math_render")
+
+    @staticmethod
+    def _read_cached_pdf_engine(converter) -> bool:
+        """非阻塞读取插件缓存的 PDF 引擎可用性，避免主线程触发 PATH 扫描。"""
+        if converter is None:
+            return False
+        if hasattr(converter, "cached_has_pdf_engine"):
+            cached = converter.cached_has_pdf_engine
+            return bool(cached) if cached is not None else False
+        if "has_pdf_engine" in getattr(type(converter), "__dict__", {}):
+            return bool(converter.has_pdf_engine)
+        return True
+
+    def _has_cached_pdf_engine(self) -> bool:
+        """返回已缓存的 PDF 引擎可用性状态。"""
+        if self.pdf_converter is None:
+            return False
+        if self._pdf_has_engine is not None:
+            return self._pdf_has_engine
+        return self._read_cached_pdf_engine(self.pdf_converter)
+
+    def _get_export_external_tools(self) -> set:
+        """获取导出能力插件依赖的外部工具名称集合。"""
+        if self.plugin_manager and hasattr(self.plugin_manager, "get_required_external_tools"):
+            return set(self.plugin_manager.get_required_external_tools(self._EXPORT_CAPABILITIES))
+        return {"pandoc"}
+
+    def _is_preview_plugin_signal(self, name: str) -> bool:
+        """判断状态变更信号是否对应内置预览插件（如代码高亮、数学公式）。"""
+        preview_names = {"highlight", "mathjax"}
+        for plugin in (self.highlight_plugin, self.math_plugin):
+            plugin_name = getattr(plugin, "name", None)
+            if plugin_name:
+                preview_names.add(plugin_name)
+        return name in preview_names
+
+    def _on_format_changed(self, _index=None):
+        """记录用户主动切换格式并刷新 UI 状态。"""
+        self._user_changed_format = True
+        self.update_ui_state()
+
+    def _refresh_preview_plugins(self):
+        """刷新内置预览插件（纯内存检查，不触发外部工具探测）并清空 CSS 缓存。"""
         if self.plugin_manager:
-            self.docx_converter = self.plugin_manager.get_preferred_plugin("markdown_to_docx", self.config)
-            self.pdf_converter = self.plugin_manager.get_preferred_plugin("markdown_to_pdf", self.config)
             self.highlight_plugin = self.plugin_manager.get_preferred_plugin("syntax_highlight", self.config)
             self.math_plugin = self.plugin_manager.get_preferred_plugin("math_render", self.config)
         else:
-            self.docx_converter = None
-            self.pdf_converter = None
             self.highlight_plugin = None
             self.math_plugin = None
         self._css_cache.clear()
 
-    def on_tool_status_changed(self, name):
-        """工具/插件状态变更时刷新能力"""
-        self._css_cache.clear()
-        self.refresh_capabilities()
-        
-        # 刷新 UI 状态提示
+    def _apply_export_capabilities(self, docx_converter, pdf_converter):
+        """应用已解析的导出能力插件并更新 UI 状态。"""
+        was_resolved = self._capabilities_resolved
+        self.docx_converter = docx_converter
+        self.pdf_converter = pdf_converter
+        self._pdf_has_engine = self._read_cached_pdf_engine(pdf_converter)
+        self._capabilities_checking = False
+        self._capabilities_resolved = True
+
+        # 首次解析完成且用户尚未手动切换格式时，若有 DOCX 转换器则默认选中 DOCX
+        if (
+            not was_resolved
+            and not self._user_changed_format
+            and self.docx_converter is not None
+            and self.format_combo.currentIndex() != 1
+        ):
+            self.format_combo.blockSignals(True)
+            try:
+                self.format_combo.setCurrentIndex(1)
+            finally:
+                self.format_combo.blockSignals(False)
+
         self.update_ui_state()
 
+    def refresh_capabilities(self):
+        """刷新插件能力：内置预览插件直接解析，导出插件通过异步接口解析并缓存。"""
+        self._capabilities_generation += 1
+        generation = self._capabilities_generation
+        self._refresh_preview_plugins()
+
+        if not self.plugin_manager:
+            self.docx_converter = None
+            self.pdf_converter = None
+            self._pdf_has_engine = False
+            self._capabilities_checking = False
+            self._capabilities_resolved = True
+            return
+
+        if hasattr(self.plugin_manager, "resolve_capabilities_async"):
+            # 重新检测期间保留已有就绪状态，避免后台刷新时导出按钮闪烁禁用
+            self._capabilities_checking = True
+            if not self._capabilities_resolved:
+                self.update_ui_state()
+
+            def _apply(resolved, request=generation):
+                if request != self._capabilities_generation or sip.isdeleted(self):
+                    return
+                self._apply_export_capabilities(
+                    resolved.get("markdown_to_docx"),
+                    resolved.get("markdown_to_pdf"),
+                )
+
+            self.plugin_manager.resolve_capabilities_async(
+                self._EXPORT_CAPABILITIES,
+                _apply,
+                config=self.config,
+            )
+            return
+
+        # 兼容仅实现 get_preferred_plugin 的轻量测试桩对象
+        docx_converter = self.plugin_manager.get_preferred_plugin("markdown_to_docx", self.config)
+        pdf_converter = self.plugin_manager.get_preferred_plugin("markdown_to_pdf", self.config)
+        self._apply_export_capabilities(docx_converter, pdf_converter)
+
+    def on_tool_status_changed(self, name):
+        """外部工具状态变更时仅对相关工具触发异步能力刷新，忽略无关工具信号。"""
+        if name in self._get_export_external_tools():
+            self.refresh_capabilities()
+        elif self._is_preview_plugin_signal(name):
+            self._refresh_preview_plugins()
+            self.update_ui_state()
+
     def closeEvent(self, event):
-        """组件关闭时停止防抖定时器，防止在已销毁的控件上触发预览更新"""
+        """组件关闭时使未完成的异步能力回调失效并停止防抖定时器"""
+        self._capabilities_generation += 1
         if hasattr(self, "_preview_timer") and self._preview_timer.isActive():
             self._preview_timer.stop()
         super().closeEvent(event)
 
     def update_ui_state(self):
-        """更新 UI 状态提示"""
+        """更新 UI 状态提示（仅读取已缓存的插件与 PDF 引擎状态）"""
         idx = self.format_combo.currentIndex()
         fmt = "docx" if idx == 1 else "pdf" if idx == 0 else None
         
@@ -555,19 +655,23 @@ class MarkdownInterface(QWidget):
                 self.engine_status_label.setText(f"引擎: {plugin_name} (增强)")
                 self.export_btn.setEnabled(True)
                 self.export_btn.setToolTip(f"使用 {plugin_name} 导出 Word 文档")
+            elif self._capabilities_checking and not self._capabilities_resolved:
+                self.engine_status_label.setText("引擎: 正在检测...")
+                self.export_btn.setEnabled(False)
+                self.export_btn.setToolTip("正在后台检测可用导出插件，请稍候...")
             else:
                 self.engine_status_label.setText("引擎: 不可用 (缺失插件)")
                 self.export_btn.setEnabled(False) # 禁用导出按钮
                 self.export_btn.setToolTip("需要安装 Pandoc 插件才能导出 Word 文档")
                 
         elif fmt == "pdf":
-            # 检查插件及其 PDF 引擎状态
-            has_engine = False
-            if self.pdf_converter:
-                if hasattr(self.pdf_converter, 'has_pdf_engine'):
-                    has_engine = self.pdf_converter.has_pdf_engine
-                else:
-                    has_engine = True
+            if self._capabilities_checking and not self._capabilities_resolved:
+                self.engine_status_label.setText("引擎: 正在检测...")
+                self.export_btn.setEnabled(True)
+                self.export_btn.setToolTip("正在后台检测 Pandoc 与 PDF 引擎")
+                return
+
+            has_engine = self._has_cached_pdf_engine()
 
             if has_engine:
                 plugin_name = self.pdf_converter.display_name

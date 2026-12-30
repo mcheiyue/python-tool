@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Callable
+
 
 class PluginBase(ABC):
     """插件基类"""
@@ -20,7 +21,72 @@ class PluginBase(ABC):
     download_url: str = ""
     
     def __init__(self):
+        self._available: Optional[bool] = None
+        self._cached_status: Optional[Dict[str, Any]] = None
+
+    def _store_availability_snapshot(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        """保存最近一次解析得到的可用性快照。"""
+        snapshot = dict(result)
+        self._cached_status = snapshot
+        self._available = bool(snapshot.get("available", False))
+        return snapshot
+
+    def get_cached_availability(self) -> Optional[Dict[str, Any]]:
+        """非阻塞读取已缓存的可用性快照；尚未探测时返回 None。"""
+        if self._cached_status is None:
+            return None
+        return dict(self._cached_status)
+
+    def is_available_cached(self) -> Optional[bool]:
+        """非阻塞读取已缓存的可用状态；尚未探测时返回 None。"""
+        if self._available is not None:
+            return self._available
+        if not self.requires_external or not self.external_tool:
+            result = self._store_availability_snapshot(self.check_availability())
+            return bool(result.get("available", False))
+        return None
+
+    def invalidate_availability_cache(self) -> None:
+        """清空已缓存的可用性快照。"""
+        self._cached_status = None
         self._available = None
+
+    def _get_external_tool(self):
+        """从应用容器获取关联的外部工具实例。"""
+        if not self.requires_external or not self.external_tool:
+            return None
+        # 延迟导入以避免循环依赖
+        from app.container import AppContainer
+        manager = AppContainer().external_tool_manager
+        return manager.get_tool(self.external_tool)
+
+    def _build_external_tool_status(
+        self,
+        tool,
+        status_info: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """由外部工具的单次状态快照构造插件可用性结果。"""
+        tool_name = getattr(tool, "name", None) or self.external_tool or self.name
+        if not status_info:
+            return {
+                "available": False,
+                "path": "",
+                "version": "",
+                "message": f"未找到 {tool_name}，请下载安装",
+            }
+
+        installed = bool(status_info.get("installed"))
+        disabled = bool(status_info.get("disabled"))
+        is_available = installed and not disabled
+        version = (status_info.get("version") or "") if is_available else ""
+        path = (status_info.get("path") or "") if is_available else ""
+        resolved_name = status_info.get("name") or tool_name
+        return {
+            "available": is_available,
+            "path": path,
+            "version": version,
+            "message": f"已安装 {resolved_name} {version}" if is_available else f"未找到 {resolved_name}，请下载安装",
+        }
     
     def check_availability(self) -> Dict[str, Any]:
         """
@@ -30,48 +96,106 @@ class PluginBase(ABC):
         if self.requires_external and self.external_tool:
             return self._check_external_tool_availability()
             
-        return {"available": True, "message": "内置插件"}
+        return self._store_availability_snapshot({"available": True, "message": "内置插件"})
     
     def _check_external_tool_availability(self) -> Dict[str, Any]:
-        """检查外部工具可用性的辅助方法"""
+        """检查外部工具可用性的辅助方法（通过单次状态查询获取可用性、版本和路径）"""
         try:
-            # 延迟导入以避免循环依赖
-            from app.container import AppContainer
-            manager = AppContainer().external_tool_manager
-            tool = manager.get_tool(self.external_tool)
+            tool = self._get_external_tool()
             
             if not tool:
-                 return {
+                return self._store_availability_snapshot({
                     "available": False,
                     "path": "",
                     "version": "",
                     "message": f"未知的外部工具依赖: {self.external_tool}"
-                }
+                })
 
+            if hasattr(tool, "get_status_info"):
+                status_info = tool.get_status_info()
+                return self._store_availability_snapshot(
+                    self._build_external_tool_status(tool, status_info)
+                )
+
+            # 兼容未实现 get_status_info() 的简化测试桩
             is_available = tool.is_available()
             version = tool.get_version() if is_available else ""
             
-            return {
+            return self._store_availability_snapshot({
                 "available": is_available,
                 "path": tool.get_executable_path() if is_available else "",
                 "version": version,
                 "message": f"已安装 {tool.name} {version}" if is_available else f"未找到 {tool.name}，请下载安装"
-            }
+            })
         except ImportError:
             # 兼容测试环境或非容器环境
-            return {
+            return self._store_availability_snapshot({
                 "available": False,
                 "message": "无法访问应用容器"
-            }
+            })
         except Exception as e:
-            return {
+            return self._store_availability_snapshot({
                 "available": False,
                 "message": f"依赖检查出错: {str(e)}"
-            }
+            })
+
+    def refresh_availability_async(
+        self,
+        callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ):
+        """非阻塞刷新插件可用性，并在完成后保存快照并触发回调。
+
+        对于依赖外部工具的插件，委托 ExternalTool.refresh_status_async() 在后台线程解析；
+        对于内置插件，直接在内存中完成检查并立即回调。
+        """
+        if not self.requires_external or not self.external_tool:
+            result = self._store_availability_snapshot(self.check_availability())
+            if callback is not None:
+                callback(result)
+            return None
+
+        try:
+            tool = self._get_external_tool()
+        except ImportError:
+            result = self._store_availability_snapshot({
+                "available": False,
+                "message": "无法访问应用容器",
+            })
+            if callback is not None:
+                callback(result)
+            return None
+        except Exception as e:
+            result = self._store_availability_snapshot({
+                "available": False,
+                "message": f"依赖检查出错: {str(e)}",
+            })
+            if callback is not None:
+                callback(result)
+            return None
+
+        if not tool:
+            result = self._store_availability_snapshot({
+                "available": False,
+                "path": "",
+                "version": "",
+                "message": f"未知的外部工具依赖: {self.external_tool}",
+            })
+            if callback is not None:
+                callback(result)
+            return None
+
+        def _on_tool_status(status_info: Optional[Dict[str, Any]]):
+            result = self._store_availability_snapshot(
+                self._build_external_tool_status(tool, status_info)
+            )
+            if callback is not None:
+                callback(result)
+
+        return tool.refresh_status_async(_on_tool_status)
 
     @property
     def is_available(self) -> bool:
-        # 移除缓存，每次实时检查，以便响应 ExternalToolManager 的状态变更
+        # 保留同步实时检查契约，以便 CLI 与同步调用方感知 ExternalToolManager 的状态变更
         result = self.check_availability()
         return result.get("available", False)
     
