@@ -364,6 +364,186 @@ def test_image_to_pdf_merge_mid_batch_failure_is_atomic(tmp_path, failure_kind):
     assert existing_out.read_bytes() == sentinel, f"{failure_kind} 中途失败不应破坏已有目标文件"
 
 
+def _extract_first_xobject_image(page):
+    xobjects = page["/Resources"]["/XObject"].get_object()
+    image_ref = next(iter(xobjects.values()))
+    return image_ref.get_object()
+
+
+@pytest.mark.parametrize("merge", [True, False])
+@pytest.mark.parametrize("orientation", [None, 1])
+def test_image_to_pdf_baseline_rgb_jpeg_passthrough_skips_decode_and_reencode(
+    tmp_path, monkeypatch, merge, orientation
+):
+    """回归测试：基线 RGB JPEG（无 EXIF 或方向=1）在合并/单图模式下零解码直通，精确嵌入原始字节。"""
+    src = tmp_path / f"photo_ori_{orientation}.jpg"
+    img = Image.new("RGB", (180, 120), (35, 110, 210))
+    for x in range(0, 180, 10):
+        for y in range(0, 120, 10):
+            img.putpixel((x, y), ((x * 3) % 256, (y * 5) % 256, (x + y) % 256))
+    save_kwargs = {"format": "JPEG", "quality": 92}
+    if orientation is not None:
+        exif = img.getexif()
+        exif[274] = orientation
+        save_kwargs["exif"] = exif
+    img.save(src, **save_kwargs)
+    raw_jpeg_bytes = src.read_bytes()
+
+    def forbid_load(self):
+        raise AssertionError("基线 RGB JPEG 直通路径不应调用 Image.Image.load()")
+
+    def forbid_save(self, *args, **kwargs):
+        raise AssertionError("基线 RGB JPEG 直通路径不应调用 Image.Image.save()")
+
+    out_target = tmp_path / "merged.pdf" if merge else tmp_path / "single_out"
+    events = []
+    with monkeypatch.context() as mp:
+        mp.setattr(Image.Image, "load", forbid_load)
+        mp.setattr(Image.Image, "save", forbid_save)
+        ImageToPdfConverter().convert(
+            [str(src)],
+            str(out_target),
+            merge=merge,
+            on_finished=lambda ok, msg: events.append((ok, msg)),
+        )
+
+    assert events and events[0][0] is True, f"直通转换失败：{events}"
+    pdf_path = out_target if merge else out_target / f"{src.stem}.pdf"
+    assert pdf_path.exists()
+
+    reader = PdfReader(str(pdf_path))
+    assert len(reader.pages) == 1
+    page = reader.pages[0]
+    assert float(page.mediabox.width) == pytest.approx(180 * 72.0 / 100.0, abs=0.1)
+    assert float(page.mediabox.height) == pytest.approx(120 * 72.0 / 100.0, abs=0.1)
+
+    xobj = _extract_first_xobject_image(page)
+    assert xobj["/Filter"] == "/DCTDecode"
+    assert xobj["/ColorSpace"] == "/DeviceRGB"
+    assert int(xobj["/BitsPerComponent"]) == 8
+    assert xobj.get_data() == raw_jpeg_bytes, "直通嵌入的 DCTDecode 流必须与输入 JPEG 字节完全一致"
+
+
+@pytest.mark.parametrize("merge", [True, False])
+@pytest.mark.parametrize(
+    "case_name",
+    ["progressive_jpg", "grayscale_jpg", "cmyk_jpg", "exif_rotated_jpg", "rgba_png", "webp"],
+)
+def test_image_to_pdf_ineligible_inputs_fallback_safely(tmp_path, merge, case_name):
+    """回归测试：渐进式/灰度/CMYK/EXIF旋转 JPEG 及 PNG/WebP 均安全回退编码，不触发直通。"""
+    if case_name == "progressive_jpg":
+        src = tmp_path / "progressive.jpg"
+        Image.new("RGB", (64, 48), (180, 40, 60)).save(src, format="JPEG", quality=90, progressive=True)
+    elif case_name == "grayscale_jpg":
+        src = tmp_path / "gray.jpg"
+        Image.new("L", (64, 48), 160).save(src, format="JPEG", quality=90)
+    elif case_name == "cmyk_jpg":
+        src = tmp_path / "cmyk.jpg"
+        Image.new("CMYK", (64, 48), (0, 255, 255, 0)).save(src, format="JPEG", quality=90)
+    elif case_name == "exif_rotated_jpg":
+        src = tmp_path / "rotated.jpg"
+        img = Image.new("RGB", (64, 48), (40, 180, 90))
+        exif = img.getexif()
+        exif[274] = 6
+        img.save(src, format="JPEG", quality=95, exif=exif)
+    elif case_name == "rgba_png":
+        src = tmp_path / "alpha.png"
+        _make_transparent_png(src, "RGBA")
+    elif case_name == "webp":
+        src = tmp_path / "sample.webp"
+        Image.new("RGB", (64, 48), (30, 90, 210)).save(src, format="WEBP")
+    else:
+        raise AssertionError(f"Unknown case: {case_name}")
+
+    raw_bytes = src.read_bytes()
+    out_target = tmp_path / f"{case_name}.pdf" if merge else tmp_path / f"single_{case_name}"
+    events = []
+    ImageToPdfConverter().convert(
+        [str(src)],
+        str(out_target),
+        merge=merge,
+        on_finished=lambda ok, msg: events.append((ok, msg)),
+    )
+
+    assert events and events[0][0] is True, f"{case_name} (merge={merge}) 回退转换失败：{events}"
+    pdf_path = out_target if merge else out_target / f"{src.stem}.pdf"
+    assert pdf_path.exists()
+
+    reader = PdfReader(str(pdf_path))
+    assert len(reader.pages) == 1
+    xobj = _extract_first_xobject_image(reader.pages[0])
+    assert xobj["/Filter"] == "/DCTDecode"
+    assert xobj["/ColorSpace"] == "/DeviceRGB"
+    assert int(xobj["/BitsPerComponent"]) == 8
+    assert xobj.get_data() != raw_bytes, f"{case_name} 不应走原始字节直通路径"
+
+
+def test_image_to_pdf_truncated_jpeg_fails_safely_in_merge_and_single_modes(tmp_path):
+    """回归测试：截断 JPEG 必须被直通校验拒绝，且在合并模式下原子回滚、单图模式下隔离失败。"""
+    good_jpg = tmp_path / "good.jpg"
+    Image.new("RGB", (80, 60), (20, 120, 200)).save(good_jpg, format="JPEG", quality=90)
+    full_bytes = good_jpg.read_bytes()
+
+    truncated_jpg = tmp_path / "truncated.jpg"
+    truncated_jpg.write_bytes(full_bytes[:-20])
+
+    # 合并模式：遇到截断 JPEG 失败且不产出残缺 PDF
+    merged_out = tmp_path / "merged_truncated.pdf"
+    merge_events = []
+    ImageToPdfConverter().convert(
+        [str(good_jpg), str(truncated_jpg)],
+        str(merged_out),
+        merge=True,
+        on_finished=lambda ok, msg: merge_events.append((ok, msg)),
+    )
+    assert len(merge_events) == 1 and merge_events[0][0] is False
+    assert not merged_out.exists(), "合并模式遇到截断 JPEG 不应残留 PDF"
+
+    # 单文件模式：good.jpg 成功产出直通 PDF，truncated.jpg 独立失败且不产出 PDF
+    single_dir = tmp_path / "single_truncated"
+    single_events = []
+    ImageToPdfConverter().convert(
+        [str(good_jpg), str(truncated_jpg)],
+        str(single_dir),
+        merge=False,
+        on_finished=lambda ok, msg: single_events.append((ok, msg)),
+    )
+    assert len(single_events) == 1 and single_events[0][0] is False
+    assert "成功 1" in single_events[0][1] and "失败 1" in single_events[0][1]
+    assert (single_dir / "good.pdf").exists()
+    assert not (single_dir / "truncated.pdf").exists()
+    good_xobj = _extract_first_xobject_image(PdfReader(str(single_dir / "good.pdf")).pages[0])
+    assert good_xobj.get_data() == full_bytes
+
+
+def test_baseline_rgb_jpeg_bytes_validator_rejects_malformed_and_unsupported_streams(tmp_path):
+    """单元测试：校验原始 JPEG 字节流对 SOI/EOI/尾随垃圾/非基线帧/尺寸不匹配的严格校验。"""
+    valid_path = tmp_path / "valid.jpg"
+    Image.new("RGB", (32, 24), (10, 20, 30)).save(valid_path, format="JPEG", quality=88)
+    valid_bytes = valid_path.read_bytes()
+
+    prog_path = tmp_path / "prog.jpg"
+    Image.new("RGB", (32, 24), (10, 20, 30)).save(prog_path, format="JPEG", quality=88, progressive=True)
+    prog_bytes = prog_path.read_bytes()
+
+    validate = ImageToPdfConverter._is_valid_baseline_rgb_jpeg_bytes
+    assert validate(valid_bytes, expected_size=(32, 24)) is True
+    assert validate(valid_bytes, expected_size=(64, 24)) is False
+    assert validate(b"\x00\x00" + valid_bytes[2:]) is False  # bad SOI
+    assert validate(valid_bytes[:-2]) is False  # missing EOI
+    assert validate(valid_bytes + b"\x00") is False  # trailing garbage after EOI
+    assert validate(prog_bytes, expected_size=(32, 24)) is False  # SOF2 progressive
+    # SOF0 replaced with SOF1 (extended sequential)
+    sof0_idx = valid_bytes.find(b"\xff\xc0")
+    assert sof0_idx != -1
+    sof1_bytes = valid_bytes[:sof0_idx] + b"\xff\xc1" + valid_bytes[sof0_idx + 2:]
+    assert validate(sof1_bytes, expected_size=(32, 24)) is False
+    # Truncated segment length inside header
+    assert validate(b"\xff\xd8\xff\xe0\x00\x20\xff\xd9") is False
+    # Valid SOI + EOI without SOF0/SOS
+    assert validate(b"\xff\xd8\xff\xd9") is False
+
+
 # ---------- 12. ColorExtractor：纯色图取主色（内存分析，无产出文件） ----------
 
 

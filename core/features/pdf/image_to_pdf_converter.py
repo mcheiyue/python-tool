@@ -8,6 +8,25 @@ from core.utils.atomic_output import atomic_output
 
 
 class ImageToPdfConverter:
+    _EXIF_ORIENTATION_TAG = 274
+    _UNSUPPORTED_JPEG_MARKERS = frozenset(
+        {
+            0xC1,
+            0xC2,
+            0xC3,
+            0xC5,
+            0xC6,
+            0xC7,
+            0xC9,
+            0xCA,
+            0xCB,
+            0xCC,
+            0xCD,
+            0xCE,
+            0xCF,
+        }
+    )
+
     def convert(self, image_paths, output_path, merge=True, *, on_log=None, on_finished=None):
         """
         将图片转换为 PDF
@@ -56,23 +75,149 @@ class ImageToPdfConverter:
             return img.convert('RGB')
         return img.copy() if copy_rgb else img
 
-    def _convert_merge(self, image_paths, output_file, on_log, on_finished):
+    @classmethod
+    def _can_passthrough_jpeg_header(cls, img) -> bool:
+        """仅检查头部元数据，判断是否满足基线 RGB JPEG 直通条件（不触发像素解码）。"""
+        if img.format != "JPEG" or img.mode != "RGB":
+            return False
+        if img.info.get("progressive") or img.info.get("progression"):
+            return False
+        try:
+            orientation = img.getexif().get(cls._EXIF_ORIENTATION_TAG)
+        except Exception:
+            return False
+        return orientation in (None, 1)
+
+    @classmethod
+    def _is_valid_baseline_rgb_jpeg_bytes(cls, data: bytes, expected_size=None) -> bool:
+        """严格校验原始字节流是否为合法且完整的基线 8-bit 3 通道 JPEG。"""
+        length = len(data)
+        if length < 4 or data[:2] != b"\xff\xd8" or data[-2:] != b"\xff\xd9":
+            return False
+
+        pos = 2
+        has_sof0 = False
+        has_sos = False
+
+        while pos < length:
+            if data[pos] != 0xFF:
+                return False
+            while pos < length and data[pos] == 0xFF:
+                pos += 1
+            if pos >= length:
+                return False
+
+            marker = data[pos]
+            pos += 1
+
+            if marker == 0xD9:
+                return has_sof0 and has_sos and pos == length
+            if marker == 0x01:
+                continue
+            if marker == 0x00 or marker == 0xD8 or 0xD0 <= marker <= 0xD7:
+                return False
+
+            if pos + 2 > length:
+                return False
+            seg_len = (data[pos] << 8) | data[pos + 1]
+            if seg_len < 2 or pos + seg_len > length:
+                return False
+
+            if marker == 0xC0:
+                if has_sof0 or seg_len != 17:
+                    return False
+                precision = data[pos + 2]
+                height = (data[pos + 3] << 8) | data[pos + 4]
+                width = (data[pos + 5] << 8) | data[pos + 6]
+                num_components = data[pos + 7]
+                if precision != 8 or num_components != 3 or width <= 0 or height <= 0:
+                    return False
+                if expected_size is not None and (width, height) != expected_size:
+                    return False
+                has_sof0 = True
+                pos += seg_len
+                continue
+
+            if marker in cls._UNSUPPORTED_JPEG_MARKERS:
+                return False
+
+            if marker == 0xDA:
+                if not has_sof0 or seg_len < 8:
+                    return False
+                num_scan_components = data[pos + 2]
+                if num_scan_components < 1 or seg_len != 6 + 2 * num_scan_components:
+                    return False
+                has_sos = True
+                pos += seg_len
+
+                while True:
+                    ff_pos = data.find(b"\xff", pos)
+                    if ff_pos == -1 or ff_pos + 1 >= length:
+                        return False
+                    next_pos = ff_pos + 1
+                    next_byte = data[next_pos]
+                    if next_byte == 0x00 or 0xD0 <= next_byte <= 0xD7:
+                        pos = next_pos + 1
+                        continue
+                    if next_byte == 0xFF:
+                        while next_pos < length and data[next_pos] == 0xFF:
+                            next_pos += 1
+                        if next_pos >= length:
+                            return False
+                        next_byte = data[next_pos]
+                        if next_byte == 0x00:
+                            return False
+                        if 0xD0 <= next_byte <= 0xD7:
+                            pos = next_pos + 1
+                            continue
+                        pos = next_pos - 1
+                        break
+                    pos = ff_pos
+                    break
+                continue
+
+            pos += seg_len
+
+        return False
+
+    def _read_image_jpeg_payload(self, path):
+        with Image.open(path) as img:
+            if self._can_passthrough_jpeg_header(img):
+                width, height = img.size
+                with open(path, "rb") as raw_file:
+                    raw_bytes = raw_file.read()
+                if self._is_valid_baseline_rgb_jpeg_bytes(raw_bytes, expected_size=(width, height)):
+                    return raw_bytes, width, height
+
+            converted_img = self._prepare_rgb_image(img, copy_rgb=False)
+            try:
+                width, height = converted_img.size
+                jpeg_buffer = io.BytesIO()
+                converted_img.save(jpeg_buffer, format="JPEG")
+                jpeg_bytes = jpeg_buffer.getvalue()
+                jpeg_buffer.close()
+                return jpeg_bytes, width, height
+            finally:
+                if converted_img is not img:
+                    converted_img.close()
+
+    def _write_pdf_from_images(
+        self,
+        image_paths,
+        output_file,
+        *,
+        on_log=None,
+        log_before_finalize=False,
+        resolution=100.0,
+    ):
         def log(msg):
             if on_log:
                 on_log(msg)
 
-        def finished(ok, msg):
-            if on_finished:
-                on_finished(ok, msg)
-
-        log(f"正在准备合并 {len(image_paths)} 张图片...")
-
-        # 确保输出目录存在
         output_dir = os.path.dirname(output_file)
         if output_dir and not os.path.exists(output_dir):
             os.makedirs(output_dir, exist_ok=True)
 
-        resolution = 100.0
         with atomic_output(output_file) as stream:
             pdf = PdfParser.PdfParser(
                 f=stream,
@@ -104,17 +249,7 @@ class ImageToPdfConverter:
 
                 for page_ref, contents_ref, path in zip(page_refs, contents_refs, image_paths):
                     log(f"处理图片: {os.path.basename(path)}")
-                    with Image.open(path) as img:
-                        converted_img = self._prepare_rgb_image(img, copy_rgb=False)
-                        try:
-                            width, height = converted_img.size
-                            jpeg_buffer = io.BytesIO()
-                            converted_img.save(jpeg_buffer, format="JPEG")
-                            jpeg_bytes = jpeg_buffer.getvalue()
-                            jpeg_buffer.close()
-                        finally:
-                            if converted_img is not img:
-                                converted_img.close()
+                    jpeg_bytes, width, height = self._read_image_jpeg_payload(path)
 
                     image_ref = pdf.write_obj(
                         None,
@@ -149,11 +284,31 @@ class ImageToPdfConverter:
                     )
                     pdf.write_obj(contents_ref, stream=page_contents)
 
-                log("正在生成 PDF 文件...")
+                if log_before_finalize:
+                    log("正在生成 PDF 文件...")
                 pdf.write_xref_and_trailer()
                 stream.flush()
             finally:
                 pdf.close()
+
+    def _convert_merge(self, image_paths, output_file, on_log, on_finished):
+        def log(msg):
+            if on_log:
+                on_log(msg)
+
+        def finished(ok, msg):
+            if on_finished:
+                on_finished(ok, msg)
+
+        log(f"正在准备合并 {len(image_paths)} 张图片...")
+
+        self._write_pdf_from_images(
+            image_paths,
+            output_file,
+            on_log=on_log,
+            log_before_finalize=True,
+            resolution=100.0,
+        )
 
         log(f"成功生成: {os.path.basename(output_file)}")
         finished(True, output_file)
@@ -174,20 +329,17 @@ class ImageToPdfConverter:
             success_count = 0
             for path in image_paths:
                 try:
-                    log(f"处理图片: {os.path.basename(path)}")
-                    with Image.open(path) as img:
-                        converted_img = self._prepare_rgb_image(img, copy_rgb=False)
+                    base_name = os.path.splitext(os.path.basename(path))[0]
+                    output_file = os.path.join(output_dir, f"{base_name}.pdf")
+                    self._write_pdf_from_images(
+                        [path],
+                        output_file,
+                        on_log=on_log,
+                        log_before_finalize=False,
+                        resolution=100.0,
+                    )
+                    success_count += 1
 
-                        base_name = os.path.splitext(os.path.basename(path))[0]
-                        output_file = os.path.join(output_dir, f"{base_name}.pdf")
-                        
-                        try:
-                            converted_img.save(output_file, "PDF", resolution=100.0)
-                        finally:
-                            if converted_img is not img:
-                                converted_img.close()
-                        success_count += 1
-                    
                 except Exception as e:
                     log(f"转换 {os.path.basename(path)} 失败: {str(e)}")
 
