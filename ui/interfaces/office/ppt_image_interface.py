@@ -5,7 +5,15 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, ComboBox,
                             PushButton, PrimaryPushButton, TextEdit, LineEdit, 
                             FluentIcon as FIF)
-from ui.widgets.notifications import notify_success, notify_warning
+from ui.widgets.notifications import (
+    DEFAULT_STATUS_ANNOUNCE_INTERVAL_SEC,
+    DEFAULT_STATUS_ANNOUNCE_PERCENT_STEP,
+    announce_status,
+    clear_status_announce_throttle,
+    notify_success,
+    notify_warning,
+    set_status_text,
+)
 
 from core.features.office.ppt_image_exporter import PPTImageExporter
 from ui.accessibility import apply_accessible_metadata, bind_label
@@ -141,6 +149,8 @@ class PPTImageInterface(QWidget):
         
         self.start_btn.setEnabled(False)
         self.log_text.clear()
+        clear_status_announce_throttle(self, "export_progress")
+        announce_status(self, f"开始导出 {len(files)} 个 PPT 文件...", assertive=False)
         
         fmt = self.format_combo.currentText()
         
@@ -154,9 +164,21 @@ class PPTImageInterface(QWidget):
         self.thread.start()
 
     def update_progress(self, curr, total, msg):
-        self.start_btn.setText(f"处理中... {curr}/{total}")
+        text = f"处理中... {curr}/{total}"
+        percent = int(curr * 100 / total) if total > 0 else None
+        set_status_text(
+            self.start_btn,
+            text,
+            target=self,
+            assertive=False,
+            throttle_sec=DEFAULT_STATUS_ANNOUNCE_INTERVAL_SEC,
+            throttle_key="export_progress",
+            percent=percent,
+            percent_step=DEFAULT_STATUS_ANNOUNCE_PERCENT_STEP,
+        )
 
     def on_finished(self, success, fail):
+        clear_status_announce_throttle(self, "export_progress")
         self.start_btn.setEnabled(True)
         self.start_btn.setText("开始转换")
         if fail > 0: notify_warning("完成", f"成功 {success}, 失败 {fail}", parent=self)

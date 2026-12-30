@@ -12,6 +12,16 @@ from core.external_tools.manager import ExternalToolManager
 from ui.threads import WorkerThread
 from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.design_system import Colors, bind_theme_change
+from ui.widgets.notifications import (
+    DEFAULT_STATUS_ANNOUNCE_INTERVAL_SEC,
+    DEFAULT_STATUS_ANNOUNCE_PERCENT_STEP,
+    announce_status,
+    clear_status_announce_throttle,
+    notify_error,
+    notify_success,
+    notify_warning,
+    set_status_text,
+)
 
 class WordMarkdownInterface(QWidget):
     """Word ↔ Markdown 转换界面"""
@@ -194,19 +204,23 @@ class WordMarkdownInterface(QWidget):
     def start_convert(self):
         files = self.file_list.get_files(existing_only=True)
         if not files:
-            self.status_label.setText("请先添加文件")
+            set_status_text(self.status_label, "请先添加文件", target=self, announce=False)
+            notify_warning("提示", "请先添加文件", parent=self)
             return
             
         if self._pandoc_checking:
-            self.status_label.setText("正在检测 Pandoc，请稍候...")
+            set_status_text(self.status_label, "正在检测 Pandoc，请稍候...", target=self, announce=False)
+            notify_warning("提示", "正在检测 Pandoc，请稍候...", parent=self)
             return
 
         if not self._pandoc_available:
-            self.status_label.setText("Pandoc 未安装，无法转换")
+            set_status_text(self.status_label, "Pandoc 未安装，无法转换", target=self, announce=False)
+            notify_error("错误", "Pandoc 未安装，无法转换", parent=self)
             return
             
         self.convert_btn.setEnabled(False)
-        self.status_label.setText("正在转换...")
+        clear_status_announce_throttle(self, "progress")
+        set_status_text(self.status_label, "正在转换...", target=self, assertive=False)
         
         is_docx_to_md = self.mode_combo.currentIndex() == 0
         output_dir = os.path.dirname(files[0])
@@ -231,11 +245,29 @@ class WordMarkdownInterface(QWidget):
         self.thread.start()
             
     def on_progress(self, current, total, msg):
-        self.status_label.setText(f"[{current}/{total}] {msg}")
+        percent = int(current * 100 / total) if total > 0 else None
+        set_status_text(
+            self.status_label,
+            f"[{current}/{total}] {msg}",
+            target=self,
+            assertive=False,
+            throttle_sec=DEFAULT_STATUS_ANNOUNCE_INTERVAL_SEC,
+            throttle_key="progress",
+            percent=percent,
+            percent_step=DEFAULT_STATUS_ANNOUNCE_PERCENT_STEP,
+        )
         
     def on_finished(self, success, fail):
         self.convert_btn.setEnabled(self._pandoc_available)
-        self.status_label.setText(f"任务完成: 成功 {success}, 失败 {fail}")
+        clear_status_announce_throttle(self, "progress")
+        summary = f"任务完成: 成功 {success}, 失败 {fail}"
+        set_status_text(self.status_label, summary, target=self, announce=False)
+        if fail > 0 and success == 0:
+            notify_error("转换失败", summary, parent=self)
+        elif fail > 0:
+            notify_warning("转换完成", summary, parent=self)
+        else:
+            notify_success("转换完成", summary, parent=self)
         
     def on_log(self, msg):
         print(f"[WordMarkdown] {msg}")
@@ -259,7 +291,11 @@ class WordMarkdownInterface(QWidget):
         else:
             self.error_label.show()
         if self.status_label.text() == "正在检测 Pandoc…":
-            self.status_label.setText("")
+            set_status_text(self.status_label, "", target=self, announce=False)
+        if is_available:
+            announce_status(self, "Pandoc 已就绪", assertive=False)
+        else:
+            announce_status(self, self.error_label.text(), assertive=True)
 
     def update_pandoc_status(self):
         """异步更新 Pandoc 状态，避免阻塞主线程"""
@@ -269,7 +305,7 @@ class WordMarkdownInterface(QWidget):
         self._pandoc_checking = True
         self.convert_btn.setEnabled(False)
         self.error_label.hide()
-        self.status_label.setText("正在检测 Pandoc…")
+        set_status_text(self.status_label, "正在检测 Pandoc…", target=self, assertive=False)
 
         pandoc_tool = getattr(self.converter, "pandoc_tool", None)
         if pandoc_tool is None:

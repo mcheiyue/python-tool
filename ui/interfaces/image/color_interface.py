@@ -1,7 +1,7 @@
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QScrollArea, QGridLayout, QFileDialog
 from PyQt6.QtCore import Qt, pyqtSignal
 from qfluentwidgets import SubtitleLabel, BodyLabel, Slider, PushButton, CardWidget
-from ui.widgets.notifications import notify_error, notify_success
+from ui.widgets.notifications import announce_status, notify_error, notify_success
 
 from core.features.image.color_extractor import ColorExtractor
 from ui.accessibility import bind_label
@@ -100,6 +100,7 @@ class ColorInterface(QWidget):
         self.loading_label = BodyLabel("正在分析图片颜色...", self)
         self.loading_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.grid_layout.addWidget(self.loading_label, 0, 0)
+        announce_status(self, "正在分析图片颜色...", assertive=False)
 
         self.thread = WorkerThread(
             partial(self.extractor.extract, path, n_colors),
@@ -143,6 +144,8 @@ class ColorInterface(QWidget):
             if col >= max_cols:
                 col = 0
                 row += 1
+
+        notify_success("提取完成", f"已提取 {len(results)} 种主色调", parent=self)
 
     def export_color_bar(self):
         if not hasattr(self, 'color_bar') or not self.color_bar:

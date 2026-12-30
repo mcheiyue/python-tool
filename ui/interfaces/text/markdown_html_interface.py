@@ -12,6 +12,16 @@ from ui.widgets.drag_drop_list import DragDropListWidget
 from core.external_tools.manager import ExternalToolManager
 from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.threads import WorkerThread
+from ui.widgets.notifications import (
+    DEFAULT_STATUS_ANNOUNCE_INTERVAL_SEC,
+    DEFAULT_STATUS_ANNOUNCE_PERCENT_STEP,
+    announce_status,
+    clear_status_announce_throttle,
+    notify_error,
+    notify_success,
+    notify_warning,
+    set_status_text,
+)
 
 class MarkdownHtmlInterface(QWidget):
     """Markdown ↔ HTML 转换界面"""
@@ -174,11 +184,13 @@ class MarkdownHtmlInterface(QWidget):
     def start_convert(self):
         files = self.file_list.get_files(existing_only=True)
         if not files:
-            self.status_label.setText("请先添加文件")
+            set_status_text(self.status_label, "请先添加文件", target=self, announce=False)
+            notify_warning("提示", "请先添加文件", parent=self)
             return
             
         self.convert_btn.setEnabled(False)
-        self.status_label.setText("正在转换...")
+        clear_status_announce_throttle(self, "progress")
+        set_status_text(self.status_label, "正在转换...", target=self, assertive=False)
         
         use_pandoc = self.use_pandoc_check.isChecked()
         include_css = self.include_css_check.isChecked()
@@ -208,11 +220,29 @@ class MarkdownHtmlInterface(QWidget):
         self.worker.start()
             
     def on_progress(self, current, total, msg):
-        self.status_label.setText(f"[{current}/{total}] {msg}")
+        percent = int(current * 100 / total) if total > 0 else None
+        set_status_text(
+            self.status_label,
+            f"[{current}/{total}] {msg}",
+            target=self,
+            assertive=False,
+            throttle_sec=DEFAULT_STATUS_ANNOUNCE_INTERVAL_SEC,
+            throttle_key="progress",
+            percent=percent,
+            percent_step=DEFAULT_STATUS_ANNOUNCE_PERCENT_STEP,
+        )
         
     def on_finished(self, success, fail):
         self.convert_btn.setEnabled(True)
-        self.status_label.setText(f"任务完成: 成功 {success}, 失败 {fail}")
+        clear_status_announce_throttle(self, "progress")
+        summary = f"任务完成: 成功 {success}, 失败 {fail}"
+        set_status_text(self.status_label, summary, target=self, announce=False)
+        if fail > 0 and success == 0:
+            notify_error("转换失败", summary, parent=self)
+        elif fail > 0:
+            notify_warning("转换完成", summary, parent=self)
+        else:
+            notify_success("转换完成", summary, parent=self)
         
     def on_log(self, msg):
         print(f"[MarkdownHtml] {msg}")
@@ -234,8 +264,10 @@ class MarkdownHtmlInterface(QWidget):
         if not is_available:
             self.use_pandoc_check.setChecked(False)
             self.use_pandoc_check.setText("使用 Pandoc 引擎 (未启用或未安装)")
+            announce_status(self, "Pandoc 引擎未启用或未安装", assertive=False)
         else:
             self.use_pandoc_check.setText("使用 Pandoc 引擎 (支持高级排版，需安装 Pandoc)")
+            announce_status(self, "Pandoc 引擎已就绪", assertive=False)
 
     def update_pandoc_ui(self):
         """异步更新 Pandoc UI 状态，避免阻塞主线程"""
@@ -244,6 +276,7 @@ class MarkdownHtmlInterface(QWidget):
         self._pandoc_available = False
         self.use_pandoc_check.setEnabled(False)
         self.use_pandoc_check.setText("使用 Pandoc 引擎 (检测中...)")
+        announce_status(self, "正在检测 Pandoc 引擎", assertive=False)
 
         pandoc_tool = getattr(self.converter, "pandoc_tool", None)
         if pandoc_tool is None:

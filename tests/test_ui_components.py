@@ -342,9 +342,113 @@ def test_ui_widgets_exports_notification_helpers():
         notify_info,
         notify_success,
         notify_warning,
+        set_status_text,
     )
 
     assert all(
         callable(fn)
-        for fn in (notify_error, notify_warning, notify_success, notify_info, announce_status)
+        for fn in (
+            notify_error,
+            notify_warning,
+            notify_success,
+            notify_info,
+            announce_status,
+            set_status_text,
+        )
     )
+
+
+def test_set_status_text_throttling_politeness_focus_and_fallback(qtbot, monkeypatch):
+    """set_status_text 应更新文本、支持礼貌/断言级别与节流、保持焦点并兼容 QAccessibleEvent 回退。"""
+    from PyQt6.QtWidgets import QLabel, QLineEdit, QVBoxLayout, QWidget
+    import ui.widgets.notifications as notif
+
+    notif.clear_status_announce_throttle()
+    events, fake_qa, fake_announce, fake_event = _make_fake_qaccessible(with_announcement_event=True)
+    monkeypatch.setattr(notif, "QAccessible", fake_qa)
+    monkeypatch.setattr(notif, "QAccessibleAnnouncementEvent", fake_announce)
+    monkeypatch.setattr(notif, "QAccessibleEvent", fake_event)
+
+    fake_now = [200.0]
+    monkeypatch.setattr(notif.time, "time", lambda: fake_now[0])
+
+    host = QWidget()
+    layout = QVBoxLayout(host)
+    edit = QLineEdit(host)
+    label = QLabel("", host)
+    layout.addWidget(edit)
+    layout.addWidget(label)
+    qtbot.addWidget(host)
+    host.show()
+    edit.setFocus()
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is edit
+
+    # 1. 非节流礼貌与断言播报 + 焦点保持
+    assert notif.set_status_text(label, "正在检测 Pandoc…", target=host, assertive=False) is True
+    assert label.text() == "正在检测 Pandoc…"
+    assert len(events) == 1
+    assert events[-1].politeness == "Polite"
+    assert QApplication.focusWidget() is edit
+
+    assert notif.set_status_text(label, "Pandoc 未安装", target=host, assertive=True) is True
+    assert label.text() == "Pandoc 未安装"
+    assert len(events) == 2
+    assert events[-1].politeness == "Assertive"
+    assert QApplication.focusWidget() is edit
+
+    # 2. 空文本与 announce=False 只更新标签，不触发播报
+    assert notif.set_status_text(label, "", target=host) is False
+    assert label.text() == ""
+    assert notif.set_status_text(label, "仅视觉更新", target=host, announce=False) is False
+    assert label.text() == "仅视觉更新"
+    assert len(events) == 2
+
+    # 3. 节流：首次播报，中间快速增量抑制，达到 20% 步长 / 3 秒间隔 / 100% 完成时播报
+    events.clear()
+    assert notif.set_status_text(
+        label, "[1/100] a.docx", target=host, throttle_sec=3.0, throttle_key="prog", percent=1, percent_step=20
+    ) is True
+    assert len(events) == 1
+
+    for i in range(2, 21):
+        fake_now[0] += 0.05
+        announced = notif.set_status_text(
+            label, f"[{i}/100] f{i}.docx", target=host, throttle_sec=3.0, throttle_key="prog", percent=i, percent_step=20
+        )
+        assert announced is False
+    assert label.text() == "[20/100] f20.docx"
+    assert len(events) == 1
+
+    # 达到 +20% 步长 (21 - 1 == 20)
+    assert notif.set_status_text(
+        label, "[21/100] f21.docx", target=host, throttle_sec=3.0, throttle_key="prog", percent=21, percent_step=20
+    ) is True
+    assert len(events) == 2
+
+    # 达到 3 秒时间间隔
+    fake_now[0] += 3.5
+    assert notif.set_status_text(
+        label, "[25/100] f25.docx", target=host, throttle_sec=3.0, throttle_key="prog", percent=25, percent_step=20
+    ) is True
+    assert len(events) == 3
+
+    # 达到 100% 强制播报
+    fake_now[0] += 0.1
+    assert notif.set_status_text(
+        label, "[100/100] done.docx", target=host, throttle_sec=3.0, throttle_key="prog", percent=100, percent_step=20
+    ) is True
+    assert len(events) == 4
+    assert QApplication.focusWidget() is edit
+
+    # 4. PyQt6 6.4-6.7 QAccessibleEvent 回退路径
+    fb_events, fb_qa, _, fb_event = _make_fake_qaccessible(with_announcement_event=False)
+    monkeypatch.setattr(notif, "QAccessible", fb_qa)
+    monkeypatch.setattr(notif, "QAccessibleAnnouncementEvent", None)
+    monkeypatch.setattr(notif, "QAccessibleEvent", fb_event)
+
+    assert notif.set_status_text(label, "已就绪", target=host, assertive=False) is True
+    assert fb_events[-1].event_type == "NameChanged"
+    assert notif.set_status_text(label, "组件缺失", target=host, assertive=True) is True
+    assert fb_events[-1].event_type == "Alert"
+    notif.clear_status_announce_throttle()

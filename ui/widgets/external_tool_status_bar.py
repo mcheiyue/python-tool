@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import QHBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, FluentIcon as FIF, IconWidget, PushButton
 
 from ui.design_system import Colors, Margins, bind_theme_change
+from ui.widgets.notifications import set_status_text
 
 
 class ExternalToolStatusBar(QWidget):
@@ -84,7 +85,7 @@ class ExternalToolStatusBar(QWidget):
         self._status_tone = "busy"
         self.status_icon.setIcon(FIF.SYNC)
         self._apply_icon_theme()
-        self.status_label.setText(text)
+        set_status_text(self.status_label, text, target=self, assertive=False)
         self.status_label.setTextColor(Colors.TEXT_MUTED_LIGHT, Colors.TEXT_MUTED_DARK)
         self.action_btn.hide()
 
@@ -93,7 +94,7 @@ class ExternalToolStatusBar(QWidget):
         self._status_tone = "ready"
         self.status_icon.setIcon(FIF.ACCEPT)
         self._apply_icon_theme()
-        self.status_label.setText(text)
+        set_status_text(self.status_label, text, target=self, assertive=False)
         self.status_label.setTextColor(Colors.SUCCESS_LIGHT, Colors.SUCCESS_DARK)
         self.action_btn.hide()
 
@@ -102,7 +103,7 @@ class ExternalToolStatusBar(QWidget):
         self._status_tone = "error"
         self.status_icon.setIcon(FIF.CANCEL)
         self._apply_icon_theme()
-        self.status_label.setText(text)
+        set_status_text(self.status_label, text, target=self, assertive=True)
         self.status_label.setTextColor(Colors.ERROR_LIGHT, Colors.ERROR_DARK)
         if show_btn:
             self.action_btn.show()
