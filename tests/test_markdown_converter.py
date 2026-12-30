@@ -652,8 +652,78 @@ def test_sanitize_pandoc_html_document_handles_multiple_heads_bodies_and_missing
 
     no_head_doc = '<!DOCTYPE html><html lang="fr"><body><p>bonjour</p></body></html>'
     cleaned_no_head = sanitize_pandoc_html_document(no_head_doc)
-    assert cleaned_no_head.startswith('<!DOCTYPE html>\n<html lang="fr">\n<head>\n</head>\n')
-    assert "<body><p>bonjour</p></body>\n</html>\n" in cleaned_no_head
+    assert cleaned_no_head.startswith('<!DOCTYPE html>\n<html lang="fr">\n<head>\n')
+    assert '<meta charset="utf-8">' in cleaned_no_head
+    assert '<meta name="viewport" content="width=device-width, initial-scale=1">' in cleaned_no_head
+    assert '<a class="skip-link" href="#main-content">' in cleaned_no_head
+    assert '<main id="main-content">\n<p>bonjour</p>\n</main>' in cleaned_no_head
+
+
+def test_sanitize_markdown_html_preserves_landmarks_and_valid_th_scope():
+    raw = (
+        '<nav aria-label="toc" onclick="alert(1)"><a href="#sec">目录</a></nav>'
+        '<main><article><section>'
+        '<figure><img src="images/chart.png" alt="图表"><figcaption>说明</figcaption></figure>'
+        '<table><thead><tr>'
+        '<th scope="col">列A</th>'
+        '<th scope="ROW">行1</th>'
+        '<th scope=" colgroup ">列组</th>'
+        '<th scope="rowgroup">行组</th>'
+        '<th scope="invalid-scope">非法</th>'
+        '<th scope="col; onclick=alert(1)">注入</th>'
+        '</tr></thead><tbody><tr><td scope="col">单元格</td></tr></tbody></table>'
+        '</section></article></main>'
+        '<footer><p>页脚</p></footer>'
+    )
+    cleaned = sanitize_markdown_html(raw)
+
+    for tag in ("<nav>", "</nav>", "<main>", "</main>", "<article>", "<section>", "<figure>", "<figcaption>", "<footer>"):
+        assert tag in cleaned
+    assert "onclick" not in cleaned
+    assert '<th scope="col">列A</th>' in cleaned
+    assert '<th scope="row">行1</th>' in cleaned
+    assert '<th scope="colgroup">列组</th>' in cleaned
+    assert '<th scope="rowgroup">行组</th>' in cleaned
+    assert "invalid-scope" not in cleaned
+    assert '<th>非法</th>' in cleaned
+    assert '<th>注入</th>' in cleaned
+    assert '<td scope=' not in cleaned
+
+
+def test_sanitize_pandoc_html_document_unifies_skeleton_and_avoids_nested_main():
+    pandoc_with_main = (
+        '<!DOCTYPE html><html lang="en"><head>'
+        '<meta charset="utf-8" />'
+        '<meta name="generator" content="pandoc" />'
+        '<title>Guide</title>'
+        '<style>.evil{display:none;}</style>'
+        '</head><body>'
+        '<header><h1>Guide</h1></header>'
+        '<nav><a href="#s1">Section 1</a></nav>'
+        '<main><section id="s1"><table><thead><tr><th scope="col">Name</th></tr></thead>'
+        '<tbody><tr><td>Alpha</td></tr></tbody></table></section></main>'
+        '<footer>End</footer>'
+        '</body></html>'
+    )
+    from core.features.text.html_document import build_markdown_css
+
+    cleaned = sanitize_pandoc_html_document(
+        pandoc_with_main,
+        css=build_markdown_css(dark=False, standalone=True),
+    )
+
+    assert cleaned.startswith("<!DOCTYPE html>\n")
+    assert '<html lang="en">\n' in cleaned
+    assert cleaned.lower().count("<main") == 1
+    assert '<main id="main-content">' in cleaned
+    assert '<a class="skip-link" href="#main-content">Skip to main content</a>' in cleaned
+    assert "<nav>" in cleaned and "<footer>" in cleaned and "<section" in cleaned
+    assert '<th scope="col">Name</th>' in cleaned
+    assert '<div class="table-wrap"><table>' in cleaned
+    assert ":focus-visible" in cleaned
+    assert "@media (max-width: 600px)" in cleaned
+    assert "@media (prefers-color-scheme: dark)" in cleaned
+    assert ".evil" not in cleaned
 
 
 def test_md_to_html_pandoc_respects_include_css_flag(tmp_path, monkeypatch):

@@ -514,8 +514,8 @@ def test_markdown_pandoc_branch_differs_from_basic(tmp_path):
     """两分支都产完整 HTML 且载荷都是 (1,0)——必须靠内容判别分支真的换了。
 
     实测判别标记（本机 pandoc 3.12.1）：
-      basic  → 含 `<main>` 与自定义 CSS `-apple-system`，无 pandoc 标记
-      pandoc → 含 `<meta name="generator" content="pandoc ...">` 且注入受信任应用 CSS（替换不受信任的 pandoc 原始 `<style>`），不含 `<main>`
+      basic  → 含 `<main id="main-content">` 与自定义 CSS `-apple-system`，无 pandoc 标记
+      pandoc → 含 `<meta name="generator" content="pandoc ...">`、受信任应用 CSS 与统一 `<main id="main-content">` 骨架
     """
     if not _has_pandoc():
         pytest.skip("pandoc 缺失")
@@ -534,13 +534,13 @@ def test_markdown_pandoc_branch_differs_from_basic(tmp_path):
 
     assert "pandoc" not in basic_html, "basic 分支不应引入 pandoc 标记"
     assert "-apple-system" in basic_html, "basic 分支应含自定义 CSS 模板"
-    assert "<main>" in basic_html, "basic 分支应包含 build_html_document 的 <main> 结构"
+    assert '<main id="main-content">' in basic_html, "basic 分支应包含 build_html_document 的 <main id=\"main-content\"> 结构"
 
     assert 'content="pandoc' in pandoc_html, (
         f"pandoc 分支未走 pandoc，产出与 basic 同源：{pandoc_html[:200]!r}"
     )
     assert "-apple-system" in pandoc_html, "pandoc 分支应注入受信任的应用 CSS 样式表"
-    assert "<main>" not in pandoc_html, "pandoc 分支不应套用 basic 的 <main> 文档骨架"
+    assert '<main id="main-content">' in pandoc_html, "pandoc 分支应共享统一 HTML5 <main id=\"main-content\"> 文档骨架"
 
 
 def test_markdown_pandoc_branch_reports_failure_when_binary_missing(tmp_path, monkeypatch):

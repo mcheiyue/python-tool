@@ -63,8 +63,14 @@ TRACKED_CONTROL_TYPES = {
     "RadioButton",
     "TextEdit",
     "PlainTextEdit",
+    "QTextBrowser",
     "QTableWidget",
     "DragDropListWidget",
+}
+
+# 离屏临时打印控件（不挂载到界面树，不接收键盘焦点或辅助技术访问）
+OFFSCREEN_TEMP_CONTROL_ALLOWLIST = {
+    ("ui/interfaces/text/markdown_interface.py", "export_file", "temp_browser"),
 }
 
 CUSTOM_WIDGET_FILES = [
@@ -132,6 +138,8 @@ def _find_unannotated_controls(path: Path) -> list[str]:
                 continue
             for tgt in sub.targets:
                 tname = _target_name(tgt)
+                if tname and (rel, node.name, tname) in OFFSCREEN_TEMP_CONTROL_ALLOWLIST:
+                    continue
                 if tname and tname not in annotated:
                     violations.append(f"{rel}:{sub.lineno} ({node.name}): {tname} = {ctor}(...)")
     return violations
@@ -426,6 +434,13 @@ def test_markdown_and_clipboard_interfaces_have_visible_bound_combo_labels(qapp)
         assert md_page.format_label.buddy() is md_page.format_combo
         assert md_page.format_combo.accessibleName() == "导出格式"
         assert md_page.editor.accessibleName()
+
+        # MarkdownInterface: init_webview 后 QTextBrowser 必须设置无障碍名称与描述及焦点环样式
+        md_page.init_webview()
+        assert md_page.webview is not None
+        assert md_page.webview.accessibleName()
+        assert md_page.webview.accessibleDescription()
+        assert "QTextBrowser:focus" in md_page.webview.styleSheet()
 
         # ClipboardInterface: save_fmt_combo visible label + buddy
         assert isinstance(cb_page.save_fmt_label, BodyLabel)

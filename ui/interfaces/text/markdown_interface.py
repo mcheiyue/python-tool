@@ -251,6 +251,9 @@ class MarkdownInterface(QWidget):
                     border: 1px solid {border_color};
                     border-radius: 8px;
                 }}
+                QTextBrowser:focus {{
+                    border: 2px solid {focus_color};
+                }}
             """)
             if refresh_preview:
                 self.update_preview()
@@ -259,6 +262,11 @@ class MarkdownInterface(QWidget):
         try:
             self.webview = QTextBrowser()
             self.webview.setOpenExternalLinks(True)
+            apply_accessible_metadata(
+                self.webview,
+                "Markdown 预览",
+                "实时渲染显示当前 Markdown 文档的 HTML 预览内容",
+            )
             self.update_style(refresh_preview=False)
             self.preview_layout.removeWidget(self.placeholder_widget)
             self.placeholder_widget.deleteLater()

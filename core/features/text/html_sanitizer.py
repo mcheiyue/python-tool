@@ -24,6 +24,7 @@ import nh3
 
 from core.features.text.html_document import (
     DEFAULT_HTML_LANG,
+    build_html_document,
     normalize_html_lang,
 )
 
@@ -38,7 +39,9 @@ ALLOWED_TAGS: set[str] = {
     "sup", "sub",
     "dl", "dt", "dd",
     "details", "summary",
-    "input", "label", "header",
+    "input", "label",
+    "header", "main", "nav", "footer", "section", "article",
+    "figure", "figcaption",
 }
 
 # 安全策略：默认不包含行内 style 属性（结合 CLEAN_CONTENT_TAGS 中的 style 标签，
@@ -47,12 +50,14 @@ ALLOWED_ATTRIBUTES: dict[str, set[str]] = {
     "*": {"class", "id", "title"},
     "a": {"href"},
     "img": {"src", "alt", "width", "height"},
-    "th": {"align", "colspan", "rowspan"},
+    "th": {"align", "colspan", "rowspan", "scope"},
     "td": {"align", "colspan", "rowspan"},
     "ol": {"start"},
     "details": {"open"},
     "input": {"type", "checked", "disabled"},
 }
+
+_ALLOWED_TH_SCOPES: set[str] = {"col", "row", "colgroup", "rowgroup"}
 
 # 允许 "data" 进入 nh3 协议白名单后，由 _attribute_filter 严格二次校验：
 # 仅放行 img[src] 上的 base64 光栅图片（png/jpeg/gif/webp），
@@ -109,6 +114,10 @@ def _attribute_filter(tag: str, attr: str, value: str) -> str | None:
 
     if tag == "details" and attr == "open":
         return ""
+
+    if tag == "th" and attr == "scope":
+        normalized_scope = value.strip().lower()
+        return normalized_scope if normalized_scope in _ALLOWED_TH_SCOPES else None
 
     if attr in {"href", "src"}:
         compact_lower = _CONTROL_AND_SPACE_RE.sub("", value).lower()
@@ -217,8 +226,9 @@ class _PandocHeadSanitizer(HTMLParser):
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
-        self._parts: list[str] = []
+        self._meta_parts: list[str] = []
         self._lang: str | None = None
+        self._title: str | None = None
         self._has_title = False
         self._in_title = False
         self._title_chunks: list[str] = []
@@ -265,8 +275,7 @@ class _PandocHeadSanitizer(HTMLParser):
             return
         if lower == "title" and self._in_title:
             raw_title = "".join(self._title_chunks)
-            safe_title = html.escape(html.unescape(raw_title), quote=True)
-            self._parts.append(f"  <title>{safe_title}</title>\n")
+            self._title = html.unescape(raw_title)
             self._has_title = True
             self._in_title = False
             self._title_chunks = []
@@ -303,18 +312,22 @@ class _PandocHeadSanitizer(HTMLParser):
             val = "" if v is None else html.escape(html.unescape(v), quote=True)
             safe_pairs.append(f'{key}="{val}"')
         if safe_pairs:
-            self._parts.append(f"  <meta {' '.join(safe_pairs)} />\n")
+            self._meta_parts.append(f"    <meta {' '.join(safe_pairs)} />")
 
     @property
     def lang(self) -> str | None:
         return self._lang
 
-    def get_sanitized_head_parts(self) -> list[str]:
-        return list(self._parts)
+    @property
+    def title(self) -> str | None:
+        return self._title
+
+    def get_sanitized_meta_parts(self) -> list[str]:
+        return list(self._meta_parts)
 
 
-def _extract_pandoc_head_metadata(before_body: str) -> tuple[str | None, list[str]]:
-    """解析 <body> 之前全部内容，提取 lang 与安全 <head> 元素列表。"""
+def _extract_pandoc_head_metadata(before_body: str) -> tuple[str | None, str | None, list[str]]:
+    """解析 <body> 之前全部内容，提取 lang、原始 title 与安全 `<meta>` 元素列表。"""
     def _escape_title_match(match: re.Match[str]) -> str:
         raw_title = match.group(1)
         safe_title = html.escape(html.unescape(raw_title), quote=True)
@@ -324,7 +337,7 @@ def _extract_pandoc_head_metadata(before_body: str) -> tuple[str | None, list[st
     parser = _PandocHeadSanitizer()
     parser.feed(normalized)
     parser.close()
-    return parser.lang, parser.get_sanitized_head_parts()
+    return parser.lang, parser.title, parser.get_sanitized_meta_parts()
 
 
 def sanitize_pandoc_html_document(
@@ -333,12 +346,13 @@ def sanitize_pandoc_html_document(
     css: str = "",
     default_lang: str = DEFAULT_HTML_LANG,
 ) -> str:
-    """对 Pandoc --standalone 输出的完整 HTML 文档执行安全清理并重建 HTML5 骨架。
+    """对 Pandoc --standalone 输出的完整 HTML 文档执行安全清理并通过 build_html_document 重建 HTML5 骨架。
 
     不再拼接原始 before_body/after_body 切片，也不透传 Pandoc <head> 中
     不受信任的 <style> 块；仅提取经过校验的 lang、安全的 <meta> 与转义后的
     <title>，结合受信任样式表 css 与经 sanitize_markdown_html 清洗后的正文
-    重建固定 HTML5 文档外层骨架。无 <body> 时回退为片段清理。
+    交由 build_html_document(standalone=True) 统一生成无障碍 HTML5 文档。
+    无 <body> 时回退为片段清理。
     """
     if not html_doc:
         return ""
@@ -348,22 +362,15 @@ def sanitize_pandoc_html_document(
         return sanitize_markdown_html(html_doc)
 
     before_body, body_inner = split_result
-    extracted_lang, head_parts = _extract_pandoc_head_metadata(before_body)
-    safe_lang = html.escape(
-        normalize_html_lang(extracted_lang or default_lang),
-        quote=True,
-    )
-
-    if css and css.strip():
-        head_parts.append(f"  <style>\n{css.strip()}\n  </style>\n")
-
-    head_inner = ("\n" + "".join(head_parts)) if head_parts else "\n"
+    extracted_lang, extracted_title, meta_parts = _extract_pandoc_head_metadata(before_body)
     sanitized_body = sanitize_markdown_html(body_inner)
-    return (
-        "<!DOCTYPE html>\n"
-        f'<html lang="{safe_lang}">\n'
-        f"<head>{head_inner}</head>\n"
-        f"<body>{sanitized_body}</body>\n"
-        "</html>\n"
+    extra_head = "\n".join(meta_parts)
+    return build_html_document(
+        sanitized_body,
+        title=extracted_title if extracted_title is not None else "Markdown 文档",
+        lang=extracted_lang or default_lang,
+        css=css,
+        extra_head=extra_head,
+        standalone=True,
     )
 

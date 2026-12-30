@@ -70,12 +70,70 @@ def test_build_markdown_css_is_qtextbrowser_compatible_and_keeps_link_underlines
     for dark in (False, True):
         css = build_markdown_css(dark=dark, standalone=False)
         assert "var(" not in css, "QTextBrowser 不支持 CSS 自定义属性 var(...)"
+        assert ":focus-visible" not in css, "QTextBrowser 不支持 :focus-visible 伪类"
+        assert "@media" not in css, "QTextBrowser 不支持 @media 查询"
         assert _extract_css_property(css, "a", "text-decoration").lower() == "underline"
         assert "text-decoration: none" not in css.lower()
 
         style_tag = build_markdown_style_tag(dark=dark, extra_css=".codehilite { color: #000; }")
         assert style_tag.startswith("<style>") and style_tag.endswith("</style>")
         assert ".codehilite { color: #000; }" in style_tag
+
+
+def test_build_markdown_css_standalone_includes_focus_reflow_and_dark_media():
+    light_standalone = build_markdown_css(dark=False, standalone=True)
+    assert "a:focus-visible" in light_standalone
+    assert "summary:focus-visible" in light_standalone
+    assert ".skip-link:focus-visible" in light_standalone
+    assert "a:focus," in light_standalone
+    assert "@media (max-width: 600px)" in light_standalone
+    assert "overflow-wrap: break-word" in light_standalone
+    assert ".table-wrap" in light_standalone
+    assert "overflow-x: auto" in light_standalone
+    assert "display: block" not in light_standalone
+    assert "@media (prefers-color-scheme: dark)" in light_standalone
+    assert DARK_PALETTE.background in light_standalone
+    assert DARK_PALETTE.text in light_standalone
+    assert DARK_PALETTE.link in light_standalone
+    assert DARK_PALETTE.blockquote_text in light_standalone
+    assert DARK_PALETTE.code_text in light_standalone
+    assert DARK_PALETTE.code_bg in light_standalone
+    assert "text-decoration: none" not in light_standalone.lower()
+
+    dark_standalone = build_markdown_css(dark=True, standalone=True)
+    assert "a:focus-visible" in dark_standalone
+    assert "@media (max-width: 600px)" in dark_standalone
+    assert "@media (prefers-color-scheme: dark)" not in dark_standalone
+
+
+def test_build_html_document_standalone_skip_link_table_wrap_and_non_nested_main():
+    table_body = "<h1>报告</h1><table><thead><tr><th scope=\"col\">列</th></tr></thead><tbody><tr><td>值</td></tr></tbody></table>"
+    doc = build_html_document(table_body, title="report.md", lang="zh-CN", standalone=True)
+    assert '<a class="skip-link" href="#main-content">跳至主要内容</a>' in doc
+    assert '<main id="main-content">' in doc and "</main>" in doc
+    assert '<div class="table-wrap"><table>' in doc
+    assert "</table></div>" in doc
+
+    en_doc = build_html_document("<p>Hello</p>", title="en.md", lang="en-US", standalone=True)
+    assert '<a class="skip-link" href="#main-content">Skip to main content</a>' in en_doc
+
+    # 正文已有 <main> 时不得嵌套 <main>
+    with_main_no_id = "<header><h1>顶栏</h1></header><main><p>主体</p></main><footer>底部</footer>"
+    dedup_doc = build_html_document(with_main_no_id, title="main.md", standalone=True)
+    assert dedup_doc.lower().count("<main") == 1
+    assert '<main id="main-content">' in dedup_doc
+    assert '<a class="skip-link" href="#main-content">' in dedup_doc
+
+    with_main_custom_id = '<main id="doc-body"><p>主体</p></main>'
+    custom_id_doc = build_html_document(with_main_custom_id, title="custom.md", standalone=True)
+    assert custom_id_doc.lower().count("<main") == 1
+    assert '<main id="doc-body">' in custom_id_doc
+    assert '<a class="skip-link" href="#doc-body">' in custom_id_doc
+
+    # 已有 .table-wrap 包裹的表格不重复包裹
+    already_wrapped = '<div class="table-wrap"><table><tr><td>A</td></tr></table></div>'
+    wrapped_doc = build_html_document(already_wrapped, title="t.md", standalone=True)
+    assert wrapped_doc.count('class="table-wrap"') == 1
 
 
 def test_palette_contrast_ratios_meet_wcag_aa():
@@ -116,19 +174,24 @@ def test_markdown_converter_basic_emits_accessible_html_and_respects_lang(tmp_pa
     assert '<meta charset="utf-8">' in html_default
     assert '<meta name="viewport" content="width=device-width, initial-scale=1">' in html_default
     assert "<title>sample.md</title>" in html_default
-    assert "<main>" in html_default and "</main>" in html_default
+    assert '<a class="skip-link" href="#main-content">' in html_default
+    assert '<main id="main-content">' in html_default and "</main>" in html_default
     assert "text-decoration: underline;" in html_default
+    assert ":focus-visible" in html_default
+    assert "@media (max-width: 600px)" in html_default
+    assert "@media (prefers-color-scheme: dark)" in html_default
     assert "#595959" in html_default
 
     assert converter._md_to_html_basic(str(src), str(out_en), True, lambda _m: None, lang="en") is True
     html_en = out_en.read_text(encoding="utf-8")
     assert '<html lang="en">' in html_en
+    assert '<a class="skip-link" href="#main-content">Skip to main content</a>' in html_en
 
     assert converter._md_to_html_basic(str(src), str(out_no_css), False, lambda _m: None) is True
     html_no_css = out_no_css.read_text(encoding="utf-8")
     assert "<style>" not in html_no_css
     assert '<html lang="zh-CN">' in html_no_css
-    assert "<main>" in html_no_css
+    assert '<main id="main-content">' in html_no_css
 
 
 def test_markdown_converter_pandoc_passes_lang_metadata(tmp_path, monkeypatch):
@@ -440,6 +503,10 @@ def test_markdown_interface_init_webview_renders_once(qtbot, monkeypatch):
         assert isinstance(widget.webview, _CountingTextBrowser)
         assert len(widget.webview.html_calls) == 1
         assert "QTextBrowser" in widget.webview.styleSheet()
+        assert "QTextBrowser:focus" in widget.webview.styleSheet()
+        assert mi.Colors.focus_ring() in widget.webview.styleSheet()
+        assert widget.webview.accessibleName()
+        assert widget.webview.accessibleDescription()
         assert widget._preview_timer.isActive() is False
     finally:
         _cleanup_markdown_widget(widget)
