@@ -6,6 +6,7 @@ from core.utils.pandoc_batch import (
     PandocCancelToken,
     PandocCancelledError,
     allocate_isolated_media_dirs,
+    allocate_output_paths,
     run_pandoc_batch,
     run_pandoc_process,
 )
@@ -116,14 +117,7 @@ class WordConverter:
         if on_log:
             on_log(f"开始 {task_label} 转换任务，共 {len(files)} 个文件")
 
-        out_paths = []
-        for file_path in files:
-            file_name = os.path.basename(file_path)
-            if output_dir:
-                out_path = os.path.join(output_dir, os.path.splitext(file_name)[0] + output_ext)
-            else:
-                out_path = os.path.splitext(file_path)[0] + output_ext
-            out_paths.append(out_path)
+        out_paths = allocate_output_paths(files, output_dir, output_ext)
 
         if isolate_media and len(files) > 1:
             media_dirs: list[Optional[str]] = list(allocate_isolated_media_dirs(out_paths))

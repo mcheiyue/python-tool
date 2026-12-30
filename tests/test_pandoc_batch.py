@@ -20,7 +20,9 @@ from core.features.text.markdown_pdf_pandoc import PandocMarkdownToPdf
 from core.utils import pandoc_batch
 from core.utils.pandoc_batch import (
     DEFAULT_MAX_WORKERS,
+    PandocCancelToken,
     allocate_isolated_media_dirs,
+    allocate_output_paths,
     resolve_max_workers,
     run_pandoc_batch,
 )
@@ -472,6 +474,11 @@ def test_word_converter_multi_file_docx_to_md_isolates_media_without_overwrites(
     )
 
     assert events == [(3, 0)]
+    assert (out_dir / "report.md").exists()
+    assert (out_dir / "report_2.md").exists()
+    assert (out_dir / "summary.md").exists()
+    assert "report" in (out_dir / "report.md").read_text(encoding="utf-8")
+    assert "report_2" in (out_dir / "report_2.md").read_text(encoding="utf-8")
     img_report = out_dir / "media" / "report" / "image1.png"
     img_report_2 = out_dir / "media" / "report_2" / "image1.png"
     img_summary = out_dir / "media" / "summary" / "image1.png"
@@ -739,4 +746,342 @@ def test_empty_file_list_returns_zero_counts(tmp_path, monkeypatch):
         on_finished=lambda ok, fail: word_events.append((ok, fail)),
     )
     assert word_events == [(0, 0)]
+
+
+# ---------- 7. 同名输出路径去重与防冲突 ----------
+
+
+def test_allocate_output_paths_disambiguates_collisions_and_preserves_unique_names(tmp_path, monkeypatch):
+    out_dir = tmp_path / "out"
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_c = tmp_path / "dir_c"
+    dir_d = tmp_path / "dir_d"
+
+    # 1) 单文件与唯一文件名保持原样
+    single = allocate_output_paths([str(dir_a / "report.md")], str(out_dir), ".pdf")
+    assert [Path(p).name for p in single] == ["report.pdf"]
+
+    unique = allocate_output_paths(
+        [str(dir_a / "alpha.md"), str(dir_b / "beta.md")],
+        str(out_dir),
+        ".pdf",
+    )
+    assert [Path(p).name for p in unique] == ["alpha.pdf", "beta.pdf"]
+
+    # 2) 不同子目录同名文件输出到同一 output_dir 时依次消歧
+    colliding = allocate_output_paths(
+        [
+            str(dir_a / "report.md"),
+            str(dir_b / "report.md"),
+            str(dir_c / "report_2.md"),
+            str(dir_d / "summary.md"),
+        ],
+        str(out_dir),
+        ".pdf",
+    )
+    assert [Path(p).name for p in colliding] == [
+        "report.pdf",
+        "report_2.pdf",
+        "report_2_2.pdf",
+        "summary.pdf",
+    ]
+    assert len({os.path.normcase(p) for p in colliding}) == 4
+
+    # 3) output_dir=None 输出到各自源文件目录时互不冲突，保持原名
+    in_place = allocate_output_paths(
+        [str(dir_a / "report.md"), str(dir_b / "report.md")],
+        None,
+        ".pdf",
+    )
+    assert Path(in_place[0]) == dir_a / "report.pdf"
+    assert Path(in_place[1]) == dir_b / "report.pdf"
+
+    # 4) 模拟 Windows 大小写不敏感路径判重（os.path.normcase）
+    monkeypatch.setattr(os.path, "normcase", str.lower)
+    case_colliding = allocate_output_paths(
+        [str(dir_a / "Report.md"), str(dir_b / "report.md")],
+        str(out_dir),
+        ".pdf",
+    )
+    assert [Path(p).name for p in case_colliding] == ["Report.pdf", "report_2.pdf"]
+    assert len({p.lower() for p in case_colliding}) == 2
+
+
+def test_same_basename_parallel_batches_produce_distinct_outputs_without_overwrite(tmp_path, monkeypatch):
+    helper = tmp_path / "fake_pandoc_distinct.py"
+    helper.write_text(
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "out_path = Path(args[args.index('-o') + 1])\n"
+        "in_path = Path(args[-1])\n"
+        "time.sleep(0.02)\n"
+        "tag = f'{in_path.parent.name}/{in_path.name}'\n"
+        "media_args = [a for a in args if a.startswith('--extract-media=')]\n"
+        "if media_args:\n"
+        "    media_dir = Path(media_args[0].split('=', 1)[1])\n"
+        "    media_dir.mkdir(parents=True, exist_ok=True)\n"
+        "    (media_dir / 'image1.png').write_text(f'MEDIA:{tag}', encoding='utf-8')\n"
+        "if out_path.suffix == '.html':\n"
+        "    out_path.write_text(\n"
+        "        f'<!DOCTYPE html><html><head><title>t</title></head><body><p>{tag}</p></body></html>',\n"
+        "        encoding='utf-8',\n"
+        "    )\n"
+        "else:\n"
+        "    out_path.write_text(f'OUT:{tag}', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    _install_fake_pandoc_subprocess(monkeypatch, helper)
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/xelatex")
+
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_c = tmp_path / "dir_c"
+    for d in (dir_a, dir_b, dir_c):
+        d.mkdir()
+
+    md_a = dir_a / "report.md"
+    md_b = dir_b / "report.md"
+    md_c = dir_c / "unique.md"
+    for f in (md_a, md_b, md_c):
+        f.write_text("# doc\n", encoding="utf-8")
+
+    html_a = dir_a / "page.html"
+    html_b = dir_b / "page.html"
+    html_c = dir_c / "index.html"
+    for f in (html_a, html_b, html_c):
+        f.write_text("<p>hi</p>\n", encoding="utf-8")
+
+    docx_a = dir_a / "report.docx"
+    docx_b = dir_b / "report.docx"
+    docx_c = dir_c / "unique.docx"
+    for f in (docx_a, docx_b, docx_c):
+        f.write_bytes(b"PK\x03\x04")
+
+    # 1) PandocMarkdownToPdf
+    pdf_out = tmp_path / "pdf_out"
+    pdf_out.mkdir()
+    pdf_conv = PandocMarkdownToPdf()
+    pdf_conv.pandoc_tool = _CountingPandocTool()
+    pdf_events = []
+    pdf_conv.convert_batch(
+        [str(md_a), str(md_b), str(md_c)],
+        output_dir=str(pdf_out),
+        max_workers=3,
+        on_finished=lambda ok, fail: pdf_events.append((ok, fail)),
+    )
+    assert pdf_events == [(3, 0)]
+    assert (pdf_out / "report.pdf").read_text(encoding="utf-8") == "OUT:dir_a/report.md"
+    assert (pdf_out / "report_2.pdf").read_text(encoding="utf-8") == "OUT:dir_b/report.md"
+    assert (pdf_out / "unique.pdf").read_text(encoding="utf-8") == "OUT:dir_c/unique.md"
+
+    # 2) WordConverter.convert_docx_to_markdown (输出文件与隔离媒体目录 stem 对齐)
+    docx_md_out = tmp_path / "docx_md_out"
+    docx_md_out.mkdir()
+    word_conv = WordConverter()
+    word_conv.pandoc_tool = _CountingPandocTool()
+    word_events = []
+    word_conv.convert_docx_to_markdown(
+        [str(docx_a), str(docx_b), str(docx_c)],
+        output_dir=str(docx_md_out),
+        max_workers=3,
+        on_finished=lambda ok, fail: word_events.append((ok, fail)),
+    )
+    assert word_events == [(3, 0)]
+    assert (docx_md_out / "report.md").read_text(encoding="utf-8") == "OUT:dir_a/report.docx"
+    assert (docx_md_out / "report_2.md").read_text(encoding="utf-8") == "OUT:dir_b/report.docx"
+    assert (docx_md_out / "unique.md").read_text(encoding="utf-8") == "OUT:dir_c/unique.docx"
+    assert (docx_md_out / "media" / "report" / "image1.png").read_text(encoding="utf-8") == "MEDIA:dir_a/report.docx"
+    assert (docx_md_out / "media" / "report_2" / "image1.png").read_text(encoding="utf-8") == "MEDIA:dir_b/report.docx"
+    assert (docx_md_out / "media" / "unique" / "image1.png").read_text(encoding="utf-8") == "MEDIA:dir_c/unique.docx"
+
+    # 3) WordConverter.convert_markdown_to_docx
+    md_docx_out = tmp_path / "md_docx_out"
+    md_docx_out.mkdir()
+    word_events.clear()
+    word_conv.convert_markdown_to_docx(
+        [str(md_a), str(md_b), str(md_c)],
+        output_dir=str(md_docx_out),
+        max_workers=3,
+        on_finished=lambda ok, fail: word_events.append((ok, fail)),
+    )
+    assert word_events == [(3, 0)]
+    assert (md_docx_out / "report.docx").read_text(encoding="utf-8") == "OUT:dir_a/report.md"
+    assert (md_docx_out / "report_2.docx").read_text(encoding="utf-8") == "OUT:dir_b/report.md"
+    assert (md_docx_out / "unique.docx").read_text(encoding="utf-8") == "OUT:dir_c/unique.md"
+
+    # 4) MarkdownConverter (use_pandoc=True: md -> html & html -> md)
+    md_html_out = tmp_path / "md_html_out"
+    md_html_out.mkdir()
+    md_conv = MarkdownConverter()
+    md_conv.pandoc_tool = _CountingPandocTool()
+    md_events = []
+    md_conv.convert_markdown_to_html(
+        [str(md_a), str(md_b), str(md_c)],
+        output_dir=str(md_html_out),
+        use_pandoc=True,
+        max_workers=3,
+        on_finished=lambda ok, fail: md_events.append((ok, fail)),
+    )
+    assert md_events == [(3, 0)]
+    assert "dir_a/report.md" in (md_html_out / "report.html").read_text(encoding="utf-8")
+    assert "dir_b/report.md" in (md_html_out / "report_2.html").read_text(encoding="utf-8")
+    assert "dir_c/unique.md" in (md_html_out / "unique.html").read_text(encoding="utf-8")
+
+    html_md_out = tmp_path / "html_md_out"
+    html_md_out.mkdir()
+    md_events.clear()
+    md_conv.convert_html_to_markdown(
+        [str(html_a), str(html_b), str(html_c)],
+        output_dir=str(html_md_out),
+        use_pandoc=True,
+        max_workers=3,
+        on_finished=lambda ok, fail: md_events.append((ok, fail)),
+    )
+    assert md_events == [(3, 0)]
+    assert (html_md_out / "page.md").read_text(encoding="utf-8") == "OUT:dir_a/page.html"
+    assert (html_md_out / "page_2.md").read_text(encoding="utf-8") == "OUT:dir_b/page.html"
+    assert (html_md_out / "index.md").read_text(encoding="utf-8") == "OUT:dir_c/index.html"
+
+    # 5) 单文件输出名保持不变
+    single_out = tmp_path / "single_out"
+    single_out.mkdir()
+    single_events = []
+    pdf_conv.convert_batch(
+        [str(md_a)],
+        output_dir=str(single_out),
+        on_finished=lambda ok, fail: single_events.append((ok, fail)),
+    )
+    assert single_events == [(1, 0)]
+    assert [p.name for p in single_out.iterdir()] == ["report.pdf"]
+
+
+# ---------- 8. cancel() / stop() 非阻塞（UI 线程安全） ----------
+
+
+def test_cancel_token_returns_non_blockingly_and_escalates_stubborn_procs():
+    class _StubbornProc:
+        def __init__(self) -> None:
+            self._killed = threading.Event()
+            self.terminate_calls = 0
+            self.kill_calls = 0
+
+        def poll(self):
+            return -9 if self._killed.is_set() else None
+
+        def terminate(self):
+            self.terminate_calls += 1
+
+        def kill(self):
+            self.kill_calls += 1
+            self._killed.set()
+
+        def wait(self, timeout=None):
+            if self._killed.wait(timeout=timeout):
+                return -9
+            raise subprocess.TimeoutExpired(cmd="stub", timeout=timeout or 0.0)
+
+    token = PandocCancelToken(grace_seconds=0.25, kill_wait_seconds=1.0)
+    procs = [_StubbornProc() for _ in range(4)]
+    for p in procs:
+        assert token.register(p) is True
+
+    t0 = time.monotonic()
+    token.cancel()
+    cancel_elapsed = time.monotonic() - t0
+
+    assert token.is_cancelled() is True
+    assert cancel_elapsed < 0.15, f"cancel() 不得阻塞调用线程，实际耗时 {cancel_elapsed:.3f}s"
+
+    # 重复调用 cancel() 同样保持幂等与非阻塞
+    t1 = time.monotonic()
+    token.cancel()
+    assert (time.monotonic() - t1) < 0.15
+
+    # 后台守护线程应在宽限期后升级为 kill() 并终止全部顽固子进程
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if all(p.poll() is not None for p in procs):
+            break
+        time.sleep(0.02)
+
+    for p in procs:
+        assert p.terminate_calls == 1
+        assert p.kill_calls == 1
+        assert p.poll() == -9
+
+
+def test_stop_returns_promptly_when_subprocess_ignores_sigterm(tmp_path, monkeypatch):
+    markers_dir = tmp_path / "sigterm_markers"
+    markers_dir.mkdir()
+
+    helper = tmp_path / "fake_pandoc_ignore_sigterm.py"
+    helper.write_text(
+        "import os, signal, sys, time\n"
+        "from pathlib import Path\n"
+        "if hasattr(signal, 'SIGTERM'):\n"
+        "    try:\n"
+        "        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "    except (OSError, ValueError):\n"
+        "        pass\n"
+        "args = sys.argv[1:]\n"
+        "in_path = args[-1]\n"
+        "marker_dir = Path(os.environ['PYTOOL_SIGTERM_MARKER_DIR'])\n"
+        "(marker_dir / (Path(in_path).stem + '.ready')).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTOOL_SIGTERM_MARKER_DIR", str(markers_dir))
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/xelatex")
+    _install_fake_pandoc_subprocess(monkeypatch, helper)
+
+    files = []
+    for i in range(4):
+        p = tmp_path / f"stubborn_{i}.md"
+        p.write_text(f"# stubborn {i}\n", encoding="utf-8")
+        files.append(str(p))
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    converter = PandocMarkdownToPdf()
+    converter.pandoc_tool = _CountingPandocTool()
+
+    logs: list[str] = []
+    finished: list[tuple[int, int]] = []
+    stop_durations: list[float] = []
+
+    def _trigger_stop():
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if len(list(markers_dir.glob("*.ready"))) >= 2:
+                break
+            time.sleep(0.02)
+        t_stop = time.monotonic()
+        converter.stop()
+        stop_durations.append(time.monotonic() - t_stop)
+
+    stopper = threading.Thread(target=_trigger_stop, daemon=True)
+    stopper.start()
+
+    t0 = time.monotonic()
+    converter.convert_batch(
+        files,
+        output_dir=str(out_dir),
+        max_workers=2,
+        on_log=logs.append,
+        on_finished=lambda ok, fail: finished.append((ok, fail)),
+    )
+    batch_elapsed = time.monotonic() - t0
+    stopper.join(timeout=2.0)
+
+    assert len(stop_durations) == 1
+    assert stop_durations[0] < 0.25, (
+        f"stop() 应立即返回而非阻塞等待子进程宽限期/强杀，实际耗时 {stop_durations[0]:.3f}s"
+    )
+    assert batch_elapsed < 10.0, f"批处理应在强杀顽固子进程后尽快结束，实际耗时 {batch_elapsed:.2f}s"
+    assert finished == [(0, 0)]
+    assert any("任务停止" in m for m in logs)
+
 

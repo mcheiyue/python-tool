@@ -19,6 +19,7 @@ import os
 import platform
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, TypeVar
@@ -115,10 +116,13 @@ def _terminate_process(proc: subprocess.Popen, grace_seconds: float = 0.5) -> No
 class PandocCancelToken:
     """线程安全的取消令牌与活动子进程注册表。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, grace_seconds: float = 0.5, kill_wait_seconds: float = 2.0) -> None:
         self._event = threading.Event()
         self._lock = threading.Lock()
         self._active_procs: Set[subprocess.Popen] = set()
+        self._terminating_procs: Set[subprocess.Popen] = set()
+        self._grace_seconds = grace_seconds
+        self._kill_wait_seconds = kill_wait_seconds
 
     def is_cancelled(self) -> bool:
         """返回是否已收到取消请求。"""
@@ -136,35 +140,86 @@ class PandocCancelToken:
         """注销已结束的子进程句柄。"""
         with self._lock:
             self._active_procs.discard(proc)
+            self._terminating_procs.discard(proc)
+
+    def _terminate_procs_worker(self, procs: List[subprocess.Popen]) -> None:
+        """在后台守护线程中异步终止活动子进程，宽限期超时后强制 kill。"""
+        try:
+            # 第一阶段：立即向全部活动子进程发出终止信号
+            alive: List[subprocess.Popen] = []
+            for proc in procs:
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        alive.append(proc)
+                except OSError:
+                    continue
+
+            if not alive:
+                return
+
+            # 第二阶段：在共享宽限期截止时间内等待优雅退出
+            grace_deadline = time.monotonic() + self._grace_seconds
+            still_alive: List[subprocess.Popen] = []
+            for proc in alive:
+                try:
+                    if proc.poll() is not None:
+                        continue
+                    remaining = max(0.0, grace_deadline - time.monotonic())
+                    proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    still_alive.append(proc)
+                except OSError:
+                    continue
+
+            if not still_alive:
+                return
+
+            # 第三阶段：对宽限期后仍存活的子进程批量强制 kill，并在共享截止时间内回收
+            killed: List[subprocess.Popen] = []
+            for proc in still_alive:
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                        killed.append(proc)
+                except OSError:
+                    continue
+
+            kill_deadline = time.monotonic() + self._kill_wait_seconds
+            for proc in killed:
+                try:
+                    if proc.poll() is not None:
+                        continue
+                    remaining = max(0.0, kill_deadline - time.monotonic())
+                    proc.wait(timeout=remaining)
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
+        finally:
+            with self._lock:
+                for proc in procs:
+                    self._terminating_procs.discard(proc)
 
     def cancel(self) -> None:
-        """标记取消并终止当前所有活动中的 Pandoc 子进程。"""
+        """标记取消并在后台守护线程中异步终止活动子进程（不阻塞调用线程）。"""
         with self._lock:
             self._event.set()
-            procs = list(self._active_procs)
+            procs = [
+                proc
+                for proc in self._active_procs
+                if proc not in self._terminating_procs
+            ]
+            self._terminating_procs.update(procs)
 
-        # 第一阶段：立即向全部活动子进程发出终止信号，避免逐个串行等待
-        alive: List[subprocess.Popen] = []
-        for proc in procs:
-            try:
-                if proc.poll() is None:
-                    proc.terminate()
-                    alive.append(proc)
-            except OSError:
-                continue
+        if not procs:
+            return
 
-        # 第二阶段：等待短宽限期，仍存活则强制 kill
-        for proc in alive:
-            try:
-                proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=2.0)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-            except OSError:
-                pass
+        cleaner = threading.Thread(
+            target=self._terminate_procs_worker,
+            args=(procs,),
+            name="pandoc-cancel-cleaner",
+            daemon=True,
+        )
+        cleaner.start()
 
 
 def run_pandoc_process(
@@ -278,6 +333,41 @@ def run_pandoc_process(
     finally:
         if cancel_token is not None:
             cancel_token.unregister(proc)
+
+
+def allocate_output_paths(
+    files: Sequence[str],
+    output_dir: Optional[str],
+    output_ext: str,
+) -> List[str]:
+    """为批量转换预分配互不冲突的输出文件路径。
+
+    同一输出目录下保持首个（或唯一）文件的默认文件名 ``<stem><output_ext>`` 不变；
+    仅当同一输出目录下出现重名（Windows 下通过 ``os.path.normcase`` 不区分大小写判重）时，
+    依次追加后缀 ``<stem>_2<output_ext>``、``<stem>_3<output_ext>`` 等。
+    """
+    used_by_dir: Dict[str, Set[str]] = {}
+    allocated: List[str] = []
+
+    for file_path in files:
+        file_name = os.path.basename(file_path)
+        stem = os.path.splitext(file_name)[0]
+        target_dir = output_dir if output_dir else os.path.dirname(file_path)
+        dir_key = os.path.normcase(os.path.normpath(target_dir)) if target_dir else ""
+        used = used_by_dir.setdefault(dir_key, set())
+
+        candidate_stem = stem
+        suffix = 2
+        while os.path.normcase(candidate_stem + output_ext) in used:
+            candidate_stem = f"{stem}_{suffix}"
+            suffix += 1
+        candidate_name = candidate_stem + output_ext
+        used.add(os.path.normcase(candidate_name))
+
+        out_path = os.path.join(target_dir, candidate_name) if target_dir else candidate_name
+        allocated.append(out_path)
+
+    return allocated
 
 
 def allocate_isolated_media_dirs(output_paths: Sequence[str]) -> List[str]:

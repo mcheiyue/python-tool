@@ -12,6 +12,7 @@ from core.utils.logger import AppLogger, timed_operation
 from core.utils.pandoc_batch import (
     PandocCancelToken,
     PandocCancelledError,
+    allocate_output_paths,
     run_pandoc_batch,
     run_pandoc_process,
 )
@@ -101,12 +102,12 @@ class PandocMarkdownToPdf:
         log(f"PDF 引擎: {pdf_engine}")
         self.logger.info(f"Pandoc MD→PDF: {total} files, engine={pdf_engine}")
 
-        def worker(file_path: str, item_log_cb, token: PandocCancelToken):
+        out_paths = allocate_output_paths(files, output_dir, ".pdf")
+        tasks = list(zip(files, out_paths))
+
+        def worker(task, item_log_cb, token: PandocCancelToken):
+            file_path, out_path = task
             file_name = os.path.basename(file_path)
-            if output_dir:
-                out_path = os.path.join(output_dir, os.path.splitext(file_name)[0] + ".pdf")
-            else:
-                out_path = os.path.splitext(file_path)[0] + ".pdf"
 
             last_msg = None
 
@@ -145,7 +146,7 @@ class PandocMarkdownToPdf:
 
         try:
             success_count, fail_count = run_pandoc_batch(
-                files,
+                tasks,
                 worker,
                 max_workers=max_workers,
                 cancel_token=cancel_token,
@@ -153,6 +154,7 @@ class PandocMarkdownToPdf:
                 on_log=on_log,
                 on_progress=on_progress,
                 on_finished=on_finished,
+                item_label=lambda task: os.path.basename(task[0]),
             )
         finally:
             self._is_running = False

@@ -18,6 +18,7 @@ from core.features.text.html_sanitizer import (
 from core.utils.pandoc_batch import (
     PandocCancelToken,
     PandocCancelledError,
+    allocate_output_paths,
     run_pandoc_batch,
     run_pandoc_process,
 )
@@ -164,12 +165,12 @@ class MarkdownConverter:
         if on_log:
             on_log(f"开始 {task_label} 转换任务，共 {len(files)} 个文件")
 
-        def worker(file_path: str, item_log_cb, token: PandocCancelToken):
+        out_paths = allocate_output_paths(files, output_dir, output_ext)
+        tasks = list(zip(files, out_paths))
+
+        def worker(task, item_log_cb, token: PandocCancelToken):
+            file_path, out_path = task
             file_name = os.path.basename(file_path)
-            if output_dir:
-                out_path = os.path.join(output_dir, os.path.splitext(file_name)[0] + output_ext)
-            else:
-                out_path = os.path.splitext(file_path)[0] + output_ext
 
             last_msg = None
 
@@ -187,7 +188,7 @@ class MarkdownConverter:
 
         try:
             run_pandoc_batch(
-                files,
+                tasks,
                 worker,
                 max_workers=max_workers,
                 cancel_token=cancel_token,
@@ -195,6 +196,7 @@ class MarkdownConverter:
                 on_log=on_log,
                 on_progress=on_progress,
                 on_finished=on_finished,
+                item_label=lambda task: os.path.basename(task[0]),
             )
         finally:
             self._is_running = False
