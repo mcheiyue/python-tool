@@ -8,16 +8,6 @@ from dataclasses import replace
 from threading import Event
 from typing import Any, Callable
 
-from core.features.image.color_extractor import ColorExtractor
-from core.features.image.image_converter import ImageConverter
-from core.features.image.image_vectorizer import ImageVectorizer
-from core.features.pdf.image_to_pdf_converter import ImageToPdfConverter
-from core.features.pdf.pdf_image_extractor import PDFImageExtractor
-from core.features.pdf.pdf_merger import PDFMerger
-from core.features.pdf.pdf_splitter import PDFSplitter
-from core.features.text.code_extractor import CodeExtractor
-from core.features.text.txt_converter import TxtConverter
-from core.features.utils.batch_rename import BatchRenamer
 from core.operation_result import OperationResult, OperationStatus
 
 CANCELLABLE = frozenset({"merge", "split", "extract-images", "image-convert"})
@@ -806,10 +796,14 @@ def _execute(args: argparse.Namespace, should_cancel: Callable[[], bool]) -> Ope
     _ensure_dir(getattr(args, "output_dir", None))
 
     if args.operation == "merge":
+        from core.features.pdf.pdf_merger import PDFMerger
+
         return PDFMerger().merge(
             args.inputs, args.output, on_log=on_log, should_cancel=should_cancel
         )
     if args.operation == "split":
+        from core.features.pdf.pdf_splitter import PDFSplitter
+
         return PDFSplitter().split(
             args.input,
             args.ranges,
@@ -818,10 +812,14 @@ def _execute(args: argparse.Namespace, should_cancel: Callable[[], bool]) -> Ope
             should_cancel=should_cancel,
         )
     if args.operation == "extract-images":
+        from core.features.pdf.pdf_image_extractor import PDFImageExtractor
+
         return PDFImageExtractor().extract(
             args.inputs, args.output, on_log=on_log, should_cancel=should_cancel
         )
     if args.operation == "image-convert":
+        from core.features.image.image_converter import ImageConverter
+
         return ImageConverter().convert(
             args.input,
             args.output,
@@ -834,6 +832,8 @@ def _execute(args: argparse.Namespace, should_cancel: Callable[[], bool]) -> Ope
         )
 
     if args.operation == "image-colors":
+        from core.features.image.color_extractor import ColorExtractor
+
         return _run_color_extraction(
             lambda **kw: ColorExtractor().extract(
                 args.input, args.count, on_log=on_log, **kw
@@ -841,6 +841,8 @@ def _execute(args: argparse.Namespace, should_cancel: Callable[[], bool]) -> Ope
         )
 
     if args.operation == "image-vectorize":
+        from core.features.image.image_vectorizer import ImageVectorizer
+
         return _run_ok_msg(
             lambda **kw: ImageVectorizer().convert(
                 args.input, args.output, on_log=on_log, **kw
@@ -849,6 +851,8 @@ def _execute(args: argparse.Namespace, should_cancel: Callable[[], bool]) -> Ope
         )
 
     if args.operation == "image-to-pdf":
+        from core.features.pdf.image_to_pdf_converter import ImageToPdfConverter
+
         return _run_ok_msg(
             lambda **kw: ImageToPdfConverter().convert(
                 args.inputs, args.output, merge=not args.single, on_log=on_log, **kw
@@ -861,6 +865,8 @@ def _execute(args: argparse.Namespace, should_cancel: Callable[[], bool]) -> Ope
         )
 
     if args.operation == "text-extract-code":
+        from core.features.text.code_extractor import CodeExtractor
+
         extensions = [e.strip() for e in args.extensions.split(",") if e.strip()]
         return _run_ok_msg(
             lambda **kw: CodeExtractor().extract(
@@ -870,6 +876,8 @@ def _execute(args: argparse.Namespace, should_cancel: Callable[[], bool]) -> Ope
         )
 
     if args.operation == "text-txt-to-pdf":
+        from core.features.text.txt_converter import TxtConverter
+
         counts = _run_counts(
             lambda **kw: TxtConverter().convert(
                 args.inputs, args.output_dir, on_log=on_log, **kw
@@ -893,6 +901,8 @@ def _execute(args: argparse.Namespace, should_cancel: Callable[[], bool]) -> Ope
         return OperationResult.success(message, outputs=outputs, succeeded=success)
 
     if args.operation == "files-rename-preview":
+        from core.features.utils.batch_rename import BatchRenamer
+
         plan = BatchRenamer().preview(args.files, args.template, args.start_index)
         conflicts = sum(1 for item in plan if item.get("conflict"))
         message = (
