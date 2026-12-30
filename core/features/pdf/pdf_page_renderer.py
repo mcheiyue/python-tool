@@ -1,10 +1,11 @@
 """
 PDF 页面渲染模块 - 使用 PyMuPDF 将 PDF 页面渲染为图片
 """
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 import threading
 import traceback
-from typing import List, Optional, Tuple
+from typing import List, Optional, Set, Tuple
 import subprocess
 import platform
 import uuid
@@ -20,6 +21,18 @@ try:
 except ImportError:
     PYMUPDF_AVAILABLE = False
     pymupdf = None
+
+
+def _resolve_worker_count(total: int, max_workers: Optional[int] = None) -> int:
+    """解析有界工作线程数：不超过任务数与并发上限的较小值，至少为 1。"""
+    if total <= 0:
+        return 1
+    if max_workers is None:
+        limit = os.cpu_count() or 1
+    else:
+        limit = int(max_workers)
+    limit = max(1, limit)
+    return min(total, limit)
 
 
 class PDFPageRenderer:
@@ -39,9 +52,15 @@ class PDFPageRenderer:
     def __init__(self):
         self._is_running = False
         self._stop_requested = False
-        self._active_process: Optional[subprocess.Popen] = None
+        self._active_processes: Set[subprocess.Popen] = set()
         self._process_lock = threading.Lock()
         self.gs_tool = ExternalToolManager().get_tool("ghostscript")
+
+    @property
+    def _active_process(self) -> Optional[subprocess.Popen]:
+        """兼容单进程访问属性：返回任意一个活跃子进程，若无则返回 None。"""
+        with self._process_lock:
+            return next(iter(self._active_processes), None)
     
     @staticmethod
     def is_available() -> bool:
@@ -60,17 +79,40 @@ class PDFPageRenderer:
         except Exception:
             return 0
     
-    def stop(self):
-        """停止当前任务"""
-        self._is_running = False
-        self._stop_requested = True
-        with self._process_lock:
-            process = self._active_process
+    @staticmethod
+    def _terminate_process(process: Optional[subprocess.Popen]) -> None:
         if process is not None and process.poll() is None:
             try:
                 process.terminate()
             except Exception:
                 pass
+
+    def _register_process(self, process: subprocess.Popen) -> bool:
+        """线程安全地登记活跃子进程；若已请求停止则立即终止该子进程并返回 False。"""
+        with self._process_lock:
+            if self._stop_requested:
+                should_terminate = True
+            else:
+                self._active_processes.add(process)
+                should_terminate = False
+        if should_terminate:
+            self._terminate_process(process)
+            return False
+        return True
+
+    def _unregister_process(self, process: subprocess.Popen) -> None:
+        """线程安全地注销已结束的子进程。"""
+        with self._process_lock:
+            self._active_processes.discard(process)
+
+    def stop(self):
+        """停止当前任务，立即终止所有运行中的 Ghostscript 子进程"""
+        with self._process_lock:
+            self._is_running = False
+            self._stop_requested = True
+            processes = list(self._active_processes)
+        for process in processes:
+            self._terminate_process(process)
     
     def get_page_count(self, pdf_path: str) -> int:
         """获取 PDF 页数"""
@@ -229,6 +271,7 @@ class PDFPageRenderer:
         dpi: int = 300,
         output_format: str = 'png',
         *,
+        webp_max_workers: Optional[int] = None,
         on_log=None,
     ) -> bool:
         """
@@ -240,6 +283,9 @@ class PDFPageRenderer:
                 on_log(msg)
 
         if start_page < 0 or end_page <= start_page:
+            return False
+
+        if self._stop_requested:
             return False
 
         gs_path = self.gs_tool.get_path()
@@ -296,21 +342,17 @@ class PDFPageRenderer:
                 stderr=subprocess.PIPE,
                 startupinfo=startupinfo,
             )
-            with self._process_lock:
-                self._active_process = process
-                should_terminate = self._stop_requested
-            if should_terminate and process.poll() is None:
+            if not self._register_process(process):
                 try:
-                    process.terminate()
+                    process.communicate()
                 except Exception:
                     pass
+                return False
 
             try:
                 stdout, stderr = process.communicate()
             finally:
-                with self._process_lock:
-                    if self._active_process is process:
-                        self._active_process = None
+                self._unregister_process(process)
 
             if self._stop_requested:
                 return False
@@ -322,7 +364,6 @@ class PDFPageRenderer:
             expected_count = end_page - start_page
 
             if needs_staging:
-                image_cls = None
                 if fmt == 'webp':
                     try:
                         from PIL import Image
@@ -331,28 +372,75 @@ class PDFPageRenderer:
                         log("缺少 Pillow 库，无法转换为 WebP")
                         return False
 
-                for offset in range(expected_count):
+                    conversion_pairs: List[Tuple[str, str]] = []
+                    for offset in range(expected_count):
+                        if self._stop_requested:
+                            return False
+                        staged_path = os.path.join(
+                            output_dir, f"{staging_prefix}{offset + 1:04d}.{staging_ext}"
+                        )
+                        final_path = os.path.join(
+                            output_dir, f"page_{start_page + offset + 1:04d}.{output_format}"
+                        )
+                        if not os.path.exists(staged_path):
+                            log(f"Ghostscript 输出缺失: {os.path.basename(staged_path)}")
+                            return False
+                        conversion_pairs.append((staged_path, final_path))
+
+                    def _convert_staged_to_webp(staged_path: str, final_path: str) -> None:
+                        if self._stop_requested:
+                            return
+                        with image_cls.open(staged_path) as img:
+                            img.save(final_path, 'WEBP')
+                        try:
+                            os.remove(staged_path)
+                        except OSError:
+                            pass
+
+                    webp_workers = _resolve_worker_count(len(conversion_pairs), webp_max_workers)
+                    if webp_workers <= 1:
+                        for staged_path, final_path in conversion_pairs:
+                            if self._stop_requested:
+                                return False
+                            try:
+                                _convert_staged_to_webp(staged_path, final_path)
+                            except Exception as e:
+                                log(f"WebP 转换失败: {e}")
+                                return False
+                    else:
+                        with ThreadPoolExecutor(max_workers=webp_workers) as webp_executor:
+                            webp_futures = [
+                                webp_executor.submit(_convert_staged_to_webp, staged_path, final_path)
+                                for staged_path, final_path in conversion_pairs
+                            ]
+                            for future in as_completed(webp_futures):
+                                if self._stop_requested:
+                                    for pending in webp_futures:
+                                        pending.cancel()
+                                    return False
+                                try:
+                                    future.result()
+                                except Exception as e:
+                                    for pending in webp_futures:
+                                        pending.cancel()
+                                    log(f"WebP 转换失败: {e}")
+                                    return False
+
                     if self._stop_requested:
                         return False
-                    staged_path = os.path.join(
-                        output_dir, f"{staging_prefix}{offset + 1:04d}.{staging_ext}"
-                    )
-                    final_path = os.path.join(
-                        output_dir, f"page_{start_page + offset + 1:04d}.{output_format}"
-                    )
-                    if not os.path.exists(staged_path):
-                        log(f"Ghostscript 输出缺失: {os.path.basename(staged_path)}")
-                        return False
-
-                    if fmt == 'webp':
-                        try:
-                            with image_cls.open(staged_path) as img:
-                                img.save(final_path, 'WEBP')
-                            os.remove(staged_path)
-                        except Exception as e:
-                            log(f"WebP 转换失败: {e}")
+                else:
+                    for offset in range(expected_count):
+                        if self._stop_requested:
                             return False
-                    else:
+                        staged_path = os.path.join(
+                            output_dir, f"{staging_prefix}{offset + 1:04d}.{staging_ext}"
+                        )
+                        final_path = os.path.join(
+                            output_dir, f"page_{start_page + offset + 1:04d}.{output_format}"
+                        )
+                        if not os.path.exists(staged_path):
+                            log(f"Ghostscript 输出缺失: {os.path.basename(staged_path)}")
+                            return False
                         os.replace(staged_path, final_path)
             else:
                 for page_num in range(start_page, end_page):
@@ -368,7 +456,145 @@ class PDFPageRenderer:
         finally:
             if staging_prefix is not None:
                 self._cleanup_staging_files(output_dir, staging_prefix)
-    
+
+    def _render_single_file(
+        self,
+        file_idx: int,
+        total_files: int,
+        pdf_path: str,
+        output_dir: str,
+        dpi: int,
+        output_format: str,
+        page_range: Optional[Tuple[int, int]],
+        gs_enabled: bool,
+        webp_max_workers: int,
+        log,
+    ) -> Tuple[str, str]:
+        """在工作线程中渲染单个 PDF 文件，隔离 PyMuPDF 文档句柄并保证目录创建安全。"""
+        file_name = os.path.basename(pdf_path)
+        if not self._is_running or self._stop_requested:
+            return ("stopped", file_name)
+
+        log(f"\n--- 处理文件 [{file_idx + 1}/{total_files}]: {file_name} ---")
+
+        if not pdf_path.lower().endswith('.pdf'):
+            log("❌ 跳过: 不是有效的 PDF 文件")
+            return ("fail", file_name)
+
+        if not os.path.exists(pdf_path):
+            log("❌ 跳过: 文件不存在")
+            return ("fail", file_name)
+
+        doc = None
+        try:
+            if gs_enabled:
+                page_count = self._count_pages_with_ghostscript(pdf_path)
+            else:
+                doc = pymupdf.open(pdf_path) if PYMUPDF_AVAILABLE else None
+                page_count = len(doc) if doc is not None else 0
+
+            # 确定页面范围
+            start_page = 0
+            end_page = page_count
+            if page_range:
+                start_page = max(0, page_range[0])
+                end_page = min(page_count, page_range[1])
+
+            # 为每个 PDF 创建子目录（并发安全）
+            base_name = os.path.splitext(file_name)[0]
+            file_out_dir = os.path.join(output_dir, base_name + "_pages")
+            os.makedirs(file_out_dir, exist_ok=True)
+
+            rendered_count = 0
+            gs_succeeded = False
+
+            # 1. 优先尝试单个 Ghostscript 进程批量渲染连续页面范围
+            if gs_enabled and start_page < end_page:
+                gs_succeeded = self.render_range_with_ghostscript(
+                    pdf_path,
+                    start_page,
+                    end_page,
+                    file_out_dir,
+                    dpi,
+                    output_format,
+                    webp_max_workers=webp_max_workers,
+                    on_log=log,
+                )
+                if gs_succeeded:
+                    for page_num in range(start_page, end_page):
+                        output_name = f"page_{page_num + 1:04d}.{output_format}"
+                        if os.path.exists(os.path.join(file_out_dir, output_name)):
+                            rendered_count += 1
+                            log(f"  渲染: 第 {page_num + 1} 页 -> {output_name}")
+
+            # 2. 仅当未启用 Ghostscript 或 Ghostscript 渲染失败时，延迟回退到 PyMuPDF
+            should_fallback = (
+                not gs_succeeded
+                and self._is_running
+                and not self._stop_requested
+                and PYMUPDF_AVAILABLE
+                and (start_page < end_page or (gs_enabled and page_count == 0))
+            )
+            if should_fallback:
+                if doc is None:
+                    doc = pymupdf.open(pdf_path)
+                    if gs_enabled and page_count == 0:
+                        page_count = len(doc)
+                        start_page = 0
+                        end_page = page_count
+                        if page_range:
+                            start_page = max(0, page_range[0])
+                            end_page = min(page_count, page_range[1])
+
+                if start_page < end_page:
+                    zoom = dpi / 72.0
+                    mat = pymupdf.Matrix(zoom, zoom)
+                    fmt_lower = output_format.lower()
+
+                    for page_num in range(start_page, end_page):
+                        if not self._is_running or self._stop_requested:
+                            break
+
+                        page = doc[page_num]
+                        output_name = f"page_{page_num + 1:04d}.{output_format}"
+                        output_path = os.path.join(file_out_dir, output_name)
+
+                        # 渲染页面
+                        pix = page.get_pixmap(matrix=mat)
+
+                        # 保存图片
+                        if fmt_lower in ['jpg', 'jpeg']:
+                            pix.save(output_path, output='jpeg', jpg_quality=95)
+                        elif fmt_lower == 'webp':
+                            from PIL import Image
+                            image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                            image.save(output_path, "WEBP")
+                        else:
+                            pix.save(output_path)
+
+                        rendered_count += 1
+                        log(f"  渲染: 第 {page_num + 1} 页 -> {output_name}")
+
+            if rendered_count > 0:
+                log(f"✅ 完成: 渲染了 {rendered_count} 页 -> {file_out_dir}")
+                return ("ok", file_name)
+
+            log("ℹ️ 未渲染任何页面")
+            try:
+                if os.path.exists(file_out_dir) and not os.listdir(file_out_dir):
+                    os.rmdir(file_out_dir)
+            except OSError:
+                pass
+            return ("fail", file_name)
+
+        except Exception:
+            error_trace = traceback.format_exc()
+            log(f"❌ 处理失败:\n{error_trace}")
+            return ("fail", file_name)
+        finally:
+            if doc is not None:
+                doc.close()
+
     def render_all(
         self,
         pdf_files: List[str],
@@ -378,13 +604,14 @@ class PDFPageRenderer:
         page_range: Optional[Tuple[int, int]] = None,
         use_ghostscript: bool = False,
         *,
+        max_workers: Optional[int] = None,
         on_log=None,
         on_progress=None,
         on_finished=None,
     ):
         """
         批量渲染多个 PDF 的所有页面
-        
+
         Args:
             pdf_files: PDF 文件路径列表
             output_dir: 输出目录
@@ -392,167 +619,111 @@ class PDFPageRenderer:
             output_format: 输出格式
             page_range: 页面范围 (start, end)，None 表示全部
             use_ghostscript: 是否优先使用 Ghostscript
+            max_workers: 可选最大并发工作线程数（默认按 CPU 核数与文件数较小值限制）
         """
+        callback_lock = threading.Lock()
 
         def log(msg):
             if on_log:
-                on_log(msg)
+                with callback_lock:
+                    on_log(msg)
 
         def progress(curr, total, message):
             if on_progress:
-                on_progress(curr, total, message)
+                with callback_lock:
+                    on_progress(curr, total, message)
 
         def finished(ok, fail):
             if on_finished:
-                on_finished(ok, fail)
+                with callback_lock:
+                    on_finished(ok, fail)
+
+        # 批处理开始时仅检查一次 Ghostscript 可用性
+        gs_enabled = bool(use_ghostscript and self.is_gs_available())
 
         # 只要有一个引擎可用就行
-        if not PYMUPDF_AVAILABLE and not (use_ghostscript and self.is_gs_available()):
+        if not PYMUPDF_AVAILABLE and not gs_enabled:
             log("错误: 未找到可用的 PDF 渲染引擎 (PyMuPDF 或 Ghostscript)")
             finished(0, len(pdf_files))
             return
-        
+
         if not pdf_files:
             finished(0, 0)
             return
-        
-        self._is_running = True
-        self._stop_requested = False
+
+        with self._process_lock:
+            self._is_running = True
+            self._stop_requested = False
+
         success_count = 0
         fail_count = 0
+        completed = 0
+        stop_logged = False
         total_files = len(pdf_files)
-        
+        cpu_budget = max(1, (os.cpu_count() or 1) if max_workers is None else int(max_workers))
+        file_workers = _resolve_worker_count(total_files, cpu_budget)
+        # 限制每文件 WebP 转换并发数，确保 文件线程 × WebP 线程 <= cpu_budget
+        webp_max_workers = max(1, cpu_budget // file_workers)
+
         log(f"开始任务: 处理 {total_files} 个 PDF 文件")
         log(f"渲染设置: DPI={dpi}, 格式={output_format.upper()}")
-        
-        for file_idx, pdf_path in enumerate(pdf_files):
-            if not self._is_running:
-                log("任务已停止")
-                break
-            
-            file_name = os.path.basename(pdf_path)
-            progress(file_idx, total_files, f"正在处理: {file_name}")
-            log(f"\n--- 处理文件 [{file_idx + 1}/{total_files}]: {file_name} ---")
-            
-            if not pdf_path.lower().endswith('.pdf'):
-                log(f"❌ 跳过: 不是有效的 PDF 文件")
-                fail_count += 1
-                continue
-            
-            if not os.path.exists(pdf_path):
-                log(f"❌ 跳过: 文件不存在")
-                fail_count += 1
-                continue
-            
-            doc = None
-            try:
-                gs_enabled = use_ghostscript and self.is_gs_available()
-                if gs_enabled:
-                    page_count = self._count_pages_with_ghostscript(pdf_path)
-                else:
-                    doc = pymupdf.open(pdf_path) if PYMUPDF_AVAILABLE else None
-                    page_count = len(doc) if doc is not None else 0
-                
-                # 确定页面范围
-                start_page = 0
-                end_page = page_count
-                if page_range:
-                    start_page = max(0, page_range[0])
-                    end_page = min(page_count, page_range[1])
-                
-                # 为每个 PDF 创建子目录
-                base_name = os.path.splitext(file_name)[0]
-                file_out_dir = os.path.join(output_dir, base_name + "_pages")
-                if not os.path.exists(file_out_dir):
-                    os.makedirs(file_out_dir)
-                
-                rendered_count = 0
-                gs_succeeded = False
+        progress(0, total_files, f"正在处理: {os.path.basename(pdf_files[0])}")
 
-                # 1. 优先尝试单个 Ghostscript 进程批量渲染连续页面范围
-                if gs_enabled and start_page < end_page:
-                    gs_succeeded = self.render_range_with_ghostscript(
+        try:
+            with ThreadPoolExecutor(max_workers=file_workers) as executor:
+                futures = [
+                    executor.submit(
+                        self._render_single_file,
+                        file_idx,
+                        total_files,
                         pdf_path,
-                        start_page,
-                        end_page,
-                        file_out_dir,
+                        output_dir,
                         dpi,
                         output_format,
-                        on_log=on_log,
+                        page_range,
+                        gs_enabled,
+                        webp_max_workers,
+                        log,
                     )
-                    if gs_succeeded:
-                        for page_num in range(start_page, end_page):
-                            output_name = f"page_{page_num + 1:04d}.{output_format}"
-                            if os.path.exists(os.path.join(file_out_dir, output_name)):
-                                rendered_count += 1
-                                log(f"  渲染: 第 {page_num + 1} 页 -> {output_name}")
+                    for file_idx, pdf_path in enumerate(pdf_files)
+                ]
 
-                # 2. 仅当未启用 Ghostscript 或 Ghostscript 渲染失败时，延迟回退到 PyMuPDF
-                should_fallback = (
-                    not gs_succeeded
-                    and self._is_running
-                    and PYMUPDF_AVAILABLE
-                    and (start_page < end_page or (gs_enabled and page_count == 0))
-                )
-                if should_fallback:
-                    if doc is None:
-                        doc = pymupdf.open(pdf_path)
-                        if gs_enabled and page_count == 0:
-                            page_count = len(doc)
-                            start_page = 0
-                            end_page = page_count
-                            if page_range:
-                                start_page = max(0, page_range[0])
-                                end_page = min(page_count, page_range[1])
+                for future in as_completed(futures):
+                    if future.cancelled():
+                        if not stop_logged:
+                            log("任务已停止")
+                            stop_logged = True
+                        continue
 
-                    if start_page < end_page:
-                        zoom = dpi / 72.0
-                        mat = pymupdf.Matrix(zoom, zoom)
-                        fmt_lower = output_format.lower()
+                    status, file_name = future.result()
+                    if status == "stopped":
+                        if not stop_logged:
+                            log("任务已停止")
+                            stop_logged = True
+                        for pending in futures:
+                            if not pending.done():
+                                pending.cancel()
+                        continue
 
-                        for page_num in range(start_page, end_page):
-                            if not self._is_running:
-                                break
+                    completed += 1
+                    if status == "ok":
+                        success_count += 1
+                    else:
+                        fail_count += 1
 
-                            page = doc[page_num]
-                            output_name = f"page_{page_num + 1:04d}.{output_format}"
-                            output_path = os.path.join(file_out_dir, output_name)
+                    if self._stop_requested or not self._is_running:
+                        if not stop_logged:
+                            log("任务已停止")
+                            stop_logged = True
+                        for pending in futures:
+                            if not pending.done():
+                                pending.cancel()
+                    elif completed < total_files:
+                        progress(completed, total_files, f"已完成: {file_name}")
+        finally:
+            with self._process_lock:
+                self._is_running = False
+                self._stop_requested = False
 
-                            # 渲染页面
-                            pix = page.get_pixmap(matrix=mat)
-
-                            # 保存图片
-                            if fmt_lower in ['jpg', 'jpeg']:
-                                pix.save(output_path, output='jpeg', jpg_quality=95)
-                            elif fmt_lower == 'webp':
-                                from PIL import Image
-                                image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-                                image.save(output_path, "WEBP")
-                            else:
-                                pix.save(output_path)
-
-                            rendered_count += 1
-                            log(f"  渲染: 第 {page_num + 1} 页 -> {output_name}")
-                
-                if rendered_count > 0:
-                    log(f"✅ 完成: 渲染了 {rendered_count} 页 -> {file_out_dir}")
-                    success_count += 1
-                else:
-                    log(f"ℹ️ 未渲染任何页面")
-                    # 删除空目录
-                    if os.path.exists(file_out_dir) and not os.listdir(file_out_dir):
-                        os.rmdir(file_out_dir)
-                    fail_count += 1
-                    
-            except Exception as e:
-                error_trace = traceback.format_exc()
-                log(f"❌ 处理失败:\n{error_trace}")
-                fail_count += 1
-            finally:
-                if doc is not None:
-                    doc.close()
-        
-        self._is_running = False
-        self._stop_requested = False
         progress(total_files, total_files, "完成")
         finished(success_count, fail_count)
