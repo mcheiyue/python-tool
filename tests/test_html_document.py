@@ -303,3 +303,325 @@ def test_markdown_interface_css_and_accessible_html_for_preview_and_light_pdf(
         QApplication.processEvents()
         setTheme(Theme.LIGHT)
         QApplication.processEvents()
+
+
+def _cleanup_markdown_widget(widget) -> None:
+    """安全关闭并销毁 MarkdownInterface，避免跨测试残留主题监听或定时器。"""
+    widget.close()
+    widget.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QApplication.processEvents()
+    setTheme(Theme.LIGHT)
+    QApplication.processEvents()
+
+
+def test_markdown_interface_debounces_typing_burst_and_preserves_sanitization(
+    qtbot, monkeypatch
+):
+    from ui.interfaces.text import markdown_interface as mi
+
+    class _FakePluginManager:
+        def get_preferred_plugin(self, _cap, _config):
+            return None
+
+    class _FakeWebView:
+        def __init__(self):
+            self.html_calls: list[str] = []
+
+        def setHtml(self, html_str: str):
+            self.html_calls.append(html_str)
+
+        def setStyleSheet(self, _style: str):
+            pass
+
+    setTheme(Theme.LIGHT)
+    QApplication.processEvents()
+
+    container = SimpleNamespace(
+        plugin_manager=_FakePluginManager(),
+        config=None,
+        external_tool_manager=None,
+    )
+    widget = mi.MarkdownInterface(container=container)
+    try:
+        assert widget._preview_timer.isSingleShot() is True
+        assert 150 <= widget._preview_timer.interval() <= 250
+
+        # 未初始化 webview 时，编辑文本不应启动防抖定时器
+        widget.editor.setText("# 初始未挂载预览")
+        assert widget._preview_timer.isActive() is False
+
+        fake_preview = _FakeWebView()
+        monkeypatch.setattr(widget, "webview", fake_preview)
+
+        # 模拟 20 次连续按键突发（优化前直接绑定 textChanged 会同步触发 20 次完整渲染）
+        burst_count = 20
+        text_changed_count = 0
+
+        def _count_text_changed():
+            nonlocal text_changed_count
+            text_changed_count += 1
+
+        widget.editor.textChanged.connect(_count_text_changed)
+
+        for i in range(1, burst_count + 1):
+            widget.editor.setText(
+                f"# 第 {i} 次按键\n\n"
+                "<script>alert(1)</script>\n\n"
+                '<img src="pic.png" onerror="alert(1)">\n\n'
+                "[坏链](javascript:alert(1))\n"
+            )
+
+        assert text_changed_count == burst_count
+        assert widget._preview_timer.isActive() is True
+        assert len(fake_preview.html_calls) == 0
+
+        # 等待防抖窗口结束：20 次按键突发合并为 1 次预览渲染
+        qtbot.waitUntil(
+            lambda: len(fake_preview.html_calls) == 1,
+            timeout=widget._preview_debounce_ms + 1000,
+        )
+        assert widget._preview_timer.isActive() is False
+        assert len(fake_preview.html_calls) == 1
+        assert len(fake_preview.html_calls) < text_changed_count
+
+        rendered_html = fake_preview.html_calls[0]
+        assert f"<h1>第 {burst_count} 次按键</h1>" in rendered_html
+        assert "<script" not in rendered_html
+        assert "onerror" not in rendered_html
+        assert "javascript:" not in rendered_html
+        assert 'src="pic.png"' in rendered_html
+
+        # 直接调用 update_preview 应取消挂起的防抖定时器，不再触发延迟重复渲染
+        widget.editor.setText("# 直接刷新测试")
+        assert widget._preview_timer.isActive() is True
+        widget.update_preview()
+        assert widget._preview_timer.isActive() is False
+        assert len(fake_preview.html_calls) == 2
+
+        qtbot.wait(widget._preview_debounce_ms + 80)
+        assert len(fake_preview.html_calls) == 2
+        assert "<h1>直接刷新测试</h1>" in fake_preview.html_calls[-1]
+    finally:
+        _cleanup_markdown_widget(widget)
+
+
+def test_markdown_interface_init_webview_renders_once(qtbot, monkeypatch):
+    from ui.interfaces.text import markdown_interface as mi
+
+    class _FakePluginManager:
+        def get_preferred_plugin(self, _cap, _config):
+            return None
+
+    class _CountingTextBrowser(mi.QTextBrowser):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.html_calls: list[str] = []
+
+        def setHtml(self, html_str: str):
+            self.html_calls.append(html_str)
+            super().setHtml(html_str)
+
+    setTheme(Theme.LIGHT)
+    QApplication.processEvents()
+
+    monkeypatch.setattr(mi, "QTextBrowser", _CountingTextBrowser)
+
+    container = SimpleNamespace(
+        plugin_manager=_FakePluginManager(),
+        config=None,
+        external_tool_manager=None,
+    )
+    widget = mi.MarkdownInterface(container=container)
+    try:
+        assert widget.webview is None
+        widget.init_webview()
+
+        assert isinstance(widget.webview, _CountingTextBrowser)
+        assert len(widget.webview.html_calls) == 1
+        assert "QTextBrowser" in widget.webview.styleSheet()
+        assert widget._preview_timer.isActive() is False
+    finally:
+        _cleanup_markdown_widget(widget)
+
+
+def test_markdown_interface_caches_plugins_and_theme_css_with_invalidation(
+    qtbot, monkeypatch
+):
+    from ui.interfaces.text import markdown_interface as mi
+
+    class _CountingHighlightPlugin:
+        def __init__(self, name: str, marker: str):
+            self.name = name
+            self.marker = marker
+            self.css_calls: list[str] = []
+
+        def get_css(self, style_name: str) -> str:
+            self.css_calls.append(style_name)
+            return f"/* {self.marker}-{style_name} */ .codehilite .k {{ font-weight: bold; }}"
+
+    class _CountingMathPlugin:
+        def get_header_code(self) -> str:
+            return '<script id="math-cached" src="math.js"></script>'
+
+    class _CountingPluginManager:
+        def __init__(self):
+            self.hl = _CountingHighlightPlugin("highlight_v1", "hl1")
+            self.math = _CountingMathPlugin()
+            self.lookup_counts: dict[str, int] = {}
+
+        def get_preferred_plugin(self, cap, _config):
+            self.lookup_counts[cap] = self.lookup_counts.get(cap, 0) + 1
+            if cap == "syntax_highlight":
+                return self.hl
+            if cap == "math_render":
+                return self.math
+            return None
+
+    class _FakeWebView:
+        def __init__(self):
+            self.html_calls: list[str] = []
+
+        def setHtml(self, html_str: str):
+            self.html_calls.append(html_str)
+
+        def setStyleSheet(self, _style: str):
+            pass
+
+    setTheme(Theme.LIGHT)
+    QApplication.processEvents()
+
+    pm = _CountingPluginManager()
+    container = SimpleNamespace(
+        plugin_manager=pm,
+        config=None,
+        external_tool_manager=None,
+    )
+    widget = mi.MarkdownInterface(container=container)
+    try:
+        # 初始化阶段仅在 refresh_capabilities 中查询一次插件
+        assert pm.lookup_counts.get("syntax_highlight") == 1
+        assert pm.lookup_counts.get("math_render") == 1
+
+        fake_preview = _FakeWebView()
+        monkeypatch.setattr(widget, "webview", fake_preview)
+
+        # 浅色模式下连续渲染 5 次：不重复查询插件，且 CSS 仅生成 1 次
+        for _ in range(5):
+            widget.update_preview()
+
+        assert pm.lookup_counts.get("syntax_highlight") == 1
+        assert pm.lookup_counts.get("math_render") == 1
+        assert pm.hl.css_calls == ["default"]
+
+        # 切换深色模式：生成 monokai CSS 并缓存；force_light=True 命中已缓存的浅色 CSS
+        setTheme(Theme.DARK)
+        QApplication.processEvents()
+
+        dark_css_1 = widget.get_css_style(force_light=False)
+        dark_css_2 = widget.get_css_style(force_light=False)
+        assert dark_css_1 == dark_css_2
+        assert "/* hl1-monokai */" in dark_css_1
+        assert pm.hl.css_calls.count("monokai") == 1
+
+        forced_light_css = widget.get_css_style(force_light=True)
+        assert "/* hl1-default */" in forced_light_css
+        assert pm.hl.css_calls.count("default") == 1
+
+        # refresh_capabilities 清空 CSS 缓存并刷新插件引用
+        widget.refresh_capabilities()
+        assert pm.lookup_counts.get("syntax_highlight") == 2
+        assert pm.lookup_counts.get("math_render") == 2
+
+        refreshed_dark_css = widget.get_css_style(force_light=False)
+        assert "/* hl1-monokai */" in refreshed_dark_css
+        assert pm.hl.css_calls.count("monokai") == 2
+
+        # on_tool_status_changed 清空 CSS 缓存并立即生效新插件样式
+        new_hl = _CountingHighlightPlugin("highlight_v2", "hl2")
+        pm.hl = new_hl
+        widget.on_tool_status_changed("highlight")
+
+        updated_dark_css = widget.get_css_style(force_light=False)
+        assert "/* hl2-monokai */" in updated_dark_css
+        assert new_hl.css_calls == ["monokai"]
+    finally:
+        _cleanup_markdown_widget(widget)
+
+
+def test_markdown_interface_export_flushes_pending_debounce_and_close_stops_timer(
+    qtbot, tmp_path, monkeypatch
+):
+    from ui.interfaces.text import markdown_interface as mi
+
+    class _FakePluginManager:
+        def get_preferred_plugin(self, _cap, _config):
+            return None
+
+    class _FakeWebView:
+        def __init__(self):
+            self.html_calls: list[str] = []
+            self.printed_htmls: list[str] = []
+
+        def setHtml(self, html_str: str):
+            self.html_calls.append(html_str)
+
+        def setStyleSheet(self, _style: str):
+            pass
+
+        def print(self, _printer):
+            self.printed_htmls.append(self.html_calls[-1] if self.html_calls else "")
+
+    setTheme(Theme.LIGHT)
+    QApplication.processEvents()
+
+    container = SimpleNamespace(
+        plugin_manager=_FakePluginManager(),
+        config=None,
+        external_tool_manager=None,
+    )
+    widget = mi.MarkdownInterface(container=container)
+    try:
+        fake_preview = _FakeWebView()
+        monkeypatch.setattr(widget, "webview", fake_preview)
+
+        widget.editor.setText("# 旧版本内容")
+        widget.update_preview()
+        assert len(fake_preview.html_calls) == 1
+        assert "<h1>旧版本内容</h1>" in fake_preview.html_calls[-1]
+
+        # 编辑新内容，此时防抖定时器处于激活状态，webview 仍保留旧 HTML
+        widget.editor.setText("# 导出前最新内容")
+        assert widget._preview_timer.isActive() is True
+        assert len(fake_preview.html_calls) == 1
+
+        out_pdf = tmp_path / "flushed.pdf"
+        monkeypatch.setattr(
+            mi.QFileDialog,
+            "getSaveFileName",
+            lambda *_a, **_kw: (str(out_pdf), "PDF Files (*.pdf)"),
+        )
+        monkeypatch.setattr(widget, "on_export_finished", lambda *_a, **_kw: None)
+
+        widget.format_combo.setCurrentIndex(0)  # pdf
+        widget.bg_combo.setCurrentText("跟随主题")
+        widget.export_file()
+
+        # export_file 打印前应自动 flush 防抖更新，确保不使用过期 HTML
+        assert widget._preview_timer.isActive() is False
+        assert len(fake_preview.printed_htmls) == 1
+        assert "<h1>导出前最新内容</h1>" in fake_preview.printed_htmls[0]
+
+        # 关闭组件时停止防抖定时器，防止已销毁控件被延迟回调
+        render_count_before_close = len(fake_preview.html_calls)
+        widget.editor.setText("# 关闭前未刷新内容")
+        assert widget._preview_timer.isActive() is True
+
+        widget.close()
+        assert widget._preview_timer.isActive() is False
+
+        qtbot.wait(widget._preview_debounce_ms + 80)
+        assert len(fake_preview.html_calls) == render_count_before_close
+    finally:
+        _cleanup_markdown_widget(widget)
+
