@@ -38,6 +38,165 @@ def test_cli_import_does_not_load_qt():
     assert completed.stdout.strip() == "False"
 
 
+_HEAVY_THIRD_PARTY_MODULES = ("PIL", "pypdf", "vtracer", "fontTools", "fpdf")
+
+
+def test_cli_import_does_not_load_heavy_dependencies():
+    code = (
+        "import json, sys; "
+        "import app.cli; "
+        f"heavy = [m for m in {_HEAVY_THIRD_PARTY_MODULES!r} if m in sys.modules]; "
+        "print(json.dumps(heavy))"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == []
+
+
+def test_cli_help_does_not_load_heavy_dependencies():
+    repo_root = Path(__file__).resolve().parents[1]
+    cli_help = subprocess.run(
+        [sys.executable, str(repo_root / "cli_main.py"), "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=repo_root,
+    )
+    assert cli_help.returncode == 0, cli_help.stderr
+    assert "office-toolkit" in cli_help.stdout
+
+    code = (
+        "import contextlib, io, json, sys; "
+        "import app.cli; "
+        "buf = io.StringIO(); "
+        "code = None\n"
+        "try:\n"
+        "    with contextlib.redirect_stdout(buf):\n"
+        "        app.cli.main(['--help'])\n"
+        "except SystemExit as exc:\n"
+        "    code = exc.code\n"
+        f"heavy = [m for m in {_HEAVY_THIRD_PARTY_MODULES!r} if m in sys.modules]; "
+        "print(json.dumps({'code': code, 'heavy': heavy, 'has_usage': 'office-toolkit' in buf.getvalue()}))"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=repo_root,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(completed.stdout)
+    assert payload == {"code": 0, "heavy": [], "has_usage": True}
+
+
+def test_cli_files_rename_preview_does_not_load_heavy_dependencies(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    source = tmp_path / "a.txt"
+    source.write_text("hello", encoding="utf-8")
+
+    cli_run = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "cli_main.py"),
+            "files-rename-preview",
+            str(source),
+            "--template",
+            "{index3}_{name}.{ext}",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=repo_root,
+    )
+    assert cli_run.returncode == 0, cli_run.stderr
+    cli_result = json.loads(cli_run.stdout)
+    assert cli_result["status"] == "success"
+    assert cli_result["data"]["plan"][0]["new_name"] == "001_a.txt"
+
+    code = (
+        "import contextlib, io, json, sys\n"
+        "import app.cli\n"
+        "buf = io.StringIO()\n"
+        f"argv = ['files-rename-preview', {str(source)!r}, '--template', '{{index3}}_{{name}}.{{ext}}', '--json']\n"
+        "with contextlib.redirect_stdout(buf):\n"
+        "    rc = app.cli.main(argv)\n"
+        f"heavy = [m for m in {_HEAVY_THIRD_PARTY_MODULES!r} if m in sys.modules]\n"
+        "print(json.dumps({'rc': rc, 'result': json.loads(buf.getvalue()), 'heavy': heavy}))\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=repo_root,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(completed.stdout)
+    assert payload["rc"] == 0
+    assert payload["result"]["status"] == "success"
+    assert payload["result"]["data"]["plan"][0]["new_name"] == "001_a.txt"
+    assert payload["heavy"] == []
+
+
+def test_cli_missing_optional_dependency_only_fails_matching_subcommand(tmp_path):
+    repo_root = Path(__file__).resolve().parents[1]
+    sample = tmp_path / "a.txt"
+    sample.write_text("hello", encoding="utf-8")
+    out_pdf = tmp_path / "merged.pdf"
+
+    code = (
+        "import contextlib, io, json, sys\n"
+        "sys.modules['pypdf'] = None\n"
+        "import app.cli\n"
+        "help_code = None\n"
+        "try:\n"
+        "    with contextlib.redirect_stdout(io.StringIO()):\n"
+        "        app.cli.main(['--help'])\n"
+        "except SystemExit as exc:\n"
+        "    help_code = exc.code\n"
+        "rename_buf = io.StringIO()\n"
+        "with contextlib.redirect_stdout(rename_buf):\n"
+        f"    rename_rc = app.cli.main(['files-rename-preview', {str(sample)!r}, '--template', '{{index3}}_{{name}}.{{ext}}', '--json'])\n"
+        "merge_buf = io.StringIO()\n"
+        "with contextlib.redirect_stdout(merge_buf):\n"
+        f"    merge_rc = app.cli.main(['merge', {str(sample)!r}, '--output', {str(out_pdf)!r}, '--json'])\n"
+        "print(json.dumps({\n"
+        "    'help_code': help_code,\n"
+        "    'rename_rc': rename_rc,\n"
+        "    'rename_status': json.loads(rename_buf.getvalue())['status'],\n"
+        "    'merge_rc': merge_rc,\n"
+        "    'merge_result': json.loads(merge_buf.getvalue()),\n"
+        "}))\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=repo_root,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    payload = json.loads(completed.stdout)
+    assert payload["help_code"] == 0
+    assert payload["rename_rc"] == 0
+    assert payload["rename_status"] == "success"
+    assert payload["merge_rc"] == 1
+    assert payload["merge_result"]["status"] == "failed"
+    assert "pypdf" in payload["merge_result"]["message"]
+
+
 def test_cli_merge_returns_json_and_publishes_output(tmp_path):
     first = tmp_path / "first.pdf"
     second = tmp_path / "second.pdf"
