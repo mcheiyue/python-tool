@@ -134,11 +134,15 @@ class TestMigratedConvertersBatchBehavior:
         converter.convert_markdown_to_docx(
             files,
             output_dir=str(tmp_path),
+            max_workers=1,
             on_progress=on_progress,
             on_finished=lambda ok, fail: finished.append((ok, fail)),
         )
 
-        assert progress == [(1, 3, "正在处理: doc_0.md")]
+        assert progress == [
+            (0, 3, "正在处理: doc_0.md"),
+            (1, 3, "已完成: doc_0.md"),
+        ]
         assert finished == [(1, 0)]
 
     def test_txt_converter_reports_1_based_progress(self, tmp_path):
@@ -167,6 +171,7 @@ class TestMigratedConvertersBatchBehavior:
 
         converter = PandocMarkdownToPdf()
         converter.pandoc_tool = _StubPandocTool("/usr/bin/pandoc", installed=True)
+        monkeypatch.setattr(converter, "_check_pdf_engine", lambda _engine: True)
         monkeypatch.setattr(converter, "_convert_single", lambda *args, **kwargs: True)
 
         progress = []
@@ -180,11 +185,15 @@ class TestMigratedConvertersBatchBehavior:
         converter.convert_batch(
             files,
             output_dir=str(tmp_path),
+            max_workers=1,
             on_progress=on_progress,
             on_finished=lambda ok, fail: finished.append((ok, fail)),
         )
 
-        assert progress == [(1, 2, "正在处理: p_0.md")]
+        assert progress == [
+            (0, 2, "正在处理: p_0.md"),
+            (1, 2, "已完成: p_0.md"),
+        ]
         assert finished == [(1, 0)]
 
     def test_doc_to_docx_converter_batch_and_com_cleanup(self, tmp_path, monkeypatch):
