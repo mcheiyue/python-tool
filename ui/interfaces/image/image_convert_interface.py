@@ -181,8 +181,9 @@ class ImageConvertInterface(QWidget):
         
         self.del_action = QAction(self)
         self.del_action.setShortcut(QKeySequence("Delete"))
+        self.del_action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.del_action.triggered.connect(self.remove_selection)
-        self.addAction(self.del_action)
+        self.list_widget.addAction(self.del_action)
 
         self.thread_pool = QThreadPool(self)
         self.thread_pool.setMaxThreadCount(4)  # 限制最大并发数为 4

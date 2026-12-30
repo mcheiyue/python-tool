@@ -40,6 +40,7 @@ class CodeExtractInterface(QWidget):
         self.dir_edit = LineEdit(self)
         bind_label(self.dir_label, self.dir_edit, description="选择要遍历提取代码的项目根目录")
         self.dir_btn = PushButton(FIF.FOLDER, "浏览", self)
+        apply_accessible_metadata(self.dir_btn, "浏览项目根目录", "选择要遍历提取代码的项目根目录")
         self.dir_btn.clicked.connect(self.browse_dir)
 
         # 扩展名
@@ -54,6 +55,7 @@ class CodeExtractInterface(QWidget):
         self.out_edit = LineEdit(self)
         bind_label(self.out_label, self.out_edit, description="指定代码提取结果的保存文件路径")
         self.out_btn = PushButton(FIF.SAVE, "浏览", self)
+        apply_accessible_metadata(self.out_btn, "浏览保存文件", "选择代码提取结果的保存文件路径")
         self.out_btn.clicked.connect(self.browse_output)
 
         self.card_layout.addWidget(self.dir_label, 0, 0)

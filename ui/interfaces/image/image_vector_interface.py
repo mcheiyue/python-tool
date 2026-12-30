@@ -147,8 +147,9 @@ class ImageVectorInterface(QWidget):
         
         self.del_action = QAction(self)
         self.del_action.setShortcut(QKeySequence("Delete"))
+        self.del_action.setShortcutContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self.del_action.triggered.connect(self.remove_selection)
-        self.addAction(self.del_action)
+        self.list_widget.addAction(self.del_action)
 
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(2)
