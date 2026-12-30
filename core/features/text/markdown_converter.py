@@ -323,6 +323,7 @@ class MarkdownConverter:
                 title=os.path.basename(input_path),
                 lang=lang,
                 css=css,
+                standalone=True,
             )
 
             with open(output_path, 'w', encoding='utf-8') as f:
