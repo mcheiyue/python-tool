@@ -758,3 +758,265 @@ def test_render_range_webp_parallel_failure_cleans_all_staging(tmp_path, monkeyp
         f"WebP 转换失败后不应残留暂存文件: {list(out_dir.iterdir())}"
     )
 
+
+def test_allocate_output_dirs_preserves_unique_and_disambiguates_collisions(tmp_path):
+    """批次内唯一文件名应保持 <stem>_pages；同名及大小写不敏感冲突应生成确定性且互不冲突的目录。"""
+    allocate = renderer_mod._allocate_output_dirs
+    out = str(tmp_path / "out")
+
+    files = [
+        str(tmp_path / "dir_a" / "report.pdf"),
+        str(tmp_path / "dir_b" / "report.pdf"),
+        str(tmp_path / "DirA" / "Report.pdf"),
+        str(tmp_path / "dira" / "REPORT.pdf"),
+        str(tmp_path / "x" / "sub" / "dup.pdf"),
+        str(tmp_path / "y" / "sub" / "dup.pdf"),
+        str(tmp_path / "other" / "unique.pdf"),
+        "bare.pdf",
+        "BARE.pdf",
+        str(tmp_path / "pages" / "foo.pdf"),
+        str(tmp_path / "other_dir" / "foo.pdf"),
+        str(tmp_path / "solo" / "foo_pages.pdf"),
+    ]
+
+    allocated = allocate(files, out)
+    names = [os.path.basename(p) for p in allocated]
+
+    # 唯一文件名严格保持 <stem>_pages
+    assert names[6] == "unique_pages"
+    assert names[11] == "foo_pages_pages"
+
+    # 同名文件按父目录名与序号确定性消歧，且不会占用唯一文件的默认目录名
+    assert names[0] == "report_pages_dir_a"
+    assert names[1] == "report_pages_dir_b"
+    assert names[2] == "Report_pages_DirA"
+    assert names[3] == "REPORT_pages_dira_2"
+    assert names[4] == "dup_pages_sub"
+    assert names[5] == "dup_pages_sub_2"
+    assert names[7] == "bare_pages_1"
+    assert names[8] == "BARE_pages_2"
+    assert names[9] == "foo_pages_pages_2"
+    assert names[10] == "foo_pages_other_dir"
+
+    # 在大小写不敏感文件系统语义下全部目录名互不冲突
+    assert len({name.casefold() for name in names}) == len(names)
+    # 多次调用结果完全确定
+    assert allocate(files, out) == allocated
+
+
+def test_render_all_parallel_same_basename_pdfs_isolate_outputs_and_preserve_unique(tmp_path, monkeypatch):
+    """并行渲染来自不同目录的同名/大小写冲突 PDF 时应隔离输出目录、无页面混杂，且唯一文件保持 <stem>_pages。"""
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_c = tmp_path / "dir_c"
+    dir_d = tmp_path / "dir_d"
+    for d in (dir_a, dir_b, dir_c, dir_d):
+        d.mkdir()
+
+    pdf_a = _make_pdf(dir_a / "report.pdf", 2)
+    pdf_b = _make_pdf(dir_b / "report.pdf", 4)
+    pdf_c = _make_pdf(dir_c / "Report.pdf", 1)
+    pdf_unique = _make_pdf(dir_d / "unique.pdf", 2)
+
+    color_by_pdf = {
+        os.path.normcase(os.path.abspath(pdf_a)): (220, 40, 40),
+        os.path.normcase(os.path.abspath(pdf_b)): (40, 200, 40),
+        os.path.normcase(os.path.abspath(pdf_c)): (40, 80, 220),
+        os.path.normcase(os.path.abspath(pdf_unique)): (200, 180, 40),
+    }
+
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def colored_fake_popen(cmd, **kwargs):
+        first_page = int(_extract_arg_value(cmd, "-dFirstPage="))
+        last_page = int(_extract_arg_value(cmd, "-dLastPage="))
+        output_pattern = _extract_arg_value(cmd, "-sOutputFile=").replace("%%", "%")
+        page_count = last_page - first_page + 1
+        src_pdf = os.path.normcase(os.path.abspath(cmd[-1]))
+        rgb = color_by_pdf[src_pdf]
+
+        class ColoredProc:
+            def __init__(self):
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = -15
+
+            def communicate(self):
+                nonlocal active, peak
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    time.sleep(0.08)
+                    for idx in range(1, page_count + 1):
+                        out_path = output_pattern % idx
+                        Image.new("RGB", (16, 16), rgb).save(out_path, format="PNG")
+                    self.returncode = 0
+                    return b"", b""
+                finally:
+                    with lock:
+                        active -= 1
+
+        return ColoredProc()
+
+    renderer = PDFPageRenderer()
+    _enable_fake_gs(renderer, monkeypatch)
+    monkeypatch.setattr(subprocess, "Popen", colored_fake_popen)
+
+    out = tmp_path / "out"
+    events = []
+    renderer.render_all(
+        [pdf_a, pdf_b, pdf_c, pdf_unique],
+        str(out),
+        dpi=72,
+        output_format="png",
+        use_ghostscript=True,
+        max_workers=4,
+        on_finished=lambda ok, fail: events.append((ok, fail)),
+    )
+
+    assert events == [(4, 0)]
+    assert peak >= 2, f"同名 PDF 批处理应保持并行执行，实际峰值并发为 {peak}"
+
+    expected_outputs = [
+        (out / "report_pages_dir_a", 2, (220, 40, 40)),
+        (out / "report_pages_dir_b", 4, (40, 200, 40)),
+        (out / "Report_pages_dir_c", 1, (40, 80, 220)),
+        (out / "unique_pages", 2, (200, 180, 40)),
+    ]
+    for target_dir, expected_pages, expected_rgb in expected_outputs:
+        assert target_dir.is_dir(), f"缺少预期输出目录: {target_dir}"
+        files = sorted(p.name for p in target_dir.iterdir())
+        assert files == [f"page_{i:04d}.png" for i in range(1, expected_pages + 1)]
+        for name in files:
+            with Image.open(target_dir / name) as img:
+                assert img.getpixel((0, 0)) == expected_rgb
+
+
+def test_render_all_parallel_same_basename_failure_cleanup_does_not_affect_sibling(tmp_path, monkeypatch):
+    """同名 PDF 并行渲染中一个失败并清理空目录时，不应干扰另一个成功文档的输出目录。"""
+    dir_ok = tmp_path / "dir_ok"
+    dir_fail = tmp_path / "dir_fail"
+    dir_ok.mkdir()
+    dir_fail.mkdir()
+
+    pdf_ok = _make_pdf(dir_ok / "report.pdf", 3)
+    pdf_fail = _make_pdf(dir_fail / "report.pdf", 2)
+
+    ok_norm = os.path.normcase(os.path.abspath(pdf_ok))
+
+    def selective_fake_popen(cmd, **kwargs):
+        first_page = int(_extract_arg_value(cmd, "-dFirstPage="))
+        last_page = int(_extract_arg_value(cmd, "-dLastPage="))
+        output_pattern = _extract_arg_value(cmd, "-sOutputFile=").replace("%%", "%")
+        page_count = last_page - first_page + 1
+        src_pdf = os.path.normcase(os.path.abspath(cmd[-1]))
+
+        class SelectiveProc:
+            def __init__(self):
+                self.returncode = None
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.returncode = -15
+
+            def communicate(self):
+                time.sleep(0.05)
+                if src_pdf != ok_norm:
+                    self.returncode = 1
+                    return b"", b"simulated failure for second report.pdf"
+                for idx in range(1, page_count + 1):
+                    out_path = output_pattern % idx
+                    Image.new("RGB", (16, 16), (10, 150, 220)).save(out_path, format="PNG")
+                self.returncode = 0
+                return b"", b""
+
+        return SelectiveProc()
+
+    renderer = PDFPageRenderer()
+    _enable_fake_gs(renderer, monkeypatch)
+    monkeypatch.setattr(subprocess, "Popen", selective_fake_popen)
+    # 禁用 PyMuPDF 回退，确保失败文档走 rendered_count == 0 的空目录清理分支
+    monkeypatch.setattr(renderer_mod, "PYMUPDF_AVAILABLE", False)
+
+    out = tmp_path / "out"
+    events = []
+    renderer.render_all(
+        [pdf_ok, pdf_fail],
+        str(out),
+        dpi=72,
+        output_format="png",
+        use_ghostscript=True,
+        max_workers=2,
+        on_finished=lambda ok, fail: events.append((ok, fail)),
+    )
+
+    assert events == [(1, 1)]
+    ok_dir = out / "report_pages_dir_ok"
+    fail_dir = out / "report_pages_dir_fail"
+    assert ok_dir.is_dir()
+    assert sorted(p.name for p in ok_dir.iterdir()) == ["page_0001.png", "page_0002.png", "page_0003.png"]
+    assert not fail_dir.exists(), "失败且无产出的隔离目录应被正常清理"
+
+
+def test_render_all_pymupdf_parallel_same_basename_pdfs_preserve_distinct_content(tmp_path):
+    """PyMuPDF 并行渲染不同目录同名 PDF 时应产出隔离目录与各自真实页面尺寸，唯一文件名保持 <stem>_pages。"""
+    if not PDFPageRenderer.is_available():
+        pytest.skip("PyMuPDF 缺失")
+
+    def _make_sized_pdf(path, pages: int, width: int, height: int) -> str:
+        writer = PdfWriter()
+        for _ in range(pages):
+            writer.add_blank_page(width=width, height=height)
+        with open(path, "wb") as f:
+            writer.write(f)
+        return str(path)
+
+    dir_small = tmp_path / "dir_small"
+    dir_large = tmp_path / "dir_large"
+    dir_other = tmp_path / "dir_other"
+    for d in (dir_small, dir_large, dir_other):
+        d.mkdir()
+
+    pdf_small = _make_sized_pdf(dir_small / "doc.pdf", 2, 100, 100)
+    pdf_large = _make_sized_pdf(dir_large / "doc.pdf", 3, 300, 200)
+    pdf_solo = _make_sized_pdf(dir_other / "solo.pdf", 1, 150, 150)
+
+    out = tmp_path / "out"
+    events = []
+    PDFPageRenderer().render_all(
+        [pdf_small, pdf_large, pdf_solo],
+        str(out),
+        dpi=72,
+        output_format="png",
+        use_ghostscript=False,
+        max_workers=3,
+        on_finished=lambda ok, fail: events.append((ok, fail)),
+    )
+
+    assert events == [(3, 0)]
+
+    small_dir = out / "doc_pages_dir_small"
+    large_dir = out / "doc_pages_dir_large"
+    solo_dir = out / "solo_pages"
+
+    assert sorted(p.name for p in small_dir.iterdir()) == ["page_0001.png", "page_0002.png"]
+    assert sorted(p.name for p in large_dir.iterdir()) == ["page_0001.png", "page_0002.png", "page_0003.png"]
+    assert sorted(p.name for p in solo_dir.iterdir()) == ["page_0001.png"]
+
+    with Image.open(small_dir / "page_0001.png") as img:
+        assert img.size == (100, 100)
+    with Image.open(large_dir / "page_0001.png") as img:
+        assert img.size == (300, 200)
+    with Image.open(solo_dir / "page_0001.png") as img:
+        assert img.size == (150, 150)
+
+

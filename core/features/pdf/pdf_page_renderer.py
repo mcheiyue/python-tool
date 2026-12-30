@@ -1,8 +1,10 @@
 """
 PDF 页面渲染模块 - 使用 PyMuPDF 将 PDF 页面渲染为图片
 """
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
+import re
 import threading
 import traceback
 from typing import List, Optional, Set, Tuple
@@ -33,6 +35,66 @@ def _resolve_worker_count(total: int, max_workers: Optional[int] = None) -> int:
         limit = int(max_workers)
     limit = max(1, limit)
     return min(total, limit)
+
+
+_INVALID_DIR_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+
+def _sanitize_dir_component(name: str) -> str:
+    """清理目录名片段中的非法路径字符及 Windows 禁止的尾部点/空格。"""
+    cleaned = _INVALID_DIR_CHARS_RE.sub("_", name).strip(" .")
+    if cleaned in ("", ".", ".."):
+        return ""
+    return cleaned
+
+
+def _allocate_output_dirs(pdf_files: List[str], output_dir: str) -> List[str]:
+    """为批次中的每个输入 PDF 预先分配唯一且确定性的输出子目录。
+
+    - 文件名（stem）在批次内唯一（按大小写不敏感比较）时，严格保持 `<stem>_pages` 命名不变；
+    - 存在同名或大小写不敏感冲突时，基于父目录名或序号追加确定性消歧后缀，
+      并确保消歧结果在大小写不敏感语义下不与批次内其他输出目录冲突。
+    """
+    stems = [os.path.splitext(os.path.basename(p))[0] for p in pdf_files]
+    default_names = [f"{stem}_pages" for stem in stems]
+    default_counts = Counter(name.casefold() for name in default_names)
+
+    allocated: List[str] = [""] * len(pdf_files)
+    used_keys: Set[str] = set()
+
+    # 先预留所有批次内唯一文件的默认 `<stem>_pages` 目录名，避免被消歧后缀占用
+    for idx, default_name in enumerate(default_names):
+        key = default_name.casefold()
+        if default_counts[key] == 1:
+            allocated[idx] = os.path.join(output_dir, default_name)
+            used_keys.add(key)
+
+    # 再按输入顺序为存在冲突的文件分配确定性的消歧目录名
+    for idx, (pdf_path, default_name) in enumerate(zip(pdf_files, default_names)):
+        if allocated[idx]:
+            continue
+
+        parent_raw = os.path.basename(os.path.dirname(os.path.normpath(pdf_path)))
+        parent_tag = _sanitize_dir_component(parent_raw)
+
+        if parent_tag:
+            base_candidate = f"{default_name}_{parent_tag}"
+            candidate = base_candidate
+            seq = 2
+            while candidate.casefold() in used_keys:
+                candidate = f"{base_candidate}_{seq}"
+                seq += 1
+        else:
+            seq = 1
+            candidate = f"{default_name}_{seq}"
+            while candidate.casefold() in used_keys:
+                seq += 1
+                candidate = f"{default_name}_{seq}"
+
+        used_keys.add(candidate.casefold())
+        allocated[idx] = os.path.join(output_dir, candidate)
+
+    return allocated
 
 
 class PDFPageRenderer:
@@ -462,7 +524,7 @@ class PDFPageRenderer:
         file_idx: int,
         total_files: int,
         pdf_path: str,
-        output_dir: str,
+        file_out_dir: str,
         dpi: int,
         output_format: str,
         page_range: Optional[Tuple[int, int]],
@@ -500,9 +562,7 @@ class PDFPageRenderer:
                 start_page = max(0, page_range[0])
                 end_page = min(page_count, page_range[1])
 
-            # 为每个 PDF 创建子目录（并发安全）
-            base_name = os.path.splitext(file_name)[0]
-            file_out_dir = os.path.join(output_dir, base_name + "_pages")
+            # 使用预先分配的唯一子目录，避免同名 PDF 并发写入冲突
             os.makedirs(file_out_dir, exist_ok=True)
 
             rendered_count = 0
@@ -665,6 +725,9 @@ class PDFPageRenderer:
         # 限制每文件 WebP 转换并发数，确保 文件线程 × WebP 线程 <= cpu_budget
         webp_max_workers = max(1, cpu_budget // file_workers)
 
+        # 在提交线程池前为每个输入 PDF 预分配唯一的输出目录
+        file_out_dirs = _allocate_output_dirs(pdf_files, output_dir)
+
         log(f"开始任务: 处理 {total_files} 个 PDF 文件")
         log(f"渲染设置: DPI={dpi}, 格式={output_format.upper()}")
         progress(0, total_files, f"正在处理: {os.path.basename(pdf_files[0])}")
@@ -677,7 +740,7 @@ class PDFPageRenderer:
                         file_idx,
                         total_files,
                         pdf_path,
-                        output_dir,
+                        file_out_dir,
                         dpi,
                         output_format,
                         page_range,
@@ -685,7 +748,7 @@ class PDFPageRenderer:
                         webp_max_workers,
                         log,
                     )
-                    for file_idx, pdf_path in enumerate(pdf_files)
+                    for file_idx, (pdf_path, file_out_dir) in enumerate(zip(pdf_files, file_out_dirs))
                 ]
 
                 for future in as_completed(futures):
