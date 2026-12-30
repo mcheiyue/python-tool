@@ -1,6 +1,8 @@
 """批量文件重命名界面"""
 
 import os
+import threading
+from PyQt6 import sip
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QFileDialog, 
                              QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView)
 from PyQt6.QtGui import QFont, QColor
@@ -8,13 +10,36 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PrimaryPushButton,
                             PushButton, TextEdit, LineEdit,
                             FluentIcon as FIF)
-from ui.widgets.notifications import notify_error, notify_info, notify_success, notify_warning
+from ui.widgets.notifications import (
+    notify_error,
+    notify_info,
+    notify_success,
+    notify_warning,
+    set_status_text,
+)
 
 from core.features.utils import BatchRenamer
+from core.features.utils.batch_rename import filter_existing_files, scan_folder_files
 from ui.threads import WorkerThread
 from ui.widgets.enhanced_progress import EnhancedProgressBar
 from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.design_system import Margins, Spacing
+
+
+class _CancellableTask:
+    """为单个 WorkerThread 任务提供独立的协作式取消钩子（兼容 WorkerThread.cancel -> stop()）。"""
+
+    def __init__(self, func, *args, **kwargs):
+        self.cancel_event = threading.Event()
+        self._func = func
+        self._args = args
+        self._kwargs = kwargs
+
+    def stop(self):
+        self.cancel_event.set()
+
+    def run(self):
+        return self._func(*self._args, cancel_event=self.cancel_event, **self._kwargs)
 
 
 class BatchRenameInterface(QWidget):
@@ -169,46 +194,194 @@ class BatchRenameInterface(QWidget):
         self.rename_plan = []
         self.renamer = BatchRenamer()
         self.thread = None
+        self._scan_thread = None
+        self._preview_thread = None
+        self._scan_generation = 0
+        self._preview_generation = 0
+        self._is_scanning = False
+        self._is_previewing = False
+        self._is_executing = False
 
         self._progress_bridged.connect(self.update_progress)
+
+    def _show_busy_progress(self, status_text: str):
+        """展示不确定进度的忙碌状态，并通过无障碍接口更新状态文本"""
+        self.progress.start(0)
+        self.progress.time_label.setText("")
+        set_status_text(self.progress.status_label, status_text, target=self.progress)
+
+    def _hide_busy_progress(self):
+        """在非执行态下收起忙碌进度条"""
+        if not self._is_executing:
+            self.progress.stop(announce=False)
+            self.progress.hide()
+
+    def _sync_action_buttons(self):
+        """根据当前后台任务状态统一同步操作按钮的启用状态与文案"""
+        if self._is_executing:
+            self.add_btn.setEnabled(False)
+            self.add_folder_btn.setEnabled(False)
+            self.clear_btn.setEnabled(False)
+            self.preview_btn.setEnabled(False)
+            self.execute_btn.setEnabled(False)
+            return
+
+        if self._is_scanning:
+            self.add_btn.setEnabled(False)
+            self.add_folder_btn.setEnabled(False)
+            self.clear_btn.setEnabled(True)
+            self.preview_btn.setEnabled(False)
+            self.execute_btn.setEnabled(False)
+            return
+
+        if self._is_previewing:
+            self.add_btn.setEnabled(False)
+            self.add_folder_btn.setEnabled(False)
+            self.clear_btn.setEnabled(True)
+            self.preview_btn.setEnabled(False)
+            self.execute_btn.setEnabled(False)
+            return
+
+        self.add_btn.setText("添加文件")
+        self.add_folder_btn.setText("添加文件夹")
+        self.preview_btn.setText("预览")
+        self.execute_btn.setText("执行重命名")
+        self.add_btn.setEnabled(True)
+        self.add_folder_btn.setEnabled(True)
+        self.clear_btn.setEnabled(True)
+        self.preview_btn.setEnabled(len(self.files) > 0)
+        self.execute_btn.setEnabled(self._preview_valid and len(self.rename_plan) > 0)
+
+    def _cancel_scan_worker(self, *, restore_ui: bool = True):
+        """递增扫描代际令牌并协作式取消在途的扫描/校验线程"""
+        self._scan_generation += 1
+        worker = self._scan_thread
+        self._scan_thread = None
+        was_scanning = self._is_scanning
+        self._is_scanning = False
+        if worker is not None:
+            worker.cancel()
+        if restore_ui and was_scanning:
+            self._hide_busy_progress()
+            self._sync_action_buttons()
+
+    def _cancel_preview_worker(self, *, restore_ui: bool = True):
+        """递增预览代际令牌并协作式取消在途的预览线程"""
+        self._preview_generation += 1
+        worker = self._preview_thread
+        self._preview_thread = None
+        was_previewing = self._is_previewing
+        self._is_previewing = False
+        if worker is not None:
+            worker.cancel()
+        if restore_ui and was_previewing:
+            self._hide_busy_progress()
+            self._sync_action_buttons()
+
+    def closeEvent(self, event):
+        """页面关闭时协作式取消所有后台扫描与预览线程"""
+        self._template_change_timer.stop()
+        self._cancel_scan_worker(restore_ui=False)
+        self._cancel_preview_worker(restore_ui=False)
+        super().closeEvent(event)
     
     def add_files(self):
         """添加文件"""
+        if self._is_executing:
+            return
         paths, _ = QFileDialog.getOpenFileNames(self, "选择文件", "", "所有文件 (*.*)")
         if paths:
-            self.on_files_added(paths)
+            self._start_files_validation(paths)
+
+    def _start_files_validation(self, paths):
+        """在后台线程中校验直接选择的文件路径，避免主线程 I/O 阻塞"""
+        if self._is_executing:
+            return
+
+        self._cancel_scan_worker(restore_ui=False)
+        self._cancel_preview_worker(restore_ui=False)
+        self._template_change_timer.stop()
+        self._preview_valid = False
+        self.rename_plan = []
+
+        token = self._scan_generation
+        self._is_scanning = True
+        self.add_btn.setText("校验中...")
+        self._show_busy_progress("正在校验所选文件...")
+        self._sync_action_buttons()
+
+        task = _CancellableTask(filter_existing_files, tuple(paths))
+        worker = WorkerThread(task.run)
+        self._scan_thread = worker
+        worker.finished.connect(lambda result, t=token, w=worker: self._on_files_validated(t, w, result))
+        worker.error.connect(lambda msg, t=token, w=worker: self._on_scan_error(t, w, msg))
+        worker.cancelled.connect(lambda t=token, w=worker: self._on_scan_cancelled(t, w))
+        worker.start()
+
+    def _on_files_validated(self, token: int, worker: WorkerThread, valid_paths):
+        """后台文件校验完成回调"""
+        if sip.isdeleted(self) or token != self._scan_generation:
+            return
+        if self._scan_thread is worker:
+            self._scan_thread = None
+        self._is_scanning = False
+        self._hide_busy_progress()
+        if valid_paths:
+            self.on_files_added(valid_paths, verified_files=True)
+        self._sync_action_buttons()
     
     def add_folder(self):
         """添加文件夹中的所有文件"""
+        if self._is_executing:
+            return
         folder = QFileDialog.getExistingDirectory(self, "选择文件夹")
         if not folder:
             return
+        self._start_folder_scan(folder)
 
-        files = []
-        depth_exceeded = False
-        max_exceeded = False
-        
-        for root, dirs, filenames in os.walk(folder, followlinks=False):  # 不跟随符号链接
-            # 计算当前深度
-            depth = root.replace(folder, '').count(os.sep)
-            
-            if depth >= self.MAX_DEPTH:
-                depth_exceeded = True
-                dirs.clear()  # 阻止继续深入
-                continue
-            
-            for filename in filenames:
-                if len(files) >= self.MAX_FILES:
-                    max_exceeded = True
-                    break
-                files.append(os.path.join(root, filename))
-            
-            if max_exceeded:
-                break
-        
+    def _start_folder_scan(self, folder: str):
+        """在后台线程中递归扫描文件夹，避免阻塞 Qt 主线程"""
+        if self._is_executing:
+            return
+
+        self._cancel_scan_worker(restore_ui=False)
+        self._cancel_preview_worker(restore_ui=False)
+        self._template_change_timer.stop()
+        self._preview_valid = False
+        self.rename_plan = []
+
+        token = self._scan_generation
+        self._is_scanning = True
+        self.add_folder_btn.setText("扫描中...")
+        self._show_busy_progress("正在扫描文件夹...")
+        self._sync_action_buttons()
+
+        task = _CancellableTask(
+            scan_folder_files,
+            folder,
+            max_files=self.MAX_FILES,
+            max_depth=self.MAX_DEPTH,
+        )
+        worker = WorkerThread(task.run)
+        self._scan_thread = worker
+        worker.finished.connect(lambda result, t=token, w=worker: self._on_folder_scan_finished(t, w, result))
+        worker.error.connect(lambda msg, t=token, w=worker: self._on_scan_error(t, w, msg))
+        worker.cancelled.connect(lambda t=token, w=worker: self._on_scan_cancelled(t, w))
+        worker.start()
+
+    def _on_folder_scan_finished(self, token: int, worker: WorkerThread, result):
+        """后台文件夹扫描完成回调"""
+        if sip.isdeleted(self) or token != self._scan_generation:
+            return
+        if self._scan_thread is worker:
+            self._scan_thread = None
+        self._is_scanning = False
+        self._hide_busy_progress()
+
+        files, max_exceeded, depth_exceeded = result
         if files:
-            self.on_files_added(files)
-            
+            self.on_files_added(files, verified_files=True)
+
             # 显示警告信息
             if max_exceeded:
                 notify_warning(
@@ -224,35 +397,68 @@ class BatchRenameInterface(QWidget):
                 )
         else:
             notify_warning("提示", "该文件夹中没有文件", parent=self)
+
+        self._sync_action_buttons()
+
+    def _on_scan_error(self, token: int, worker: WorkerThread, message: str):
+        """后台文件夹扫描或文件校验出错回调"""
+        if sip.isdeleted(self) or token != self._scan_generation:
+            return
+        if self._scan_thread is worker:
+            self._scan_thread = None
+        self._is_scanning = False
+        self._hide_busy_progress()
+        self._sync_action_buttons()
+        notify_error("扫描失败", f"扫描文件出错: {message}", parent=self)
+
+    def _on_scan_cancelled(self, token: int, worker: WorkerThread):
+        """后台文件夹扫描或文件校验被取消回调"""
+        if sip.isdeleted(self) or token != self._scan_generation:
+            return
+        if self._scan_thread is worker:
+            self._scan_thread = None
+        self._is_scanning = False
+        self._hide_busy_progress()
+        self._sync_action_buttons()
     
-    def on_files_added(self, paths):
+    def on_files_added(self, paths, *, verified_files: bool = False):
         """处理添加的文件"""
         count = 0
-        for p in paths:
-            if p not in self._file_set and os.path.isfile(p):
-                self._file_set.add(p)
-                self.files.append(p)
-                count += 1
+        if verified_files:
+            for p in paths:
+                if p not in self._file_set:
+                    self._file_set.add(p)
+                    self.files.append(p)
+                    count += 1
+        else:
+            for p in paths:
+                if p not in self._file_set and os.path.isfile(p):
+                    self._file_set.add(p)
+                    self.files.append(p)
+                    count += 1
         
         if count > 0:
+            self._cancel_preview_worker(restore_ui=False)
             self._template_change_timer.stop()
             self._preview_valid = False
             self.rename_plan = []
             self.execute_btn.setEnabled(False)
             notify_success("成功", f"已添加 {count} 个文件", parent=self)
             self.update_file_list()
-            self.preview_btn.setEnabled(len(self.files) > 0)
+            self._sync_action_buttons()
     
     def clear_files(self):
         """清空文件列表"""
+        self._cancel_scan_worker(restore_ui=False)
+        self._cancel_preview_worker(restore_ui=False)
         self._template_change_timer.stop()
         self._preview_valid = False
         self.files = []
         self._file_set.clear()
         self.rename_plan = []
         self.table.setRowCount(0)
-        self.preview_btn.setEnabled(False)
-        self.execute_btn.setEnabled(False)
+        self._hide_busy_progress()
+        self._sync_action_buttons()
 
     def _set_table_item(self, row: int, col: int, text: str, color: QColor | None = None):
         """复用或创建单元格项，避免批量更新时重复分配 QTableWidgetItem"""
@@ -269,7 +475,9 @@ class BatchRenameInterface(QWidget):
         return item
 
     def _schedule_template_changed(self, *_args):
-        """模板或起始序号变更时防抖触发预览失效"""
+        """模板或起始序号变更时防抖触发预览失效，并立即取消在途预览"""
+        if self._is_previewing:
+            self._cancel_preview_worker(restore_ui=True)
         if not self._preview_valid or not self.files:
             return
         self.execute_btn.setEnabled(False)
@@ -290,6 +498,8 @@ class BatchRenameInterface(QWidget):
     def on_template_changed(self):
         """模板改变时，清空预览（每次有效预览后最多重置一次）"""
         self._template_change_timer.stop()
+        if self._is_previewing:
+            self._cancel_preview_worker(restore_ui=True)
         if not self._preview_valid:
             return
         self._preview_valid = False
@@ -303,9 +513,34 @@ class BatchRenameInterface(QWidget):
                     self._set_table_item(i, 2, "模板已更改，请重新预览")
             finally:
                 self.table.setUpdatesEnabled(True)
+
+    def _render_preview_plan(self, rename_plan) -> int:
+        """批量渲染重命名预览表格并返回冲突数量（保持单元格复用逻辑不变）"""
+        conflict_count = 0
+        self.table.setUpdatesEnabled(False)
+        try:
+            if self.table.rowCount() != len(rename_plan):
+                self.table.setRowCount(len(rename_plan))
+            for i, plan in enumerate(rename_plan):
+                # 原文件名
+                self._set_table_item(i, 0, plan['original_name'])
+
+                # 新文件名
+                if plan['conflict']:
+                    self._set_table_item(i, 1, plan['new_name'], self._CONFLICT_COLOR)
+                    self._set_table_item(i, 2, f"⚠️ {plan['conflict_msg']}", self._CONFLICT_COLOR)
+                    conflict_count += 1
+                else:
+                    self._set_table_item(i, 1, plan['new_name'])
+                    self._set_table_item(i, 2, "✅ 就绪", self._READY_COLOR)
+        finally:
+            self.table.setUpdatesEnabled(True)
+        return conflict_count
     
     def preview_rename(self):
-        """预览重命名结果"""
+        """预览重命名结果（主线程同步校验参数，后台 WorkerThread 生成预览计划）"""
+        if self._is_scanning or self._is_executing:
+            return
         if not self.files:
             notify_warning("提示", "请先添加文件", parent=self)
             return
@@ -325,30 +560,43 @@ class BatchRenameInterface(QWidget):
             notify_error("错误", "起始序号必须是数字", parent=self)
             return
         
-        # 取消尚未触发的防抖重置并生成预览
+        # 取消尚未触发的防抖重置与旧的在途预览，并在后台生成新预览
         self._template_change_timer.stop()
-        self.rename_plan = self.renamer.preview(self.files, template, start_index)
-        
-        # 批量更新表格
-        conflict_count = 0
-        self.table.setUpdatesEnabled(False)
-        try:
-            if self.table.rowCount() != len(self.rename_plan):
-                self.table.setRowCount(len(self.rename_plan))
-            for i, plan in enumerate(self.rename_plan):
-                # 原文件名
-                self._set_table_item(i, 0, plan['original_name'])
-                
-                # 新文件名
-                if plan['conflict']:
-                    self._set_table_item(i, 1, plan['new_name'], self._CONFLICT_COLOR)
-                    self._set_table_item(i, 2, f"⚠️ {plan['conflict_msg']}", self._CONFLICT_COLOR)
-                    conflict_count += 1
-                else:
-                    self._set_table_item(i, 1, plan['new_name'])
-                    self._set_table_item(i, 2, "✅ 就绪", self._READY_COLOR)
-        finally:
-            self.table.setUpdatesEnabled(True)
+        self._cancel_preview_worker(restore_ui=False)
+        self._preview_valid = False
+        self.rename_plan = []
+
+        token = self._preview_generation
+        files_snapshot = tuple(self.files)
+        self._is_previewing = True
+        self.preview_btn.setText("预览中...")
+        self._show_busy_progress("正在生成重命名预览...")
+        self._sync_action_buttons()
+
+        task = _CancellableTask(
+            self.renamer.preview,
+            files_snapshot,
+            template,
+            start_index,
+        )
+        worker = WorkerThread(task.run)
+        self._preview_thread = worker
+        worker.finished.connect(lambda result, t=token, w=worker: self._on_preview_finished(t, w, result))
+        worker.error.connect(lambda err, t=token, w=worker: self._on_preview_error(t, w, err))
+        worker.cancelled.connect(lambda t=token, w=worker: self._on_preview_cancelled(t, w))
+        worker.start()
+
+    def _on_preview_finished(self, token: int, worker: WorkerThread, result):
+        """后台预览生成完成回调"""
+        if sip.isdeleted(self) or token != self._preview_generation:
+            return
+        if self._preview_thread is worker:
+            self._preview_thread = None
+        self._is_previewing = False
+        self._hide_busy_progress()
+
+        self.rename_plan = result or []
+        conflict_count = self._render_preview_plan(self.rename_plan)
         
         # 显示结果
         if conflict_count > 0:
@@ -361,20 +609,42 @@ class BatchRenameInterface(QWidget):
             notify_success("成功", "预览完成，无冲突", parent=self)
         
         self._preview_valid = True
-        self.execute_btn.setEnabled(True)
+        self._sync_action_buttons()
+
+    def _on_preview_error(self, token: int, worker: WorkerThread, message: str):
+        """后台预览生成出错回调"""
+        if sip.isdeleted(self) or token != self._preview_generation:
+            return
+        if self._preview_thread is worker:
+            self._preview_thread = None
+        self._is_previewing = False
+        self._preview_valid = False
+        self.rename_plan = []
+        self._hide_busy_progress()
+        self._sync_action_buttons()
+        notify_error("预览失败", f"生成预览出错: {message}", parent=self)
+
+    def _on_preview_cancelled(self, token: int, worker: WorkerThread):
+        """后台预览被取消回调"""
+        if sip.isdeleted(self) or token != self._preview_generation:
+            return
+        if self._preview_thread is worker:
+            self._preview_thread = None
+        self._is_previewing = False
+        self._hide_busy_progress()
+        self._sync_action_buttons()
     
     def execute_rename(self):
         """执行重命名"""
+        if self._is_scanning or self._is_previewing or self._is_executing:
+            return
         if not self.rename_plan:
             notify_warning("提示", "请先预览重命名结果", parent=self)
             return
         
         # 禁用按钮
-        self.execute_btn.setEnabled(False)
-        self.preview_btn.setEnabled(False)
-        self.add_btn.setEnabled(False)
-        self.add_folder_btn.setEnabled(False)
-        self.clear_btn.setEnabled(False)
+        self._is_executing = True
+        self._sync_action_buttons()
         
         # 创建并启动线程（进度回调经桥接信号回主线程）
         self.thread = WorkerThread(
@@ -393,14 +663,10 @@ class BatchRenameInterface(QWidget):
 
     def _restore_ui(self):
         """恢复按钮状态并收起进度条"""
-        self.execute_btn.setEnabled(True)
-        self.execute_btn.setText("执行重命名")
-        self.preview_btn.setEnabled(True)
-        self.add_btn.setEnabled(True)
-        self.add_folder_btn.setEnabled(True)
-        self.clear_btn.setEnabled(True)
+        self._is_executing = False
         self.progress.stop()
         self.progress.hide()
+        self._sync_action_buttons()
 
     def on_rename_finished(self, result=None):
         """重命名完成"""
