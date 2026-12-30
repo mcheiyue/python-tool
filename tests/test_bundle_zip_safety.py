@@ -187,3 +187,148 @@ def test_concurrent_extract_zip_preserves_temp_dirs_and_targets(tmp_path, monkey
         for temp_dir in temp_results:
             assert not os.path.exists(temp_dir)
 
+
+def test_zip_bomb_high_compression_ratio_rejected(tmp_path, monkeypatch):
+    """高压缩比全零填充 ZIP（约 1000:1，20 MiB 载荷）必须被拒绝并清理暂存目录。"""
+    import hashlib
+    import json
+    from core.tools.package_store import PackageStore
+
+    monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+    monkeypatch.setattr("core.utils.resource_path.get_data_root", lambda: str(tmp_path))
+
+    plugins_dir = tmp_path / "plugins"
+    plugins_dir.mkdir(parents=True)
+    zip_path = plugins_dir / "testtool.zip"
+    uncompressed_bytes = 20 * 1024 * 1024
+    with zipfile.ZipFile(
+        zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+    ) as zf:
+        zf.writestr("testtool/payload.bin", b"\x00" * uncompressed_bytes)
+
+    with pytest.raises(SecurityError, match="压缩比"):
+        loader.extract_zip(str(zip_path), persistent=False)
+
+    temp_root = tmp_path / "libs" / ".temp"
+    leftovers = list(temp_root.glob("session_*")) if temp_root.exists() else []
+    assert leftovers == []
+
+    # 通过 PackageStore.install 验证端到端降级返回 None
+    digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+    manifest = {
+        "testtool": {
+            "version": "1.0.0",
+            "url": "https://example.invalid/testtool.zip",
+            "sha256": digest,
+        }
+    }
+    (plugins_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    extracted_dir = PackageStore(allow_untrusted_manifest=True).install(
+        "testtool", persistent=False
+    )
+    assert extracted_dir is None
+
+
+def test_zip_too_many_entries_rejected(tmp_path, monkeypatch):
+    """条目数超过上限的 ZIP 必须在解压前被拒绝。"""
+    monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+    monkeypatch.setattr("core.utils.resource_path.get_data_root", lambda: str(tmp_path))
+    monkeypatch.setattr(loader, "MAX_ZIP_ENTRIES", 50)
+
+    zip_path = tmp_path / "many_entries.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        for idx in range(51):
+            zf.writestr(f"tool/f_{idx}.txt", b"a")
+
+    with pytest.raises(SecurityError, match="条目数"):
+        loader.extract_zip(str(zip_path), persistent=False)
+
+
+def test_zip_declared_uncompressed_size_exceeded_rejected(tmp_path, monkeypatch):
+    """声明的累计解压体积超过上限时必须在解压前被拒绝。"""
+    monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+    monkeypatch.setattr("core.utils.resource_path.get_data_root", lambda: str(tmp_path))
+    monkeypatch.setattr(loader, "MAX_ZIP_UNCOMPRESSED_BYTES", 128 * 1024)
+
+    zip_path = tmp_path / "too_large_declared.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("tool/part1.bin", b"A" * (80 * 1024))
+        zf.writestr("tool/part2.bin", b"B" * (80 * 1024))
+
+    with pytest.raises(SecurityError, match="声明解压总大小"):
+        loader.extract_zip(str(zip_path), persistent=False)
+
+
+def test_zip_streamed_uncompressed_size_exceeded_rejected(tmp_path, monkeypatch):
+    """即使 ZIP 头部声明的 file_size 被伪造偏小，流式解压仍必须在累计写出超限时拒绝。"""
+    import io
+    import random
+
+    monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+    monkeypatch.setattr("core.utils.resource_path.get_data_root", lambda: str(tmp_path))
+    monkeypatch.setattr(loader, "MAX_ZIP_UNCOMPRESSED_BYTES", 128 * 1024)
+
+    rng = random.Random(42)
+    payloads = {
+        "tool/part1.bin": rng.randbytes(80 * 1024),
+        "tool/part2.bin": rng.randbytes(80 * 1024),
+    }
+    zip_path = tmp_path / "spoofed_header.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in payloads.items():
+            zf.writestr(name, data)
+
+    original_infolist = zipfile.ZipFile.infolist
+
+    def spoofed_infolist(self):
+        infos = original_infolist(self)
+        for info in infos:
+            info.file_size = 1
+        return infos
+
+    def spoofed_open(self, info, mode="r", pwd=None):
+        return io.BytesIO(payloads[info.filename])
+
+    monkeypatch.setattr(zipfile.ZipFile, "infolist", spoofed_infolist)
+    monkeypatch.setattr(zipfile.ZipFile, "open", spoofed_open)
+
+    with pytest.raises(SecurityError, match="实际解压总大小"):
+        loader.extract_zip(str(zip_path), persistent=False)
+
+    temp_root = tmp_path / "libs" / ".temp"
+    leftovers = list(temp_root.glob("session_*")) if temp_root.exists() else []
+    assert leftovers == []
+
+
+def test_zip_normal_multifile_bundle_extracts_cleanly(tmp_path, monkeypatch):
+    """正常多文件 bundle（含子目录、小型高压缩比文本与可执行权限位）应正常解压且剥离特殊权限位。"""
+    monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+    monkeypatch.setattr("core.utils.resource_path.get_data_root", lambda: str(tmp_path))
+
+    zip_path = tmp_path / "normal_bundle.zip"
+    with zipfile.ZipFile(
+        zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9
+    ) as zf:
+        zf.writestr("mytool-1.0/bin/", b"")
+        exe_info = zipfile.ZipInfo("mytool-1.0/bin/mytool")
+        # 带 setuid 位与可执行位，验证特殊权限位被剥离而可执行位被保留
+        exe_info.external_attr = (stat.S_IFREG | stat.S_ISUID | 0o755) << 16
+        zf.writestr(exe_info, b"#!/bin/sh\necho ok\n")
+        # 小于 1 MiB 阈值的高压缩比配置文件不应触发误报
+        zf.writestr("mytool-1.0/config.json", b" " * (200 * 1024))
+        zf.writestr("mytool-1.0/empty.txt", b"")
+
+    extracted = loader.extract_zip(str(zip_path), persistent=False)
+    try:
+        bin_path = Path(extracted) / "bin" / "mytool"
+        assert bin_path.read_bytes() == b"#!/bin/sh\necho ok\n"
+        assert (Path(extracted) / "config.json").read_bytes() == b" " * (200 * 1024)
+        assert (Path(extracted) / "empty.txt").read_bytes() == b""
+        if os.name != "nt":
+            mode = stat.S_IMODE(bin_path.stat().st_mode)
+            assert mode & stat.S_IXUSR
+            assert not (mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX))
+    finally:
+        loader.cleanup()
+
+
