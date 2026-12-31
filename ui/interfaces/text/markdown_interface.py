@@ -240,7 +240,8 @@ class MarkdownInterface(QWidget):
                 padding: 5px;
             }}
             QTextEdit:focus {{
-                border: 1px solid {focus_color};
+                border: 2px solid {focus_color};
+                padding: 4px;
             }}
         """)
         

@@ -1,5 +1,8 @@
 """WCAG 2.2 contrast and runtime theme-sync tests for ui/design_system.py and themed widgets."""
 
+import re
+from types import SimpleNamespace
+
 import pytest
 from PyQt6.QtWidgets import QApplication, QWidget
 from qfluentwidgets import Theme, setTheme
@@ -189,6 +192,12 @@ def test_shared_widgets_update_on_runtime_theme_change(qapp):
         QApplication.processEvents()
 
 
+def _extract_qss_block(qss: str, selector: str) -> str:
+    match = re.search(rf"{re.escape(selector)}\s*\{{([^}}]*)\}}", qss)
+    assert match is not None, f"Selector {selector!r} not found in QSS:\n{qss}"
+    return match.group(1)
+
+
 def test_apply_log_text_style_reacts_to_theme(qapp):
     from qfluentwidgets import TextEdit
 
@@ -198,17 +207,75 @@ def test_apply_log_text_style_reacts_to_theme(qapp):
     log_edit = TextEdit()
     apply_log_text_style(log_edit)
     try:
-        assert Colors.SURFACE_LOG_LIGHT in log_edit.styleSheet()
-        assert Colors.BORDER_LIGHT in log_edit.styleSheet()
+        light_qss = log_edit.styleSheet()
+        light_base = _extract_qss_block(light_qss, "TextEdit")
+        light_focus = _extract_qss_block(light_qss, "TextEdit:focus")
+        assert Colors.SURFACE_LOG_LIGHT in light_base
+        assert f"border: 1px solid {Colors.BORDER_LIGHT};" in light_base
+        assert "padding: 1px;" in light_base
+        assert f"border: 2px solid {Colors.FOCUS_RING_LIGHT};" in light_focus
+        assert "padding: 0px;" in light_focus
+        assert "border: 1px solid" not in light_focus
 
         setTheme(Theme.DARK)
         QApplication.processEvents()
 
-        assert Colors.SURFACE_LOG_DARK in log_edit.styleSheet()
-        assert Colors.BORDER_DARK in log_edit.styleSheet()
-        assert Colors.FOCUS_RING_DARK in log_edit.styleSheet()
+        dark_qss = log_edit.styleSheet()
+        dark_base = _extract_qss_block(dark_qss, "TextEdit")
+        dark_focus = _extract_qss_block(dark_qss, "TextEdit:focus")
+        assert Colors.SURFACE_LOG_DARK in dark_base
+        assert f"border: 1px solid {Colors.BORDER_DARK};" in dark_base
+        assert "padding: 1px;" in dark_base
+        assert f"border: 2px solid {Colors.FOCUS_RING_DARK};" in dark_focus
+        assert "padding: 0px;" in dark_focus
+        assert "border: 1px solid" not in dark_focus
     finally:
         log_edit.deleteLater()
+        QApplication.processEvents()
+        setTheme(Theme.LIGHT)
+        QApplication.processEvents()
+
+
+def test_markdown_interface_update_style_focus_border_reacts_to_theme(qapp):
+    from PyQt6.QtCore import QCoreApplication, QEvent
+    from ui.interfaces.text.markdown_interface import MarkdownInterface
+
+    setTheme(Theme.LIGHT)
+    QApplication.processEvents()
+
+    stub_plugin_mgr = SimpleNamespace(get_preferred_plugin=lambda *a, **k: None)
+    stub_container = SimpleNamespace(
+        plugin_manager=stub_plugin_mgr,
+        config=None,
+        external_tool_manager=None,
+    )
+
+    md_page = MarkdownInterface(container=stub_container)
+    try:
+        md_page.update_style(refresh_preview=False)
+        light_qss = md_page.editor.styleSheet()
+        light_base = _extract_qss_block(light_qss, "QTextEdit")
+        light_focus = _extract_qss_block(light_qss, "QTextEdit:focus")
+        assert f"border: 1px solid {Colors.BORDER_LIGHT};" in light_base
+        assert "padding: 5px;" in light_base
+        assert f"border: 2px solid {Colors.FOCUS_RING_LIGHT};" in light_focus
+        assert "padding: 4px;" in light_focus
+        assert "border: 1px solid" not in light_focus
+
+        setTheme(Theme.DARK)
+        QApplication.processEvents()
+
+        dark_qss = md_page.editor.styleSheet()
+        dark_base = _extract_qss_block(dark_qss, "QTextEdit")
+        dark_focus = _extract_qss_block(dark_qss, "QTextEdit:focus")
+        assert f"border: 1px solid {Colors.BORDER_DARK};" in dark_base
+        assert "padding: 5px;" in dark_base
+        assert f"border: 2px solid {Colors.FOCUS_RING_DARK};" in dark_focus
+        assert "padding: 4px;" in dark_focus
+        assert "border: 1px solid" not in dark_focus
+    finally:
+        md_page.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         QApplication.processEvents()
         setTheme(Theme.LIGHT)
         QApplication.processEvents()
