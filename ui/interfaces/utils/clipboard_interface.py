@@ -12,6 +12,9 @@ from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.design_system import Colors, Spacing, bind_theme_change
 
 class ClipboardInterface(QWidget):
+    _PREVIEW_ACCESSIBLE_NAME = "剪贴板图片预览"
+    _PREVIEW_EMPTY_DESCRIPTION = "暂无剪贴板图片预览"
+
     def __init__(self, parent=None):
         super().__init__(parent=parent)
         self.setObjectName("clipboard_interface")
@@ -44,6 +47,11 @@ class ClipboardInterface(QWidget):
         self.preview_label.setScaledContents(True) # 允许缩放
         self.preview_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.preview_label.setMinimumSize(400, 300)
+        apply_accessible_metadata(
+            self.preview_label,
+            self._PREVIEW_ACCESSIBLE_NAME,
+            self._PREVIEW_EMPTY_DESCRIPTION,
+        )
         
         self.placeholder_label = QLabel("剪贴板无图片", self.preview_card)
         self.placeholder_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -132,6 +140,11 @@ class ClipboardInterface(QWidget):
 
         # 更新描述
         self.title.setText(f"剪贴板图片 ({qimg.width()}x{qimg.height()})")
+        apply_accessible_metadata(
+            self.preview_label,
+            self._PREVIEW_ACCESSIBLE_NAME,
+            f"剪贴板图片预览，尺寸 {qimg.width()}×{qimg.height()} 像素",
+        )
 
     def refresh_preview(self):
         """刷新剪贴板预览"""
@@ -147,6 +160,11 @@ class ClipboardInterface(QWidget):
                 self.placeholder_label.show()
                 self.save_btn.setEnabled(False)
                 self.title.setText("剪贴板图片助手")
+                apply_accessible_metadata(
+                    self.preview_label,
+                    self._PREVIEW_ACCESSIBLE_NAME,
+                    self._PREVIEW_EMPTY_DESCRIPTION,
+                )
                 
                 # 提示
                 notify_warning(
@@ -155,6 +173,17 @@ class ClipboardInterface(QWidget):
                     parent=self
                 )
         except Exception as e:
+            err_detail = str(e).strip()
+            err_desc = (
+                f"剪贴板图片加载失败：{err_detail}"
+                if err_detail
+                else "剪贴板图片加载失败，暂无可用预览"
+            )
+            apply_accessible_metadata(
+                self.preview_label,
+                self._PREVIEW_ACCESSIBLE_NAME,
+                err_desc,
+            )
             notify_error(title="错误", content=str(e), parent=self)
 
     def save_to_file(self):
@@ -245,12 +274,30 @@ class ClipboardInterface(QWidget):
                 parent=self,
             )
         else:
+            if not self._has_valid_image():
+                apply_accessible_metadata(
+                    self.preview_label,
+                    self._PREVIEW_ACCESSIBLE_NAME,
+                    "剪贴板图片加载失败，无法读取图片或格式不支持",
+                )
             self._set_busy(False)
             notify_error(title="复制失败", content="无法读取图片或格式不支持", parent=self)
 
     def _on_copy_error(self, msg):
         self._pending_copy_path = None
         self.thread = None
+        if not self._has_valid_image():
+            err_detail = (msg or "").strip()
+            err_desc = (
+                f"剪贴板图片加载失败：{err_detail}"
+                if err_detail
+                else "剪贴板图片加载失败，无法读取图片或格式不支持"
+            )
+            apply_accessible_metadata(
+                self.preview_label,
+                self._PREVIEW_ACCESSIBLE_NAME,
+                err_desc,
+            )
         self._set_busy(False)
         notify_error(title="复制失败", content=msg or "无法读取图片或格式不支持", parent=self)
 

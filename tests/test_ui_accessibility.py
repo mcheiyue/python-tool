@@ -20,6 +20,7 @@ from qfluentwidgets import (
     CheckBox,
     ComboBox,
     FluentIcon as FIF,
+    ImageLabel,
     LineEdit,
     RadioButton,
     SearchLineEdit,
@@ -66,6 +67,7 @@ TRACKED_CONTROL_TYPES = {
     "QTextBrowser",
     "QTableWidget",
     "DragDropListWidget",
+    "ImageLabel",
 }
 
 # 离屏临时打印控件（不挂载到界面树，不接收键盘焦点或辅助技术访问）
@@ -232,6 +234,7 @@ def test_set_list_item_accessible_text(qapp):
         lambda p: CheckBox("选项", p),
         lambda p: RadioButton("单选", p),
         lambda p: TextEdit(p),
+        lambda p: ImageLabel(p),
     ],
 )
 def test_qfluentwidgets_retain_accessible_metadata(qapp, factory):
@@ -1103,4 +1106,155 @@ def test_image_interfaces_scope_delete_shortcut_to_list_widget(qtbot, iface_path
     qtbot.keyClick(page.list_widget, Qt.Key.Key_Delete)
     QApplication.processEvents()
     assert page.list_widget.count() == 1
+
+
+# ---------------------------------------------------------------------------
+# 6. 图片预览控件动态文本替代回归测试（WCAG 2.2 SC 1.1.1 / G94 / F30 & F65）
+# ---------------------------------------------------------------------------
+
+
+def test_clipboard_interface_preview_accessible_metadata_lifecycle(qapp, monkeypatch):
+    """ClipboardInterface.preview_label 应具备初始无障碍元数据，并在加载、错误与清空时动态更新。"""
+    from PyQt6.QtCore import QEvent
+    from PyQt6.QtGui import QColor, QImage
+    import ui.interfaces.utils.clipboard_interface as cb_mod
+
+    monkeypatch.setattr(cb_mod.QTimer, "singleShot", lambda *a, **k: None)
+    monkeypatch.setattr(cb_mod, "notify_warning", lambda *a, **k: None)
+    monkeypatch.setattr(cb_mod, "notify_error", lambda *a, **k: None)
+
+    page = cb_mod.ClipboardInterface()
+    try:
+        # 初始空状态元数据
+        assert page.preview_label.accessibleName() == "剪贴板图片预览"
+        init_desc = page.preview_label.accessibleDescription()
+        assert init_desc == "暂无剪贴板图片预览"
+
+        # 加载图片：描述应包含预览用途与像素尺寸
+        qimg = QImage(320, 240, QImage.Format.Format_ARGB32)
+        qimg.fill(QColor(12, 34, 56, 255))
+        monkeypatch.setattr(page.handler, "get_qimage", lambda: qimg)
+        page.refresh_preview()
+
+        assert page.preview_label.accessibleName() == "剪贴板图片预览"
+        loaded_desc = page.preview_label.accessibleDescription()
+        assert "剪贴板图片预览" in loaded_desc
+        assert "320×240" in loaded_desc
+        assert "像素" in loaded_desc
+
+        # 读取失败：非空中文错误描述覆盖旧尺寸
+        def _raise_clipboard_err():
+            raise RuntimeError("剪贴板访问失败")
+
+        monkeypatch.setattr(page.handler, "get_qimage", _raise_clipboard_err)
+        page.refresh_preview()
+
+        error_desc = page.preview_label.accessibleDescription()
+        assert error_desc
+        assert "失败" in error_desc
+        assert "320×240" not in error_desc
+
+        # 清空/无图片：非空中文空状态描述覆盖旧状态
+        monkeypatch.setattr(page.handler, "get_qimage", lambda: None)
+        page.refresh_preview()
+
+        empty_desc = page.preview_label.accessibleDescription()
+        assert empty_desc == "暂无剪贴板图片预览"
+        assert "失败" not in empty_desc
+        assert "320×240" not in empty_desc
+    finally:
+        page.close()
+        page.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.processEvents()
+
+
+def test_watermark_remove_preview_accessible_metadata_and_stale_request_guard(qapp, monkeypatch, tmp_path):
+    """WatermarkRemoveInterface 预览控件应绑定 buddy、同步加载/错误/清空描述，且忽略过期请求回调。"""
+    from PyQt6.QtCore import QEvent
+    from PyQt6.QtGui import QColor, QImage
+    import ui.interfaces.image.watermark_remove_interface as wm_mod
+
+    # 阻止后台线程池实际执行，由测试确定性地驱动回调与过期 request_id
+    monkeypatch.setattr(wm_mod.PoolTask, "start", lambda self, pool: None)
+
+    page = wm_mod.WatermarkRemoveInterface()
+    try:
+        # 初始 buddy 关联与空状态元数据
+        assert page.original_label.buddy() is page.original_image
+        assert page.processed_label.buddy() is page.processed_image
+        assert page.original_image.accessibleName() == "原图预览"
+        assert page.processed_image.accessibleName() == "去水印效果预览"
+        assert page.original_image.accessibleDescription()
+        assert page.processed_image.accessibleDescription()
+        assert "暂无原图预览" in page.original_image.accessibleDescription()
+        assert "暂无去水印效果预览" in page.processed_image.accessibleDescription()
+
+        # 加载第一张图片：描述包含预览角色、文件名和像素尺寸，非裸文件名
+        first_path = tmp_path / "photo_a.png"
+        page.update_preview(str(first_path))
+        req1 = page._preview_request_id
+
+        qim1 = QImage(160, 120, QImage.Format.Format_RGBA8888)
+        qim1.fill(QColor(80, 120, 160, 255))
+        page._on_preview_ready(req1, qim1, qim1, 800, 600)
+
+        orig_desc1 = page.original_image.accessibleDescription()
+        proc_desc1 = page.processed_image.accessibleDescription()
+        assert "原图预览" in orig_desc1
+        assert "photo_a.png" in orig_desc1
+        assert "800×600" in orig_desc1
+        assert orig_desc1 != "photo_a.png"
+
+        assert "去水印效果预览" in proc_desc1
+        assert "photo_a.png" in proc_desc1
+        assert "800×600" in proc_desc1
+        assert proc_desc1 != "photo_a.png"
+        assert orig_desc1 != proc_desc1
+
+        # 切换到第二张图片并完成加载
+        second_path = tmp_path / "photo_b.webp"
+        page.update_preview(str(second_path))
+        req2 = page._preview_request_id
+        assert req2 > req1
+
+        qim2 = QImage(200, 150, QImage.Format.Format_RGBA8888)
+        qim2.fill(QColor(20, 180, 90, 255))
+        page._on_preview_ready(req2, qim2, qim2, 1024, 768)
+
+        orig_desc2 = page.original_image.accessibleDescription()
+        proc_desc2 = page.processed_image.accessibleDescription()
+        assert "photo_b.webp" in orig_desc2 and "1024×768" in orig_desc2
+        assert "photo_b.webp" in proc_desc2 and "1024×768" in proc_desc2
+
+        # 过期的 req1 成功/失败回调均不得覆盖当前 req2 的描述
+        page._on_preview_ready(req1, qim1, qim1, 800, 600)
+        page._on_preview_error(req1, "stale error")
+        assert page.original_image.accessibleDescription() == orig_desc2
+        assert page.processed_image.accessibleDescription() == proc_desc2
+
+        # 当前活跃请求失败：以非空中文错误描述覆盖旧尺寸
+        page._on_preview_error(req2, "corrupt image")
+        orig_err = page.original_image.accessibleDescription()
+        proc_err = page.processed_image.accessibleDescription()
+        assert orig_err and "失败" in orig_err and "1024×768" not in orig_err
+        assert proc_err and "失败" in proc_err and "1024×768" not in proc_err
+
+        # 清空列表：以非空中文空状态文本覆盖错误描述，且过期 req2 回调不得覆盖清空状态
+        page.clear_files()
+        orig_empty = page.original_image.accessibleDescription()
+        proc_empty = page.processed_image.accessibleDescription()
+        assert "暂无原图预览" in orig_empty and "失败" not in orig_empty
+        assert "暂无去水印效果预览" in proc_empty and "失败" not in proc_empty
+
+        page._on_preview_ready(req2, qim2, qim2, 1024, 768)
+        page._on_preview_error(req2, "late error after clear")
+        assert page.original_image.accessibleDescription() == orig_empty
+        assert page.processed_image.accessibleDescription() == proc_empty
+    finally:
+        page.close()
+        page.deleteLater()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.processEvents()
+
 
