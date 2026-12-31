@@ -6,6 +6,7 @@ from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PushButton, Pr
 from ui.widgets.notifications import notify_error, notify_success, notify_warning
 
 from core.features.image.clipboard_handler import ClipboardImageHandler
+from ui.threads import WorkerThread, is_busy
 from ui.widgets import DragDropListWidget
 from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.design_system import Colors, Spacing, bind_theme_change
@@ -16,6 +17,9 @@ class ClipboardInterface(QWidget):
         self.setObjectName("clipboard_interface")
         self.handler = ClipboardImageHandler()
         self.current_image = None
+        self.thread = None
+        self._pending_save_path = None
+        self._pending_copy_path = None
         
         self.vbox = QVBoxLayout(self)
         self.vbox.setContentsMargins(30, 30, 30, 30)
@@ -106,22 +110,37 @@ class ClipboardInterface(QWidget):
         # 初始刷新
         QTimer.singleShot(100, self.refresh_preview)
 
+    def _has_valid_image(self) -> bool:
+        return self.current_image is not None and not (
+            isinstance(self.current_image, QImage) and self.current_image.isNull()
+        )
+
+    def _set_busy(self, busy: bool):
+        for control in (self.refresh_btn, self.save_fmt_combo, self.drop_area, self.pick_btn):
+            control.setEnabled(not busy)
+        self.save_btn.setEnabled(not busy and self._has_valid_image())
+
+    def _apply_preview_image(self, qimg: QImage):
+        self.current_image = qimg
+        pixmap = QPixmap.fromImage(qimg)
+
+        # 调整显示逻辑
+        self.preview_label.setImage(pixmap)
+        self.preview_label.show()
+        self.placeholder_label.hide()
+        self.save_btn.setEnabled(not is_busy(self))
+
+        # 更新描述
+        self.title.setText(f"剪贴板图片 ({qimg.width()}x{qimg.height()})")
+
     def refresh_preview(self):
         """刷新剪贴板预览"""
+        if is_busy(self):
+            return
         try:
             qimg = self.handler.get_qimage()
             if qimg is not None and not qimg.isNull():
-                self.current_image = qimg
-                pixmap = QPixmap.fromImage(qimg)
-                
-                # 调整显示逻辑
-                self.preview_label.setImage(pixmap)
-                self.preview_label.show()
-                self.placeholder_label.hide()
-                self.save_btn.setEnabled(True)
-                
-                # 更新描述
-                self.title.setText(f"剪贴板图片 ({qimg.width()}x{qimg.height()})")
+                self._apply_preview_image(qimg)
             else:
                 self.current_image = None
                 self.preview_label.hide()
@@ -140,39 +159,110 @@ class ClipboardInterface(QWidget):
 
     def save_to_file(self):
         """保存当前图片"""
-        if self.current_image is None or (isinstance(self.current_image, QImage) and self.current_image.isNull()):
+        if is_busy(self):
+            return
+        if not self._has_valid_image():
             return
             
         fmt = self.save_fmt_combo.currentText()
         path, _ = QFileDialog.getSaveFileName(self, "保存图片", f"clipboard_image.{fmt.lower()}", f"Image (*.{fmt.lower()})")
         
-        if path:
-            if self.handler.save_image(path, fmt, image=self.current_image):
-                notify_success(title="保存成功", content=f"图片已保存至 {path}", parent=self)
-            else:
-                notify_error(title="保存失败", content="无法保存图片文件", parent=self)
+        if not path or is_busy(self):
+            return
+
+        if isinstance(self.current_image, QImage):
+            image_snapshot = QImage(self.current_image)
+        elif hasattr(self.current_image, "copy"):
+            image_snapshot = self.current_image.copy()
+        else:
+            image_snapshot = self.current_image
+
+        self._pending_save_path = path
+        self._set_busy(True)
+        thread = WorkerThread(self.handler.save_image, path, fmt, image=image_snapshot)
+        self.thread = thread
+        thread.finished.connect(self._on_save_finished)
+        thread.error.connect(self._on_save_error)
+        thread.cancelled.connect(self._on_worker_cancelled)
+        thread.start()
+        if thread.is_cancelled and not thread.isRunning():
+            self._on_worker_cancelled()
+
+    def _on_save_finished(self, ok):
+        path = self._pending_save_path
+        self._pending_save_path = None
+        self.thread = None
+        self._set_busy(False)
+        if ok:
+            notify_success(title="保存成功", content=f"图片已保存至 {path}", parent=self)
+        else:
+            notify_error(title="保存失败", content="无法保存图片文件", parent=self)
+
+    def _on_save_error(self, msg):
+        self._pending_save_path = None
+        self.thread = None
+        self._set_busy(False)
+        notify_error(title="保存失败", content=msg or "无法保存图片文件", parent=self)
 
     def copy_file_to_clipboard(self, paths):
         """将文件复制到剪贴板"""
-        if not paths: return
+        if is_busy(self):
+            return
+        if not paths:
+            return
         
         # 仅处理第一个文件
         path = paths[0]
-        if self.handler.set_image(path):
-            notify_success(
-                title="复制成功", 
-                content=f"已将 {os.path.basename(path)} 复制到剪贴板", 
-                parent=self
-            )
-            # 顺便刷新预览看看
-            self.refresh_preview()
-        else:
-            notify_error(title="复制失败", content="无法读取图片或格式不支持", parent=self)
-            
         # 清空列表，保持区域干净
         self.drop_area.clear()
 
+        self._pending_copy_path = path
+        self._set_busy(True)
+        thread = WorkerThread(self.handler.load_image_file, path)
+        self.thread = thread
+        thread.finished.connect(self._on_copy_finished)
+        thread.error.connect(self._on_copy_error)
+        thread.cancelled.connect(self._on_worker_cancelled)
+        thread.start()
+        if thread.is_cancelled and not thread.isRunning():
+            self._on_worker_cancelled()
+
+    def _on_copy_finished(self, qimg):
+        path = self._pending_copy_path
+        self._pending_copy_path = None
+        self.thread = None
+        if (
+            qimg is not None
+            and isinstance(qimg, QImage)
+            and not qimg.isNull()
+            and self.handler.set_qimage(qimg, image_path=path)
+        ):
+            self._apply_preview_image(qimg)
+            self._set_busy(False)
+            notify_success(
+                title="复制成功",
+                content=f"已将 {os.path.basename(path)} 复制到剪贴板",
+                parent=self,
+            )
+        else:
+            self._set_busy(False)
+            notify_error(title="复制失败", content="无法读取图片或格式不支持", parent=self)
+
+    def _on_copy_error(self, msg):
+        self._pending_copy_path = None
+        self.thread = None
+        self._set_busy(False)
+        notify_error(title="复制失败", content=msg or "无法读取图片或格式不支持", parent=self)
+
+    def _on_worker_cancelled(self):
+        self._pending_save_path = None
+        self._pending_copy_path = None
+        self.thread = None
+        self._set_busy(False)
+
     def pick_file_to_copy(self):
+        if is_busy(self):
+            return
         path, _ = QFileDialog.getOpenFileName(self, "选择图片", "", "Images (*.png *.jpg *.jpeg *.bmp *.webp)")
         if path:
             self.copy_file_to_clipboard([path])
