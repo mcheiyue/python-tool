@@ -36,26 +36,29 @@ class UILazyLoader(QWidget):
         self._pending_focus = False
         self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         
-        # 初始化加载界面
-        self._init_loading_ui()
-        
         # 设置 objectName 以便 QFluentWidgets 导航栏可以正确识别
         # 通常导航栏使用 objectName 来跟踪
         # 这里我们预设一个临时的，实际加载后可以同步
         self.setObjectName(f"lazy_{class_name}")
 
-        # 超时定时器
-        self._timeout_timer = QTimer(self)
-        self._timeout_timer.setSingleShot(True)
-        self._timeout_timer.timeout.connect(self._on_timeout)
+        # 占位 UI 与超时定时器延迟到首次需要时再创建
+        self._placeholder_layout = None
+        self.loading_ring = None
+        self.loading_label = None
+        self.error_label = None
+        self.retry_btn = None
+        self._timeout_timer = None
 
-    def _init_loading_ui(self):
-        """初始化加载中的占位界面"""
-        self.layout = QVBoxLayout(self)
-        self.layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    def _ensure_loading_ui(self):
+        """按需初始化加载中的占位界面（幂等）"""
+        if self._placeholder_layout is not None:
+            return
+
+        self._placeholder_layout = QVBoxLayout(self)
+        self._placeholder_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         
-        # 加载动画
-        self.loading_ring = IndeterminateProgressRing(self)
+        # 加载动画（显式 start=False，避免未显示时在后台空转）
+        self.loading_ring = IndeterminateProgressRing(self, start=False)
         self.loading_ring.setFixedSize(60, 60)
         
         # 提示文本
@@ -72,21 +75,42 @@ class UILazyLoader(QWidget):
         self.retry_btn.clicked.connect(self._retry_load)
         self.retry_btn.hide()
         
-        self.layout.addWidget(self.loading_ring)
-        self.layout.addSpacing(16)
-        self.layout.addWidget(self.loading_label)
-        self.layout.addSpacing(8)
-        self.layout.addWidget(self.error_label)
-        self.layout.addSpacing(16)
-        self.layout.addWidget(self.retry_btn)
+        self._placeholder_layout.addWidget(self.loading_ring)
+        self._placeholder_layout.addSpacing(16)
+        self._placeholder_layout.addWidget(self.loading_label)
+        self._placeholder_layout.addSpacing(8)
+        self._placeholder_layout.addWidget(self.error_label)
+        self._placeholder_layout.addSpacing(16)
+        self._placeholder_layout.addWidget(self.retry_btn)
+
+    def _ensure_timeout_timer(self):
+        """按需创建单次触发的加载超时定时器（幂等）"""
+        if self._timeout_timer is None:
+            self._timeout_timer = QTimer(self)
+            self._timeout_timer.setSingleShot(True)
+            self._timeout_timer.timeout.connect(self._on_timeout)
+        return self._timeout_timer
 
     def showEvent(self, event):
         """当界面显示时触发"""
         super().showEvent(event)
         
         if not self._is_loaded and not self._is_loading:
+            self._ensure_loading_ui()
+            self._show_loading_state()
             # 使用 QTimer.singleShot 确保 UI 先渲染出加载动画，避免卡顿
             QTimer.singleShot(50, self._load_target_interface)
+        elif self._is_loading and not self._is_loaded:
+            self._ensure_loading_ui()
+            if self.loading_ring is not None:
+                self.loading_ring.start()
+
+    def hideEvent(self, event):
+        """当界面隐藏时停止加载动画，避免后台空转"""
+        super().hideEvent(event)
+
+        if self.loading_ring is not None:
+            self.loading_ring.stop()
 
     def _load_target_interface(self):
         """加载目标界面"""
@@ -97,7 +121,8 @@ class UILazyLoader(QWidget):
         self._show_loading_state()
         
         # 启动超时定时器
-        self._timeout_timer.start(self.LOAD_TIMEOUT_MS)
+        timeout_timer = self._ensure_timeout_timer()
+        timeout_timer.start(self.LOAD_TIMEOUT_MS)
 
         try:
             # 1. 动态导入模块
@@ -112,7 +137,7 @@ class UILazyLoader(QWidget):
             self._real_interface = cls(*self.args, **self.kwargs)
             
             # 4. 停止超时定时器
-            self._timeout_timer.stop()
+            timeout_timer.stop()
             
             # 5. 替换 UI
             self._replace_ui()
@@ -122,7 +147,7 @@ class UILazyLoader(QWidget):
             
         except Exception as e:
             import traceback
-            self._timeout_timer.stop()
+            timeout_timer.stop()
             self._is_loading = False
             self._error_message = f"{str(e)}\n\n{traceback.format_exc()}"
             self._show_error_state(f"加载失败: {str(e)}")
@@ -135,7 +160,12 @@ class UILazyLoader(QWidget):
 
     def _show_loading_state(self):
         """显示加载中状态"""
+        self._ensure_loading_ui()
         self.loading_ring.show()
+        if self.isVisible():
+            self.loading_ring.start()
+        else:
+            self.loading_ring.stop()
         self.loading_label.setText("正在初始化功能模块...")
         self.loading_label.show()
         self.error_label.hide()
@@ -143,8 +173,11 @@ class UILazyLoader(QWidget):
 
     def _show_error_state(self, message: str):
         """显示错误状态"""
+        self._ensure_loading_ui()
+        self.loading_ring.stop()
         self.loading_ring.hide()
         self.loading_label.setText("⚠️ 模块加载失败")
+        self.loading_label.show()
         self.error_label.setText(message)
         self.error_label.show()
         self.retry_btn.show()
@@ -176,14 +209,25 @@ class UILazyLoader(QWidget):
         """将当前布局替换为目标界面的布局"""
         should_focus = self._pending_focus or self.hasFocus()
 
-        # 移除加载组件
-        self.loading_ring.deleteLater()
-        self.loading_label.deleteLater()
-        self.error_label.deleteLater()
-        self.retry_btn.deleteLater()
+        # 移除加载组件（仅在已创建时）
+        if self.loading_ring is not None:
+            self.loading_ring.stop()
+            self.loading_ring.deleteLater()
+            self.loading_ring = None
+        if self.loading_label is not None:
+            self.loading_label.deleteLater()
+            self.loading_label = None
+        if self.error_label is not None:
+            self.error_label.deleteLater()
+            self.error_label = None
+        if self.retry_btn is not None:
+            self.retry_btn.deleteLater()
+            self.retry_btn = None
         
-        # 移除旧布局
-        QWidget().setLayout(self.layout) # trick to delete layout
+        # 移除旧布局（仅在已创建时）
+        if self._placeholder_layout is not None:
+            QWidget().setLayout(self._placeholder_layout) # trick to delete layout
+            self._placeholder_layout = None
         
         # 将实际界面的内容添加到当前 Widget
         # 注意：这里有两种策略
