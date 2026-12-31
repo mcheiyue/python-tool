@@ -7,20 +7,14 @@
 - 通用: 各种格式 → PDF
 """
 
-import os
-from typing import Dict, List, Optional
+from typing import List, Optional
 
-from core.batch import run as batch_run
 from core.external_tools.manager import ExternalToolManager
 from core.utils.libreoffice_batch import (
     convert_single_file_with_libreoffice,
     run_libreoffice_batch,
 )
 from core.utils.logger import AppLogger, timed_operation
-from core.utils.subprocess_paths import (
-    normalize_optional_subprocess_path,
-    normalize_subprocess_path,
-)
 
 
 class LibreOfficeFormatConverter:
@@ -140,50 +134,20 @@ class LibreOfficeFormatConverter:
             else:
                 self._logger.error(f"转换失败: {input_path} - {error_msg or '未知错误'}")
 
-        resolved_output_dir = normalize_optional_subprocess_path(output_dir)
-        grouped: Dict[str, List[str]] = {}
-        for path in file_paths:
-            target_dir = (
-                resolved_output_dir
-                if resolved_output_dir
-                else os.path.dirname(normalize_subprocess_path(path))
-            )
-            group_key = os.path.normcase(os.path.normpath(target_dir))
-            grouped.setdefault(group_key, []).append(path)
-
         success = 0
         fail = 0
-        completed = 0
-
-        def _forward_progress(_cur: int, _group_total: int, file_name: str) -> None:
-            nonlocal completed
-            completed += 1
-            if on_progress:
-                on_progress(completed, total, file_name)
-
-        def _process_group(group_paths: List[str]) -> None:
-            nonlocal success, fail
-            group_ok, group_fail = run_libreoffice_batch(
-                group_paths,
+        try:
+            success, fail = run_libreoffice_batch(
+                file_paths,
                 soffice_path,
                 output_format,
                 output_dir,
                 format_validator=_validate_format,
                 on_log=on_log,
-                on_progress=_forward_progress,
+                on_progress=on_progress,
                 on_item_result=_on_item_result,
                 should_stop=lambda: not self._is_running,
                 stop_message="⏹️ 任务已停止",
-            )
-            success += group_ok
-            fail += group_fail
-
-        try:
-            batch_run(
-                grouped.values(),
-                _process_group,
-                on_log=on_log,
-                should_stop=lambda: not self._is_running,
             )
         finally:
             if not self._is_running:
