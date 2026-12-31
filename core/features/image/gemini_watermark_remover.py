@@ -1,4 +1,6 @@
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 from PIL import Image
 from core.utils.resource_path import get_resource_path
@@ -13,6 +15,7 @@ class GeminiWatermarkRemover:
         self.bg48_path = get_resource_path("assets/watermark/bg_48.png")
         self.bg96_path = get_resource_path("assets/watermark/bg_96.png")
         self.alpha_maps = {}  # Cache alpha maps
+        self._alpha_lock = threading.Lock()
         
     def _load_bg_image(self, size: int) -> Image.Image:
         """Load background image for specific size"""
@@ -52,13 +55,14 @@ class GeminiWatermarkRemover:
         
     def get_alpha_map(self, size: int) -> np.ndarray:
         """Get or calculate alpha map for specific size"""
-        if size in self.alpha_maps:
-            return self.alpha_maps[size]
-            
-        bg_image = self._load_bg_image(size)
-        alpha_map = self.calculate_alpha_map(bg_image)
-        self.alpha_maps[size] = alpha_map
-        return alpha_map
+        with self._alpha_lock:
+            if size in self.alpha_maps:
+                return self.alpha_maps[size]
+
+            bg_image = self._load_bg_image(size)
+            alpha_map = self.calculate_alpha_map(bg_image)
+            self.alpha_maps[size] = alpha_map
+            return alpha_map
         
     def calculate_watermark_position(self, width: int, height: int, config: dict) -> dict:
         """Calculate watermark position"""
@@ -210,15 +214,89 @@ class GeminiWatermarkRemover:
         """批处理把结果集中到 output_dir，只改目录不改命名约定"""
         return os.path.join(output_dir, os.path.basename(self.default_output_path(source)))
 
-    def process_batch(self, files, output_dir=None, *, on_log=None, on_progress=None) -> list:
-        """批量去水印，返回成功产出的路径；单个失败不影响其余文件"""
-        results = []
-        total = len(files)
-        for index, path in enumerate(files):
-            if on_progress:
-                on_progress(index + 1, total, os.path.basename(path))
+    def process_batch(
+        self,
+        files,
+        output_dir=None,
+        *,
+        on_log=None,
+        on_progress=None,
+        max_workers=None,
+        should_cancel=None,
+    ) -> list:
+        """批量去水印，返回成功产出的路径（保持输入顺序）；单个失败不影响其余文件"""
+        file_list = list(files)
+        total = len(file_list)
+        if total == 0:
+            return []
+
+        is_cancelled = should_cancel if should_cancel is not None else (lambda: False)
+        if is_cancelled():
+            return []
+
+        if max_workers is None:
+            workers = min(4, os.cpu_count() or 1, total)
+        else:
+            workers = min(max(1, int(max_workers)), total)
+
+        if total <= 1 or workers <= 1:
+            results = []
+            for index, path in enumerate(file_list):
+                if is_cancelled():
+                    break
+                if on_progress:
+                    on_progress(index + 1, total, os.path.basename(path))
+                target = self.batch_output_path(path, output_dir) if output_dir else None
+                ok = self.process_image(path, target, on_log=on_log)
+                if ok:
+                    results.append(target or self.default_output_path(path))
+            return results
+
+        if on_log is not None:
+            log_lock = threading.Lock()
+
+            def safe_log(message):
+                with log_lock:
+                    on_log(message)
+        else:
+            safe_log = None
+
+        def _run_one(path: str):
+            if is_cancelled():
+                return False, None
             target = self.batch_output_path(path, output_dir) if output_dir else None
-            ok = self.process_image(path, target, on_log=on_log)
+            ok = self.process_image(path, target, on_log=safe_log)
             if ok:
-                results.append(target or self.default_output_path(path))
-        return results
+                return True, target or self.default_output_path(path)
+            return True, None
+
+        ordered_outputs: list[str | None] = [None] * total
+        completed = 0
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            future_to_meta = {}
+            for index, path in enumerate(file_list):
+                if is_cancelled():
+                    break
+                future = executor.submit(_run_one, path)
+                future_to_meta[future] = (index, path)
+
+            for future in as_completed(future_to_meta):
+                index, path = future_to_meta[future]
+                if future.cancelled():
+                    continue
+                try:
+                    executed, output_path = future.result()
+                except Exception:
+                    executed, output_path = True, None
+                if executed:
+                    if output_path is not None:
+                        ordered_outputs[index] = output_path
+                    completed += 1
+                    if on_progress:
+                        on_progress(completed, total, os.path.basename(path))
+                if is_cancelled():
+                    for pending in future_to_meta:
+                        pending.cancel()
+
+        return [path for path in ordered_outputs if path is not None]
