@@ -952,3 +952,39 @@ class TestBatchRenameInterfaceUI:
         assert total_dispatch_ms < 25.0, (
             f"main-thread dispatch too slow: scan={scan_dispatch_ms:.2f}ms, preview={preview_dispatch_ms:.2f}ms"
         )
+
+    def test_table_tab_exits_to_execute_btn_and_down_arrow_navigates_rows(self, interface, qtbot, tmp_path):
+        """预览表格关闭 tabKeyNavigation 后，单次 Tab 退出到 execute_btn，且 Down 方向键仍可移动行选择"""
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QApplication
+
+        assert interface.table.tabKeyNavigation() is False
+
+        files = []
+        for name in ("first.txt", "second.txt", "third.txt"):
+            p = tmp_path / name
+            p.write_text("x", encoding="utf-8")
+            files.append(str(p))
+
+        interface.show()
+        interface.on_files_added(files)
+        interface.preview_rename()
+        self._wait_preview_done(interface, qtbot)
+
+        assert interface.table.rowCount() == 3
+        assert interface.execute_btn.isEnabled() is True
+
+        interface.table.setFocus()
+        interface.table.setCurrentCell(0, 0)
+        QApplication.processEvents()
+        assert QApplication.focusWidget() is interface.table
+        assert interface.table.currentRow() == 0
+
+        qtbot.keyClick(interface.table, Qt.Key.Key_Down)
+        QApplication.processEvents()
+        assert interface.table.currentRow() == 1
+        assert QApplication.focusWidget() is interface.table
+
+        qtbot.keyClick(interface.table, Qt.Key.Key_Tab)
+        QApplication.processEvents()
+        assert QApplication.focusWidget() is interface.execute_btn
