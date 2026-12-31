@@ -1,9 +1,12 @@
 import io
 import os
 import time
+from collections import deque
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 
 from PIL import Image, PdfParser
 
+from core.cancellation import check_cancelled
 from core.utils.atomic_output import atomic_output
 
 
@@ -28,7 +31,27 @@ class ImageToPdfConverter:
         }
     )
 
-    def convert(self, image_paths, output_path, merge=True, *, on_log=None, on_finished=None):
+    @staticmethod
+    def _resolve_worker_count(task_count: int, max_workers=None) -> int:
+        if task_count <= 1:
+            return 1
+        if max_workers is None:
+            budget = max(1, min(4, os.cpu_count() or 1))
+        else:
+            budget = max(1, int(max_workers))
+        return min(task_count, budget)
+
+    def convert(
+        self,
+        image_paths,
+        output_path,
+        merge=True,
+        *,
+        on_log=None,
+        on_finished=None,
+        max_workers=None,
+        should_cancel=None,
+    ):
         """
         将图片转换为 PDF
         :param image_paths: 图片路径列表
@@ -49,11 +72,30 @@ class ImageToPdfConverter:
                 finished(False, "没有输入文件")
                 return
 
-            if merge:
-                self._convert_merge(image_paths, output_path, on_log, on_finished)
-            else:
-                self._convert_single(image_paths, output_path, on_log, on_finished)
+            check_cancelled(should_cancel)
 
+            if merge:
+                self._convert_merge(
+                    image_paths,
+                    output_path,
+                    on_log,
+                    on_finished,
+                    max_workers=max_workers,
+                    should_cancel=should_cancel,
+                )
+            else:
+                self._convert_single(
+                    image_paths,
+                    output_path,
+                    on_log,
+                    on_finished,
+                    max_workers=max_workers,
+                    should_cancel=should_cancel,
+                )
+
+        except CancelledError:
+            log("转换已取消")
+            finished(False, "转换已取消")
         except Exception as e:
             error_msg = f"转换失败: {str(e)}"
             log(error_msg)
@@ -257,6 +299,41 @@ class ImageToPdfConverter:
                 if converted_img is not img:
                     converted_img.close()
 
+    @staticmethod
+    def _write_pdf_page(pdf, page_ref, contents_ref, jpeg_bytes, width, height, resolution):
+        image_ref = pdf.write_obj(
+            None,
+            stream=jpeg_bytes,
+            Type=PdfParser.PdfName("XObject"),
+            Subtype=PdfParser.PdfName("Image"),
+            Width=width,
+            Height=height,
+            Filter=PdfParser.PdfName("DCTDecode"),
+            BitsPerComponent=8,
+            ColorSpace=PdfParser.PdfName("DeviceRGB"),
+        )
+
+        page_width = width * 72.0 / resolution
+        page_height = height * 72.0 / resolution
+        pdf.write_page(
+            page_ref,
+            Resources=PdfParser.PdfDict(
+                ProcSet=[
+                    PdfParser.PdfName("PDF"),
+                    PdfParser.PdfName("ImageC"),
+                ],
+                XObject=PdfParser.PdfDict(image=image_ref),
+            ),
+            MediaBox=[0, 0, page_width, page_height],
+            Contents=contents_ref,
+        )
+
+        page_contents = b"q %f 0 0 %f 0 0 cm /image Do Q\n" % (
+            page_width,
+            page_height,
+        )
+        pdf.write_obj(contents_ref, stream=page_contents)
+
     def _write_pdf_from_images(
         self,
         image_paths,
@@ -265,16 +342,23 @@ class ImageToPdfConverter:
         on_log=None,
         log_before_finalize=False,
         resolution=100.0,
+        max_workers=None,
+        should_cancel=None,
     ):
         def log(msg):
             if on_log:
                 on_log(msg)
 
+        image_paths = list(image_paths)
+        check_cancelled(should_cancel)
+
         output_dir = os.path.dirname(output_file)
         if output_dir and not os.path.exists(output_dir):
             os.makedirs(output_dir, exist_ok=True)
 
-        with atomic_output(output_file) as stream:
+        workers = self._resolve_worker_count(len(image_paths), max_workers)
+
+        with atomic_output(output_file, should_cancel=should_cancel) as stream:
             pdf = PdfParser.PdfParser(
                 f=stream,
                 filename=os.fspath(output_file),
@@ -303,43 +387,78 @@ class ImageToPdfConverter:
 
                 pdf.write_catalog()
 
-                for page_ref, contents_ref, path in zip(page_refs, contents_refs, image_paths):
-                    log(f"处理图片: {os.path.basename(path)}")
-                    jpeg_bytes, width, height = self._read_image_jpeg_payload(path)
+                if len(image_paths) <= 1 or workers <= 1:
+                    for page_ref, contents_ref, path in zip(page_refs, contents_refs, image_paths):
+                        check_cancelled(should_cancel)
+                        log(f"处理图片: {os.path.basename(path)}")
+                        jpeg_bytes, width, height = self._read_image_jpeg_payload(path)
+                        check_cancelled(should_cancel)
+                        self._write_pdf_page(
+                            pdf,
+                            page_ref,
+                            contents_ref,
+                            jpeg_bytes,
+                            width,
+                            height,
+                            resolution,
+                        )
+                        jpeg_bytes = None
+                else:
+                    prefetch_limit = min(len(image_paths), workers * 2)
 
-                    image_ref = pdf.write_obj(
-                        None,
-                        stream=jpeg_bytes,
-                        Type=PdfParser.PdfName("XObject"),
-                        Subtype=PdfParser.PdfName("Image"),
-                        Width=width,
-                        Height=height,
-                        Filter=PdfParser.PdfName("DCTDecode"),
-                        BitsPerComponent=8,
-                        ColorSpace=PdfParser.PdfName("DeviceRGB"),
-                    )
+                    def _read_payload_cancellable(img_path):
+                        check_cancelled(should_cancel)
+                        return self._read_image_jpeg_payload(img_path)
 
-                    page_width = width * 72.0 / resolution
-                    page_height = height * 72.0 / resolution
-                    pdf.write_page(
-                        page_ref,
-                        Resources=PdfParser.PdfDict(
-                            ProcSet=[
-                                PdfParser.PdfName("PDF"),
-                                PdfParser.PdfName("ImageC"),
-                            ],
-                            XObject=PdfParser.PdfDict(image=image_ref),
-                        ),
-                        MediaBox=[0, 0, page_width, page_height],
-                        Contents=contents_ref,
-                    )
+                    with ThreadPoolExecutor(max_workers=workers) as executor:
+                        pending = deque()
+                        next_submit = 0
+                        total = len(image_paths)
+                        try:
+                            while next_submit < prefetch_limit:
+                                check_cancelled(should_cancel)
+                                pending.append(
+                                    executor.submit(
+                                        _read_payload_cancellable,
+                                        image_paths[next_submit],
+                                    )
+                                )
+                                next_submit += 1
 
-                    page_contents = b"q %f 0 0 %f 0 0 cm /image Do Q\n" % (
-                        page_width,
-                        page_height,
-                    )
-                    pdf.write_obj(contents_ref, stream=page_contents)
+                            for page_ref, contents_ref, path in zip(
+                                page_refs, contents_refs, image_paths
+                            ):
+                                check_cancelled(should_cancel)
+                                log(f"处理图片: {os.path.basename(path)}")
+                                future = pending.popleft()
+                                jpeg_bytes, width, height = future.result()
+                                del future
+                                check_cancelled(should_cancel)
+                                if next_submit < total:
+                                    pending.append(
+                                        executor.submit(
+                                            _read_payload_cancellable,
+                                            image_paths[next_submit],
+                                        )
+                                    )
+                                    next_submit += 1
+                                self._write_pdf_page(
+                                    pdf,
+                                    page_ref,
+                                    contents_ref,
+                                    jpeg_bytes,
+                                    width,
+                                    height,
+                                    resolution,
+                                )
+                                jpeg_bytes = None
+                        except BaseException:
+                            for pending_future in pending:
+                                pending_future.cancel()
+                            pending.clear()
+                            raise
 
+                check_cancelled(should_cancel)
                 if log_before_finalize:
                     log("正在生成 PDF 文件...")
                 pdf.write_xref_and_trailer()
@@ -347,7 +466,16 @@ class ImageToPdfConverter:
             finally:
                 pdf.close()
 
-    def _convert_merge(self, image_paths, output_file, on_log, on_finished):
+    def _convert_merge(
+        self,
+        image_paths,
+        output_file,
+        on_log,
+        on_finished,
+        *,
+        max_workers=None,
+        should_cancel=None,
+    ):
         def log(msg):
             if on_log:
                 on_log(msg)
@@ -356,6 +484,8 @@ class ImageToPdfConverter:
             if on_finished:
                 on_finished(ok, msg)
 
+        image_paths = list(image_paths)
+        check_cancelled(should_cancel)
         log(f"正在准备合并 {len(image_paths)} 张图片...")
 
         self._write_pdf_from_images(
@@ -364,12 +494,23 @@ class ImageToPdfConverter:
             on_log=on_log,
             log_before_finalize=True,
             resolution=100.0,
+            max_workers=max_workers,
+            should_cancel=should_cancel,
         )
 
         log(f"成功生成: {os.path.basename(output_file)}")
         finished(True, output_file)
 
-    def _convert_single(self, image_paths, output_dir, on_log, on_finished):
+    def _convert_single(
+        self,
+        image_paths,
+        output_dir,
+        on_log,
+        on_finished,
+        *,
+        max_workers=None,
+        should_cancel=None,
+    ):
         def log(msg):
             if on_log:
                 on_log(msg)
@@ -378,36 +519,100 @@ class ImageToPdfConverter:
             if on_finished:
                 on_finished(ok, msg)
 
-        try:
-            if not os.path.exists(output_dir):
-                os.makedirs(output_dir)
+        image_paths = list(image_paths)
+        check_cancelled(should_cancel)
 
-            success_count = 0
+        if not os.path.exists(output_dir):
+            os.makedirs(output_dir, exist_ok=True)
+
+        grouped_tasks: dict[str, list[tuple[int, object, str]]] = {}
+        for idx, path in enumerate(image_paths):
+            base_name = os.path.splitext(os.path.basename(path))[0]
+            output_file = os.path.join(output_dir, f"{base_name}.pdf")
+            group_key = os.path.normcase(os.path.abspath(output_file))
+            grouped_tasks.setdefault(group_key, []).append((idx, path, output_file))
+
+        workers = self._resolve_worker_count(len(image_paths), max_workers)
+        effective_workers = min(workers, len(grouped_tasks))
+
+        success_count = 0
+        if len(image_paths) <= 1 or effective_workers <= 1:
             for path in image_paths:
+                check_cancelled(should_cancel)
+                base_name = os.path.splitext(os.path.basename(path))[0]
+                output_file = os.path.join(output_dir, f"{base_name}.pdf")
                 try:
-                    base_name = os.path.splitext(os.path.basename(path))[0]
-                    output_file = os.path.join(output_dir, f"{base_name}.pdf")
                     self._write_pdf_from_images(
                         [path],
                         output_file,
                         on_log=on_log,
                         log_before_finalize=False,
                         resolution=100.0,
+                        max_workers=1,
+                        should_cancel=should_cancel,
                     )
                     success_count += 1
-
+                except CancelledError:
+                    raise
                 except Exception as e:
                     log(f"转换 {os.path.basename(path)} 失败: {str(e)}")
+        else:
+            def _run_group(group_items):
+                group_results = []
+                for idx, path, output_file in group_items:
+                    check_cancelled(should_cancel)
+                    item_logs = []
+                    try:
+                        self._write_pdf_from_images(
+                            [path],
+                            output_file,
+                            on_log=item_logs.append,
+                            log_before_finalize=False,
+                            resolution=100.0,
+                            max_workers=1,
+                            should_cancel=should_cancel,
+                        )
+                        group_results.append((idx, item_logs, True))
+                    except CancelledError:
+                        raise
+                    except Exception as e:
+                        item_logs.append(f"转换 {os.path.basename(path)} 失败: {str(e)}")
+                        group_results.append((idx, item_logs, False))
+                return group_results
 
-            fail_count = len(image_paths) - success_count
-            if success_count == 0:
-                finished(False, f"所有文件转换失败（共 {len(image_paths)} 个）")
-            elif fail_count > 0:
-                log(f"完成转换: 成功 {success_count}/{len(image_paths)}")
-                finished(False, f"成功 {success_count} 个，失败 {fail_count} 个")
-            else:
-                log(f"完成转换: 成功 {success_count}/{len(image_paths)}")
-                finished(True, f"成功转换 {success_count} 个文件")
+            with ThreadPoolExecutor(max_workers=effective_workers) as executor:
+                futures = []
+                try:
+                    for group_items in grouped_tasks.values():
+                        check_cancelled(should_cancel)
+                        futures.append(executor.submit(_run_group, group_items))
 
-        except Exception as e:
-            raise e
+                    results_by_index = {}
+                    next_log_index = 0
+                    for future in as_completed(futures):
+                        check_cancelled(should_cancel)
+                        group_results = future.result()
+                        for idx, item_logs, ok in group_results:
+                            results_by_index[idx] = (item_logs, ok)
+                        while next_log_index in results_by_index:
+                            item_logs, ok = results_by_index.pop(next_log_index)
+                            for msg in item_logs:
+                                log(msg)
+                            if ok:
+                                success_count += 1
+                            next_log_index += 1
+                except BaseException:
+                    for future in futures:
+                        future.cancel()
+                    raise
+
+        check_cancelled(should_cancel)
+        fail_count = len(image_paths) - success_count
+        if success_count == 0:
+            finished(False, f"所有文件转换失败（共 {len(image_paths)} 个）")
+        elif fail_count > 0:
+            log(f"完成转换: 成功 {success_count}/{len(image_paths)}")
+            finished(False, f"成功 {success_count} 个，失败 {fail_count} 个")
+        else:
+            log(f"完成转换: 成功 {success_count}/{len(image_paths)}")
+            finished(True, f"成功转换 {success_count} 个文件")
