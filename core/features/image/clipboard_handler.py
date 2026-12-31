@@ -27,28 +27,44 @@ class ClipboardImageHandler:
             return self._qimage_to_pil(qimage)
         return None
     
-    def set_image(self, image_path: str) -> bool:
-        """将图片文件复制到剪贴板"""
-        if not os.path.exists(image_path):
-            return False
-            
+    def load_image_file(self, image_path: str) -> Optional[QImage]:
+        """从磁盘解码图片文件为 QImage（线程安全，可在工作线程调用）"""
+        if not image_path or not os.path.exists(image_path):
+            return None
+
         try:
-            # 同时设置图片数据和文件路径，以支持不同的粘贴场景
             image = QImage(image_path)
             if image.isNull():
-                return False
-                
+                return None
+            return image
+        except Exception:
+            return None
+
+    def set_qimage(self, image: Optional[QImage], image_path: Optional[str] = None) -> bool:
+        """将 QImage（及可选文件路径）写入剪贴板（必须在 GUI 主线程调用）"""
+        if image is None or not isinstance(image, QImage) or image.isNull():
+            return False
+
+        try:
             mime_data = QMimeData()
             mime_data.setImageData(image)
-            
+
             # 设置文件路径 (支持在资源管理器中粘贴)
-            url = QUrl.fromLocalFile(os.path.abspath(image_path))
-            mime_data.setUrls([url])
-            
+            if image_path:
+                url = QUrl.fromLocalFile(os.path.abspath(image_path))
+                mime_data.setUrls([url])
+
             QApplication.clipboard().setMimeData(mime_data)
             return True
         except Exception:
             return False
+
+    def set_image(self, image_path: str) -> bool:
+        """将图片文件复制到剪贴板"""
+        image = self.load_image_file(image_path)
+        if image is None:
+            return False
+        return self.set_qimage(image, image_path=image_path)
 
     def save_image(
         self,
