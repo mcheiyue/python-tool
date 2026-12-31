@@ -17,10 +17,10 @@ from core.features.text.html_sanitizer import (
 )
 from core.utils.pandoc_batch import (
     PandocCancelToken,
-    PandocCancelledError,
-    allocate_output_paths,
+    exec_pandoc_command,
+    is_pandoc_tool_available,
+    run_converter_pandoc_batch,
     run_pandoc_batch,
-    run_pandoc_process,
 )
 from core.utils.subprocess_paths import normalize_subprocess_path
 
@@ -32,7 +32,7 @@ class MarkdownConverter:
     """
 
     def __init__(self):
-        self._is_running = True
+        self._is_running = False
         self._cancel_token: Optional[PandocCancelToken] = None
         self.pandoc_tool = ExternalToolManager().get_tool("pandoc")
 
@@ -43,7 +43,7 @@ class MarkdownConverter:
             token.cancel()
 
     def is_pandoc_available(self) -> bool:
-        return self.pandoc_tool.check_installed()
+        return is_pandoc_tool_available(self.pandoc_tool)
 
     def _exec_pandoc(
         self,
@@ -53,33 +53,14 @@ class MarkdownConverter:
         pandoc_path: Optional[str] = None,
         cancel_token: Optional[PandocCancelToken] = None,
     ) -> bool:
-        resolved_path = pandoc_path
-        if resolved_path is None:
-            if self.pandoc_tool is None:
-                return False
-            resolved_path = self.pandoc_tool.get_path()
-        if not resolved_path:
-            return False
-
-        result = run_pandoc_process(
-            [resolved_path, *args],
+        return exec_pandoc_command(
+            self.pandoc_tool,
+            args,
+            on_log=on_log,
+            pandoc_path=pandoc_path,
             cancel_token=cancel_token,
-            hide_window=True,
             legacy_check_mode=True,
         )
-        if result.cancelled:
-            if cancel_token is not None:
-                raise PandocCancelledError()
-            return False
-        if result.error is not None:
-            if on_log:
-                on_log(f"Pandoc Execution Error: {result.error}")
-            return False
-        if result.returncode != 0:
-            if on_log:
-                on_log(f"Pandoc Error: {result.stderr}")
-            return False
-        return True
 
     def _run_batch(
         self,
@@ -165,38 +146,22 @@ class MarkdownConverter:
         if on_log:
             on_log(f"开始 {task_label} 转换任务，共 {len(files)} 个文件")
 
-        out_paths = allocate_output_paths(files, output_dir, output_ext)
-        tasks = list(zip(files, out_paths))
-
-        def worker(task, item_log_cb, token: PandocCancelToken):
-            file_path, out_path = task
-            file_name = os.path.basename(file_path)
-
-            last_msg = None
-
-            def item_log(msg: str):
-                nonlocal last_msg
-                last_msg = msg
-                item_log_cb(msg)
-
-            ok = convert_single(file_path, out_path, item_log, pandoc_path, token)
-            if token.is_cancelled():
-                raise PandocCancelledError()
-            if not ok:
-                raise RuntimeError(last_msg or f"转换失败: {file_name}")
-            item_log_cb(f"✅ 成功: {file_name} -> {os.path.basename(out_path)}")
-
         try:
-            run_pandoc_batch(
-                tasks,
-                worker,
-                max_workers=max_workers,
+            run_converter_pandoc_batch(
+                files,
+                output_dir,
+                output_ext,
+                lambda file_path, out_path, item_log, resolved_pandoc_path, _media_dir, token: convert_single(
+                    file_path, out_path, item_log, resolved_pandoc_path, token
+                ),
+                pandoc_path=pandoc_path,
                 cancel_token=cancel_token,
                 should_stop=lambda: not self._is_running,
                 on_log=on_log,
                 on_progress=on_progress,
                 on_finished=on_finished,
-                item_label=lambda task: os.path.basename(task[0]),
+                max_workers=max_workers,
+                batch_runner=run_pandoc_batch,
             )
         finally:
             self._is_running = False

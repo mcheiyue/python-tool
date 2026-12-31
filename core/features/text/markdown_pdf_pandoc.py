@@ -3,7 +3,6 @@ Pandoc Markdown 转 PDF 模块
 支持数学公式、代码高亮、中文字体
 """
 import os
-import subprocess
 import platform
 from typing import List, Optional
 
@@ -11,10 +10,9 @@ from core.external_tools.manager import ExternalToolManager
 from core.utils.logger import AppLogger, timed_operation
 from core.utils.pandoc_batch import (
     PandocCancelToken,
-    PandocCancelledError,
-    allocate_output_paths,
-    run_pandoc_batch,
-    run_pandoc_process,
+    exec_pandoc_command,
+    is_pandoc_tool_available,
+    run_converter_pandoc_batch,
 )
 from core.utils.subprocess_paths import (
     normalize_optional_subprocess_path,
@@ -33,7 +31,7 @@ class PandocMarkdownToPdf:
     
     def is_available(self) -> bool:
         """检查 Pandoc 是否可用"""
-        return self.pandoc_tool.check_installed() and not self.pandoc_tool.is_disabled
+        return is_pandoc_tool_available(self.pandoc_tool)
     
     def stop(self):
         """停止当前任务"""
@@ -102,22 +100,12 @@ class PandocMarkdownToPdf:
         log(f"PDF 引擎: {pdf_engine}")
         self.logger.info(f"Pandoc MD→PDF: {total} files, engine={pdf_engine}")
 
-        out_paths = allocate_output_paths(files, output_dir, ".pdf")
-        tasks = list(zip(files, out_paths))
-
-        def worker(task, item_log_cb, token: PandocCancelToken):
-            file_path, out_path = task
-            file_name = os.path.basename(file_path)
-
-            last_msg = None
-
-            def item_log(msg: str):
-                nonlocal last_msg
-                last_msg = msg
-                item_log_cb(msg)
-
-            try:
-                success = self._convert_single(
+        try:
+            success_count, fail_count = run_converter_pandoc_batch(
+                files,
+                output_dir,
+                ".pdf",
+                lambda file_path, out_path, item_log, resolved_pandoc_path, _media_dir, token: self._convert_single(
                     file_path,
                     out_path,
                     enable_math,
@@ -125,36 +113,20 @@ class PandocMarkdownToPdf:
                     pdf_engine,
                     template,
                     item_log,
-                    pandoc_path=pandoc_path,
+                    pandoc_path=resolved_pandoc_path,
                     skip_engine_check=True,
                     cancel_token=token,
-                )
-            except PandocCancelledError:
-                raise
-            except Exception as e:
-                self.logger.error(f"Failed to convert {file_name}: {e}")
-                raise
-
-            if token.is_cancelled():
-                raise PandocCancelledError()
-
-            if not success:
-                raise RuntimeError(last_msg or f"转换失败: {file_name}")
-
-            item_log_cb(f"✅ 成功: {file_name} → {os.path.basename(out_path)}")
-            self.logger.info(f"Converted: {file_name}")
-
-        try:
-            success_count, fail_count = run_pandoc_batch(
-                tasks,
-                worker,
-                max_workers=max_workers,
+                ),
+                pandoc_path=pandoc_path,
                 cancel_token=cancel_token,
                 should_stop=lambda: not self._is_running,
                 on_log=on_log,
                 on_progress=on_progress,
                 on_finished=on_finished,
-                item_label=lambda task: os.path.basename(task[0]),
+                max_workers=max_workers,
+                success_arrow="→",
+                on_item_success=lambda name, _out: self.logger.info(f"Converted: {name}"),
+                on_item_error=lambda name, exc: self.logger.error(f"Failed to convert {name}: {exc}"),
             )
         finally:
             self._is_running = False
@@ -178,7 +150,9 @@ class PandocMarkdownToPdf:
     ) -> bool:
         """转换单个文件"""
         resolved_pandoc_path = (
-            pandoc_path if pandoc_path is not None else self.pandoc_tool.get_path()
+            pandoc_path
+            if pandoc_path is not None
+            else (self.pandoc_tool.get_path() if self.pandoc_tool is not None else None)
         )
         if not resolved_pandoc_path:
             log("错误: 无法获取 Pandoc 路径")
@@ -193,9 +167,8 @@ class PandocMarkdownToPdf:
         safe_output_path = normalize_subprocess_path(output_path)
         safe_template = normalize_optional_subprocess_path(template)
 
-        # 构建命令（所有选项前置，'--' 后仅放位置输入路径）
-        cmd = [
-            resolved_pandoc_path,
+        # 构建命令参数（所有选项前置，'--' 后仅放位置输入路径）
+        args = [
             "-o", safe_output_path,
             f"--pdf-engine={pdf_engine}",
             "--standalone",  # 生成完整文档
@@ -203,76 +176,59 @@ class PandocMarkdownToPdf:
         
         # 数学公式支持
         if enable_math:
-            cmd.extend(["--mathjax"])
+            args.extend(["--mathjax"])
         
         # 代码高亮
         if enable_highlight:
             # 使用 --highlight-style=tango
             # 注意: 如果 Pandoc 版本较旧或较新，可能会有警告，但通常这是标准做法
-            cmd.extend(["--highlight-style=tango"])
+            args.extend(["--highlight-style=tango"])
         
         # 中文支持 (XeLaTeX)
         if pdf_engine in ['xelatex', 'lualatex']:
             # 设置中文字体
             if platform.system() == 'Windows':
-                cmd.extend([
+                args.extend([
                     "-V", "mainfont=Microsoft YaHei",
                     "-V", "monofont=Consolas",
                 ])
             elif platform.system() == 'Darwin':  # macOS
-                cmd.extend([
+                args.extend([
                     "-V", "mainfont=PingFang SC",
                     "-V", "monofont=Menlo",
                 ])
             else:  # Linux
-                cmd.extend([
+                args.extend([
                     "-V", "mainfont=Noto Sans CJK SC",
                     "-V", "monofont=DejaVu Sans Mono",
                 ])
             
             # 页边距
-            cmd.extend(["-V", "geometry:margin=1in"])
+            args.extend(["-V", "geometry:margin=1in"])
         
         # 自定义模板
         if safe_template and os.path.exists(safe_template):
-            cmd.extend(["--template", safe_template])
+            args.extend(["--template", safe_template])
         
         # 元数据与位置输入文件
-        cmd.extend([
+        args.extend([
             "--metadata", f"title={os.path.splitext(os.path.basename(safe_input_path))[0]}",
             "--",
             safe_input_path,
         ])
         
-        result = run_pandoc_process(
-            cmd,
-            timeout=120,  # 2 分钟超时
+        return exec_pandoc_command(
+            self.pandoc_tool,
+            args,
+            on_log=log,
+            pandoc_path=resolved_pandoc_path,
             cancel_token=cancel_token,
-            hide_window=True,
+            timeout=120,  # 2 分钟超时
+            timeout_message="错误: 转换超时（超过 2 分钟）",
+            execution_error_prefix="执行异常: ",
+            process_error_prefix="Pandoc 错误: ",
+            error_logger=self.logger.error,
         )
-
-        if result.cancelled:
-            if cancel_token is not None:
-                raise PandocCancelledError()
-            return False
-
-        if result.timed_out:
-            log("错误: 转换超时（超过 2 分钟）")
-            self.logger.error("Pandoc conversion timeout")
-            return False
-
-        if result.error is not None:
-            log(f"执行异常: {result.error}")
-            self.logger.error(f"Pandoc execution error: {result.error}")
-            return False
-
-        if result.returncode != 0:
-            error_msg = result.stderr
-            log(f"Pandoc 错误: {error_msg}")
-            self.logger.error(f"Pandoc error: {error_msg}")
-            return False
-
-        return True
 
     def _check_pdf_engine(self, engine_name: str) -> bool:
         """检查 PDF 引擎是否在 PATH 中可用"""
