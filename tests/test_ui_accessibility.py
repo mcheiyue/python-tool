@@ -1258,3 +1258,140 @@ def test_watermark_remove_preview_accessible_metadata_and_stale_request_guard(qa
         QApplication.processEvents()
 
 
+# ---------------------------------------------------------------------------
+# 7. WCAG 2.2 SC 2.1.2 无键盘陷阱回归测试（Markdown 编辑器与批量重命名表格）
+# ---------------------------------------------------------------------------
+
+
+def test_markdown_editor_tab_and_shift_tab_exit_focus_without_inserting_tab(qtbot):
+    """MarkdownInterface.editor 应启用 tabChangesFocus，Tab/Shift+Tab 在 init_webview 前后均可移出焦点且不插入制表符。"""
+    from PyQt6.QtCore import QEvent
+    from ui.interfaces.text.markdown_interface import MarkdownInterface
+
+    stub_plugin_mgr = SimpleNamespace(get_preferred_plugin=lambda *a, **k: None)
+    stub_container = SimpleNamespace(
+        plugin_manager=stub_plugin_mgr,
+        config=None,
+        external_tool_manager=None,
+    )
+
+    md_page = MarkdownInterface(container=stub_container)
+    qtbot.addWidget(md_page)
+    md_page.show()
+    QApplication.processEvents()
+
+    assert md_page.editor.tabChangesFocus() is True
+
+    initial_text = md_page.editor.toPlainText()
+    assert "\t" not in initial_text
+
+    def _tab_until(target, max_steps=6):
+        """从当前焦点连续按 Tab，确认可在有限步数内到达目标控件（兼容 QFluentWidgets 内部滚动条子控件）。"""
+        for _ in range(max_steps):
+            current = QApplication.focusWidget()
+            assert current is not None
+            qtbot.keyClick(current, Qt.Key.Key_Tab)
+            QApplication.processEvents()
+            if QApplication.focusWidget() is target:
+                return True
+        return False
+
+    # 1. init_webview() 之前：Tab 立即移出 editor 并可到达 load_btn，Shift+Tab 回退到工具栏，均不插入 \t
+    md_page.editor.setFocus()
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is md_page.editor
+
+    qtbot.keyClick(md_page.editor, Qt.Key.Key_Tab)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is not md_page.editor
+    assert md_page.editor.toPlainText() == initial_text
+    assert "\t" not in md_page.editor.toPlainText()
+    if QApplication.focusWidget() is not md_page.load_btn:
+        assert _tab_until(md_page.load_btn)
+
+    md_page.editor.setFocus()
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is md_page.editor
+
+    qtbot.keyClick(md_page.editor, Qt.Key.Key_Tab, Qt.KeyboardModifier.ShiftModifier)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is md_page.export_btn
+    assert md_page.editor.toPlainText() == initial_text
+    assert "\t" not in md_page.editor.toPlainText()
+
+    # 2. init_webview() 之后：Tab 立即移出 editor 并可到达 webview，Shift+Tab 回退到工具栏，均不插入 \t
+    md_page.init_webview()
+    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    QApplication.processEvents()
+    assert md_page.webview is not None
+
+    md_page.editor.setFocus()
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is md_page.editor
+
+    qtbot.keyClick(md_page.editor, Qt.Key.Key_Tab)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is not md_page.editor
+    assert md_page.editor.toPlainText() == initial_text
+    assert "\t" not in md_page.editor.toPlainText()
+    if QApplication.focusWidget() is not md_page.webview:
+        assert _tab_until(md_page.webview)
+
+    md_page.editor.setFocus()
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is md_page.editor
+
+    qtbot.keyClick(md_page.editor, Qt.Key.Key_Tab, Qt.KeyboardModifier.ShiftModifier)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is md_page.export_btn
+    assert md_page.editor.toPlainText() == initial_text
+    assert "\t" not in md_page.editor.toPlainText()
+
+
+def test_batch_rename_table_tab_exits_to_execute_btn_and_arrows_navigate_rows(qtbot, monkeypatch, tmp_path):
+    """BatchRenameInterface.table 应关闭 tabKeyNavigation，单次 Tab 退出到 execute_btn 且 Down 仍可切换行。"""
+    import ui.interfaces.utils.batch_rename_interface as mod
+
+    monkeypatch.setattr(mod, "notify_success", lambda *a, **kw: None)
+    monkeypatch.setattr(mod, "notify_warning", lambda *a, **kw: None)
+    monkeypatch.setattr(mod, "notify_error", lambda *a, **kw: None)
+    monkeypatch.setattr(mod, "notify_info", lambda *a, **kw: None)
+
+    page = mod.BatchRenameInterface()
+    qtbot.addWidget(page)
+    page.show()
+    QApplication.processEvents()
+
+    assert page.table.tabKeyNavigation() is False
+
+    files = []
+    for name in ("a.txt", "b.txt", "c.txt"):
+        p = tmp_path / name
+        p.write_text("data", encoding="utf-8")
+        files.append(str(p))
+
+    page.on_files_added(files)
+    page.preview_rename()
+    qtbot.waitUntil(lambda: not page._is_previewing, timeout=5000)
+    assert page.table.rowCount() == 3
+    assert page.execute_btn.isEnabled() is True
+
+    page.table.setFocus()
+    page.table.setCurrentCell(0, 0)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is page.table
+    assert page.table.currentRow() == 0
+
+    # Down 方向键仍可在表格行间正常导航
+    qtbot.keyClick(page.table, Qt.Key.Key_Down)
+    QApplication.processEvents()
+    assert page.table.currentRow() == 1
+    assert QApplication.focusWidget() is page.table
+
+    # 单次 Tab 直接退出表格，将焦点移动到 execute_btn
+    qtbot.keyClick(page.table, Qt.Key.Key_Tab)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is page.execute_btn
+
+
+

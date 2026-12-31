@@ -128,6 +128,7 @@ class MarkdownInterface(QWidget):
 
         # 编辑器
         self.editor = TextEdit(self)
+        self.editor.setTabChangesFocus(True)
         self.editor.setPlaceholderText("在此输入 Markdown 内容...")
         self.editor.setFont(QFont("Consolas", 11))
         apply_accessible_metadata(self.editor, "Markdown 编辑器", "输入或编辑 Markdown 源文本")
