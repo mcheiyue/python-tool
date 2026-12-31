@@ -238,7 +238,10 @@ def test_render_all_ghostscript_failure_cleans_staging_and_falls_back_to_pymupdf
     )
 
     assert len(spawns) == 1
-    assert len(pymupdf_open_calls) == 1, "失败后应延迟打开一次 pymupdf.open 进行回退"
+    expected_opens = renderer_mod._resolve_worker_count(3, None)
+    assert len(pymupdf_open_calls) == expected_opens, (
+        f"失败后应按页面并发度延迟打开 {expected_opens} 次 pymupdf.open 进行回退，实得 {len(pymupdf_open_calls)}"
+    )
     assert events == [(1, 0)]
 
     out_dir = out / "fallback_pages"
@@ -1018,5 +1021,389 @@ def test_render_all_pymupdf_parallel_same_basename_pdfs_preserve_distinct_conten
         assert img.size == (300, 200)
     with Image.open(solo_dir / "page_0001.png") as img:
         assert img.size == (150, 150)
+
+
+def test_render_all_pymupdf_parallel_single_file_pages_and_handle_isolation(tmp_path, monkeypatch):
+    """单文件多页 PyMuPDF 渲染应并行执行（peak_workers >= 2），且每个工作线程使用独立句柄并全部关闭。"""
+    if not PDFPageRenderer.is_available():
+        pytest.skip("PyMuPDF 缺失")
+
+    src = _make_pdf(tmp_path / "parallel_pages.pdf", 12)
+    out = tmp_path / "out"
+
+    orig_open = renderer_mod.pymupdf.open
+    lock = threading.Lock()
+    active_workers = 0
+    peak_workers = 0
+    opened_handles = []
+
+    class TrackedPage:
+        def __init__(self, real_page, owner_doc):
+            self._real_page = real_page
+            self._owner_doc = owner_doc
+
+        def get_pixmap(self, *args, **kwargs):
+            nonlocal active_workers, peak_workers
+            tid = threading.get_ident()
+            with lock:
+                self._owner_doc.used_threads.add(tid)
+                active_workers += 1
+                peak_workers = max(peak_workers, active_workers)
+            try:
+                time.sleep(0.03)
+                return self._real_page.get_pixmap(*args, **kwargs)
+            finally:
+                with lock:
+                    active_workers -= 1
+
+    class TrackedDoc:
+        def __init__(self, real_doc):
+            self._real_doc = real_doc
+            self.opened_thread = threading.get_ident()
+            self.used_threads = set()
+            self.closed = False
+
+        def __len__(self):
+            return len(self._real_doc)
+
+        def __getitem__(self, idx):
+            return TrackedPage(self._real_doc[idx], self)
+
+        def close(self):
+            if not self.closed:
+                self.closed = True
+                self._real_doc.close()
+
+    def spy_open(*args, **kwargs):
+        handle = TrackedDoc(orig_open(*args, **kwargs))
+        with lock:
+            opened_handles.append(handle)
+        return handle
+
+    monkeypatch.setattr(renderer_mod.pymupdf, "open", spy_open)
+
+    events = []
+    PDFPageRenderer().render_all(
+        [src],
+        str(out),
+        dpi=72,
+        output_format="png",
+        use_ghostscript=False,
+        max_workers=4,
+        on_finished=lambda ok, fail: events.append((ok, fail)),
+    )
+
+    assert events == [(1, 0)]
+    assert peak_workers >= 2, f"预期单文件多页并行渲染，实际峰值并发为 {peak_workers}"
+    # 1 次初始打开用于获取总页数 + 4 个分片工作线程各自独立打开 1 次
+    assert len(opened_handles) == 5, f"预期打开 5 个文档句柄（1 初始 + 4 分片），实得 {len(opened_handles)}"
+    assert all(h.closed for h in opened_handles), "所有打开的 PyMuPDF 文档句柄都必须关闭"
+
+    worker_handles = [h for h in opened_handles if h.used_threads]
+    assert len(worker_handles) == 4
+    for h in worker_handles:
+        assert h.used_threads == {h.opened_thread}, "每个 PyMuPDF 文档句柄只能由打开它的同一工作线程访问"
+
+    out_dir = out / "parallel_pages_pages"
+    names = sorted(p.name for p in out_dir.iterdir())
+    assert names == [f"page_{i:04d}.png" for i in range(1, 13)]
+
+
+@pytest.mark.parametrize(
+    ("output_format", "expected_pil_format"),
+    [
+        ("png", "PNG"),
+        ("jpg", "JPEG"),
+        ("webp", "WEBP"),
+    ],
+)
+def test_render_all_pymupdf_parallel_page_range_naming_across_formats(
+    tmp_path, output_format, expected_pil_format
+):
+    """带 page_range 偏移时，并行 PyMuPDF 渲染在 PNG/JPG/WebP 下应产出精确的 1-based page_NNNN 命名。"""
+    if not PDFPageRenderer.is_available():
+        pytest.skip("PyMuPDF 缺失")
+
+    src = _make_pdf(tmp_path / f"range_{output_format}.pdf", 8)
+    out = tmp_path / f"out_{output_format}"
+
+    events = []
+    PDFPageRenderer().render_all(
+        [src],
+        str(out),
+        dpi=72,
+        output_format=output_format,
+        page_range=(2, 7),
+        use_ghostscript=False,
+        max_workers=4,
+        on_finished=lambda ok, fail: events.append((ok, fail)),
+    )
+
+    assert events == [(1, 0)]
+    out_dir = out / f"range_{output_format}_pages"
+    expected_names = [f"page_{i:04d}.{output_format}" for i in range(3, 8)]
+    assert sorted(p.name for p in out_dir.iterdir()) == expected_names
+    for name in expected_names:
+        with Image.open(out_dir / name) as img:
+            assert img.format == expected_pil_format
+
+
+def test_render_all_pymupdf_parallel_cooperative_stop_cancels_queued_chunks_and_closes_handles(
+    tmp_path, monkeypatch
+):
+    """并行 PyMuPDF 渲染中调用 stop() 应及时停止活跃分片、取消排队分片、关闭所有句柄并准确计数。"""
+    if not PDFPageRenderer.is_available():
+        pytest.skip("PyMuPDF 缺失")
+
+    src = _make_pdf(tmp_path / "cancel_parallel.pdf", 12)
+    out = tmp_path / "out"
+    renderer = PDFPageRenderer()
+
+    # 切分为 6 个分片并限制 max_workers=2，确保调用 stop() 时存在未启动的排队分片
+    monkeypatch.setattr(
+        renderer_mod,
+        "_split_page_range",
+        lambda start, end, _max_chunks: [(i, i + 2) for i in range(start, end, 2)],
+    )
+
+    orig_open = renderer_mod.pymupdf.open
+    lock = threading.Lock()
+    opened_handles = []
+    rendered_pages = []
+    two_workers_active = threading.Event()
+    active_count = 0
+
+    class SlowPage:
+        def __init__(self, real_page, page_idx):
+            self._real_page = real_page
+            self._page_idx = page_idx
+
+        def get_pixmap(self, *args, **kwargs):
+            nonlocal active_count
+            with lock:
+                active_count += 1
+                if active_count >= 2:
+                    two_workers_active.set()
+            try:
+                time.sleep(0.08)
+                with lock:
+                    rendered_pages.append(self._page_idx)
+                return self._real_page.get_pixmap(*args, **kwargs)
+            finally:
+                with lock:
+                    active_count -= 1
+
+    class TrackedDoc:
+        def __init__(self, real_doc):
+            self._real_doc = real_doc
+            self.closed = False
+
+        def __len__(self):
+            return len(self._real_doc)
+
+        def __getitem__(self, idx):
+            return SlowPage(self._real_doc[idx], idx)
+
+        def close(self):
+            if not self.closed:
+                self.closed = True
+                self._real_doc.close()
+
+    def spy_open(*args, **kwargs):
+        handle = TrackedDoc(orig_open(*args, **kwargs))
+        with lock:
+            opened_handles.append(handle)
+        return handle
+
+    monkeypatch.setattr(renderer_mod.pymupdf, "open", spy_open)
+
+    logs, events = [], []
+    worker = threading.Thread(
+        target=renderer.render_all,
+        args=([src], str(out)),
+        kwargs={
+            "dpi": 72,
+            "output_format": "png",
+            "use_ghostscript": False,
+            "max_workers": 2,
+            "on_log": logs.append,
+            "on_finished": lambda ok, fail: events.append((ok, fail)),
+        },
+    )
+    worker.start()
+
+    assert two_workers_active.wait(timeout=5.0), "等待 2 个并行分片启动超时"
+    renderer.stop()
+    worker.join(timeout=5.0)
+
+    assert not worker.is_alive(), "调用 stop() 后渲染线程应及时退出"
+    assert all(h.closed for h in opened_handles), "取消后所有已打开的 PyMuPDF 文档句柄必须关闭"
+    # 1 次初始 open + 仅 2 个已启动分片（其余 4 个排队分片被取消，未打开文档）
+    assert len(opened_handles) <= 3, f"排队分片应被取消而非继续打开文档，实际打开 {len(opened_handles)} 次"
+    assert 0 < len(rendered_pages) < 12, f"应提前停止而非渲染全部 12 页，实得 {len(rendered_pages)} 页"
+    assert events == [(1, 0)]
+    assert logs.count("任务已停止") == 1
+
+
+@pytest.mark.parametrize(
+    ("total_pages", "page_range", "max_workers", "expected_files"),
+    [
+        (4, None, 1, ["page_0001.png", "page_0002.png", "page_0003.png", "page_0004.png"]),
+        (1, None, 4, ["page_0001.png"]),
+        (4, (2, 3), 4, ["page_0003.png"]),
+    ],
+)
+def test_render_all_pymupdf_serial_path_for_single_worker_or_single_page(
+    tmp_path, monkeypatch, total_pages, page_range, max_workers, expected_files
+):
+    """max_workers=1、单页 PDF 或单页 page_range 应走串行路径：不重复打开 PDF、不创建嵌套线程池。"""
+    if not PDFPageRenderer.is_available():
+        pytest.skip("PyMuPDF 缺失")
+
+    src = _make_pdf(tmp_path / "serial_case.pdf", total_pages)
+    out = tmp_path / "out"
+
+    orig_open = renderer_mod.pymupdf.open
+    open_calls = []
+
+    def spy_open(*args, **kwargs):
+        open_calls.append(args)
+        return orig_open(*args, **kwargs)
+
+    orig_executor = renderer_mod.ThreadPoolExecutor
+    executor_creations = []
+
+    def spy_executor(*args, **kwargs):
+        executor_creations.append(kwargs.get("max_workers", args[0] if args else None))
+        return orig_executor(*args, **kwargs)
+
+    monkeypatch.setattr(renderer_mod.pymupdf, "open", spy_open)
+    monkeypatch.setattr(renderer_mod, "ThreadPoolExecutor", spy_executor)
+
+    events = []
+    PDFPageRenderer().render_all(
+        [src],
+        str(out),
+        dpi=72,
+        output_format="png",
+        page_range=page_range,
+        use_ghostscript=False,
+        max_workers=max_workers,
+        on_finished=lambda ok, fail: events.append((ok, fail)),
+    )
+
+    assert events == [(1, 0)]
+    assert len(open_calls) == 1, f"串行路径不应重复打开 PDF，实际调用 pymupdf.open {len(open_calls)} 次"
+    assert len(executor_creations) == 1, (
+        f"串行路径不应创建嵌套页面线程池，实际创建 ThreadPoolExecutor {len(executor_creations)} 次"
+    )
+    out_dir = out / "serial_case_pages"
+    assert sorted(p.name for p in out_dir.iterdir()) == expected_files
+
+
+def test_render_all_pymupdf_parallel_webp_missing_pillow_fails_fast(tmp_path, monkeypatch):
+    """并行 PyMuPDF 输出 WebP 但缺少 Pillow 时，应在启动工作线程前快速失败。"""
+    if not PDFPageRenderer.is_available():
+        pytest.skip("PyMuPDF 缺失")
+
+    src = _make_pdf(tmp_path / "no_pil_parallel.pdf", 6)
+    out = tmp_path / "out"
+
+    orig_open = renderer_mod.pymupdf.open
+    open_calls = []
+
+    def spy_open(*args, **kwargs):
+        open_calls.append(args)
+        return orig_open(*args, **kwargs)
+
+    orig_import = builtins.__import__
+
+    def block_pil_import(name, *args, **kwargs):
+        if name == "PIL" or name.startswith("PIL."):
+            raise ImportError("simulated missing Pillow")
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(renderer_mod.pymupdf, "open", spy_open)
+    monkeypatch.setattr(builtins, "__import__", block_pil_import)
+
+    logs, events = [], []
+    PDFPageRenderer().render_all(
+        [src],
+        str(out),
+        dpi=72,
+        output_format="webp",
+        use_ghostscript=False,
+        max_workers=4,
+        on_log=logs.append,
+        on_finished=lambda ok, fail: events.append((ok, fail)),
+    )
+
+    assert events == [(0, 1)]
+    assert len(open_calls) == 1, "缺少 Pillow 时应在创建分片工作线程前快速失败"
+    assert any("simulated missing Pillow" in line for line in logs)
+
+
+def test_render_all_pymupdf_parallel_worker_exception_cancels_and_closes_handles(tmp_path, monkeypatch):
+    """并行 PyMuPDF 分片工作线程抛出异常时，应取消待执行分片、关闭句柄并交由现有错误处理逻辑。"""
+    if not PDFPageRenderer.is_available():
+        pytest.skip("PyMuPDF 缺失")
+
+    src = _make_pdf(tmp_path / "worker_error.pdf", 8)
+    out = tmp_path / "out"
+
+    orig_open = renderer_mod.pymupdf.open
+    lock = threading.Lock()
+    opened_handles = []
+
+    class FailingPage:
+        def __init__(self, real_page, page_idx):
+            self._real_page = real_page
+            self._page_idx = page_idx
+
+        def get_pixmap(self, *args, **kwargs):
+            if self._page_idx == 2:
+                raise RuntimeError("simulated pymupdf page render failure")
+            return self._real_page.get_pixmap(*args, **kwargs)
+
+    class TrackedDoc:
+        def __init__(self, real_doc):
+            self._real_doc = real_doc
+            self.closed = False
+
+        def __len__(self):
+            return len(self._real_doc)
+
+        def __getitem__(self, idx):
+            return FailingPage(self._real_doc[idx], idx)
+
+        def close(self):
+            if not self.closed:
+                self.closed = True
+                self._real_doc.close()
+
+    def spy_open(*args, **kwargs):
+        handle = TrackedDoc(orig_open(*args, **kwargs))
+        with lock:
+            opened_handles.append(handle)
+        return handle
+
+    monkeypatch.setattr(renderer_mod.pymupdf, "open", spy_open)
+
+    logs, events = [], []
+    PDFPageRenderer().render_all(
+        [src],
+        str(out),
+        dpi=72,
+        output_format="png",
+        use_ghostscript=False,
+        max_workers=4,
+        on_log=logs.append,
+        on_finished=lambda ok, fail: events.append((ok, fail)),
+    )
+
+    assert events == [(0, 1)]
+    assert all(h.closed for h in opened_handles), "分片异常后所有已打开的 PyMuPDF 文档句柄必须关闭"
+    assert any("simulated pymupdf page render failure" in line for line in logs)
+
 
 
