@@ -1,6 +1,8 @@
+from collections import deque
 import os
+import threading
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QGridLayout, QFileDialog
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from qfluentwidgets import (SubtitleLabel, BodyLabel, CardWidget, PushButton, 
                             PrimaryPushButton, TextEdit, LineEdit, 
                             FluentIcon as FIF)
@@ -11,8 +13,10 @@ from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.threads import WorkerThread
 
 class CodeExtractInterface(QWidget):
+    MAX_LOG_BLOCKS = 2000
+    LOG_FLUSH_INTERVAL_MS = 80
+
     # 桥接信号：WorkerThread 回调在工作线程触发，经此排队回主线程
-    _log_bridged = pyqtSignal(str)
     _finished_bridged = pyqtSignal(bool, str)
 
     def __init__(self, parent=None):
@@ -74,10 +78,16 @@ class CodeExtractInterface(QWidget):
         # 日志
         self.log_text = TextEdit(self)
         self.log_text.setReadOnly(True)
+        self.log_text.document().setMaximumBlockCount(self.MAX_LOG_BLOCKS)
         apply_accessible_metadata(self.log_text, "提取日志", "显示代码提取的处理日志")
         self.vbox.addWidget(self.log_text)
 
-        self._log_bridged.connect(self.log_text.append)
+        self._log_lock = threading.Lock()
+        self._pending_logs = deque(maxlen=self.MAX_LOG_BLOCKS)
+        self._log_timer = QTimer(self)
+        self._log_timer.setInterval(self.LOG_FLUSH_INTERVAL_MS)
+        self._log_timer.timeout.connect(self._flush_logs)
+
         self._finished_bridged.connect(self.on_finished)
 
         # 按钮
@@ -100,6 +110,18 @@ class CodeExtractInterface(QWidget):
         if path:
             self.out_edit.setText(path)
 
+    def _enqueue_log(self, msg):
+        with self._log_lock:
+            self._pending_logs.append(str(msg))
+
+    def _flush_logs(self):
+        with self._log_lock:
+            if not self._pending_logs:
+                return
+            batch = list(self._pending_logs)
+            self._pending_logs.clear()
+        self.log_text.append("\n".join(batch))
+
     def start_extract(self):
         root = self.dir_edit.text()
         exts_str = self.ext_edit.text()
@@ -119,15 +141,20 @@ class CodeExtractInterface(QWidget):
 
         self.start_btn.setEnabled(False)
         self.log_text.clear()
+        with self._log_lock:
+            self._pending_logs.clear()
+        self._log_timer.start()
         self.thread = WorkerThread(
             self.extractor.extract, root, exts, out,
-            on_log=self._log_bridged.emit,
+            on_log=self._enqueue_log,
             on_finished=self._finished_bridged.emit,
         )
         self.thread.error.connect(lambda msg: self.on_finished(False, msg))
         self.thread.start()
 
     def on_finished(self, success, msg):
+        self._log_timer.stop()
+        self._flush_logs()
         self.start_btn.setEnabled(True)
         if success:
             notify_success("完成", msg, parent=self)
