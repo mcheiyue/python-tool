@@ -84,6 +84,9 @@ class _ToolInstallWorker(ManagedThread):
         previous = getattr(tool, "_install_worker", None)
         if previous is not None and previous.isRunning():
             raise RuntimeError(f"{tool.display_name} 正在安装")
+        previous_uninstall = getattr(tool, "_uninstall_worker", None)
+        if previous_uninstall is not None and previous_uninstall.isRunning():
+            raise RuntimeError(f"{tool.display_name} 正在卸载")
         super().__init__(parent)
         self._tool = tool
         self.signals = _InstallSignals()
@@ -116,6 +119,42 @@ class _ToolInstallWorker(ManagedThread):
         except Exception as e:
             logger.error(f"安装 {self._tool.name} 失败: {e}")
             self.signals.finished.emit(False, None)
+
+
+class _UninstallSignals(QObject):
+    """后台卸载的结果回传：finished(是否卸载成功)。跨线程排队回主线程。"""
+    finished = pyqtSignal(bool)
+
+
+class _ToolUninstallWorker(ManagedThread):
+    """工具卸载工作线程：后台执行 manager.uninstall_tool 并回传结果。"""
+
+    def __init__(self, manager, tool, parent=None):
+        previous_install = getattr(tool, "_install_worker", None)
+        if previous_install is not None and previous_install.isRunning():
+            raise RuntimeError(f"{tool.display_name} 正在安装")
+        previous_uninstall = getattr(tool, "_uninstall_worker", None)
+        if previous_uninstall is not None and previous_uninstall.isRunning():
+            raise RuntimeError(f"{tool.display_name} 正在卸载")
+        super().__init__(parent)
+        self._manager = manager
+        self._tool = tool
+        self.signals = _UninstallSignals()
+        tool._uninstall_worker = self
+        self.finished.connect(self._release)
+
+    def _release(self):
+        if getattr(self._tool, "_uninstall_worker", None) is self:
+            self._tool._uninstall_worker = None
+
+    def run(self):
+        logger = AppLogger()
+        try:
+            success = bool(self._manager.uninstall_tool(self._tool.name))
+            self.signals.finished.emit(success)
+        except Exception as e:
+            logger.error(f"卸载 {self._tool.name} 失败: {e}")
+            self.signals.finished.emit(False)
 
 
 class ExternalTool(ABC):
@@ -379,24 +418,16 @@ class ExternalTool(ABC):
         if not self.supports_portable_uninstall:
             return False
 
-        # 1. 确保已获取最新状态
-        self.clear_cache()
-        if not self.check_installed():
-            return False
-
-        info = self.get_status_info()
-        # 2. 仅允许卸载便携版
-        if info.get("source") != "portable":
-            return False
-
-        exe_path = info.get("path")
+        # 1. 直接在 libs/<name> 下定位便携可执行文件，不触发 check_installed / 版本探测 / 重新解压
+        tool_dir = os.path.join(self.get_libs_path(), self.name)
+        exe_path = self._exe_in_dirs(tool_dir, self.executable_names, self.portable_subdirs)
         if not exe_path:
             return False
 
-        # 3. 确定卸载目录 (exe 所在目录)
+        # 2. 确定卸载目录 (exe 所在目录)
         install_dir = os.path.dirname(exe_path)
 
-        # 4. 安全检查：必须在 libs 目录下
+        # 3. 安全检查：必须在 libs 目录下
         libs_path = os.path.abspath(self.get_libs_path())
         abs_install_dir = os.path.abspath(install_dir)
 
@@ -410,9 +441,12 @@ class ExternalTool(ABC):
             return False
 
         try:
-            # 5. 删除目录
+            # 4. 删除目录并在锁保护下清理缓存与包目录状态
             shutil.rmtree(install_dir)
-            self.clear_cache()
+            with self._get_lock():
+                self._cache = None
+                self._package_dir = None
+                self._package_identity = None
             return True
         except Exception as e:
             print(f"{self.display_name or self.name} uninstall failed: {e}")

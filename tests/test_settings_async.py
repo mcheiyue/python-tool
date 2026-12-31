@@ -270,3 +270,230 @@ def test_settings_tool_card_buttons_have_disambiguating_accessible_names(qtbot, 
     assert {"enable", "uninstall", "disable", "open_libs", "download", "install", "refresh"}.issubset(seen_keys)
     assert names_by_tool["Pandoc"].isdisjoint(names_by_tool["Ghostscript"])
 
+
+def test_settings_uninstall_runs_off_main_thread_and_refreshes_ui(qtbot, monkeypatch):
+    """SettingsInterface._uninstall_tool 应在后台线程执行卸载，期间主线程保持响应且禁用卡片，完成后刷新 UI。"""
+    import qfluentwidgets
+
+    started, release = Event(), Event()
+    uninstall_calls = []
+    dialog_titles = []
+
+    class _FakeMessageBox:
+        def __init__(self, title, content, parent=None):
+            dialog_titles.append(title)
+
+        def exec(self):
+            return True
+
+    class _PortableTool:
+        def __init__(self):
+            self.name = "pandoc"
+            self.display_name = "Pandoc"
+            self.features = "Markdown 转 PDF"
+            self.download_url = "https://example.com"
+            self.is_disabled = False
+            self.installed = True
+
+        def refresh_status_async(self, cb):
+            status = {
+                "name": self.name,
+                "display_name": self.display_name,
+                "features": self.features,
+                "download_url": self.download_url,
+                "installed": self.installed and not self.is_disabled,
+                "disabled": self.is_disabled,
+                "source": "portable" if (self.installed and not self.is_disabled) else None,
+            }
+            QTimer.singleShot(0, lambda: cb(status))
+            return None
+
+        def clear_cache(self):
+            pass
+
+    tool = _PortableTool()
+
+    def _uninstall(name):
+        assert current_thread() is not main_thread()
+        uninstall_calls.append(name)
+        started.set()
+        release.wait(timeout=5)
+        tool.installed = False
+        tool.is_disabled = True
+        return True
+
+    manager = SimpleNamespace(
+        get_all=lambda: [tool],
+        get_tool=lambda n: tool if n == tool.name else None,
+        uninstall_tool=_uninstall,
+    )
+    monkeypatch.setattr(settings_module, "AppContainer", lambda: SimpleNamespace(external_tool_manager=manager))
+    monkeypatch.setattr(settings_module.SettingsInterface, "_manifest_entry", staticmethod(lambda name: None))
+    monkeypatch.setattr(qfluentwidgets, "MessageBox", _FakeMessageBox)
+
+    page = settings_module.SettingsInterface()
+    qtbot.addWidget(page)
+    qtbot.waitUntil(
+        lambda: any("便携版" in label.text() for label in page._tool_cards["pandoc"].findChildren(CaptionLabel)),
+        timeout=3000,
+    )
+
+    try:
+        page._uninstall_tool("pandoc")
+        assert started.wait(timeout=2)
+
+        # 卸载期间主线程事件循环必须保持响应
+        ticks = []
+        QTimer.singleShot(0, lambda: ticks.append(True))
+        qtbot.waitUntil(lambda: bool(ticks), timeout=1000)
+
+        # 卸载期间卡片应处于禁用状态
+        assert page._tool_cards["pandoc"].isEnabled() is False
+        assert len(page._uninstall_workers) == 1
+
+        # 重复触发应被忽略（不重复弹窗、不重复启动 worker）
+        page._uninstall_tool("pandoc")
+        assert dialog_titles == ["确认卸载"]
+        assert len(page._uninstall_workers) == 1
+    finally:
+        release.set()
+
+    qtbot.waitUntil(lambda: len(page._uninstall_workers) == 0, timeout=3000)
+    qtbot.waitUntil(
+        lambda: any("已禁用" in label.text() for label in page._tool_cards["pandoc"].findChildren(CaptionLabel)),
+        timeout=3000,
+    )
+    assert uninstall_calls == ["pandoc"]
+    assert dialog_titles == ["确认卸载"]
+
+
+def test_settings_uninstall_failure_reenables_card_and_shows_error(qtbot, monkeypatch):
+    """后台卸载返回 False 时应重新启用卡片并弹出失败提示对话框。"""
+    import qfluentwidgets
+
+    started, release = Event(), Event()
+    dialog_titles = []
+
+    class _FakeMessageBox:
+        def __init__(self, title, content, parent=None):
+            dialog_titles.append(title)
+
+        def exec(self):
+            return True
+
+    class _PortableTool:
+        def __init__(self):
+            self.name = "pandoc"
+            self.display_name = "Pandoc"
+            self.features = "Markdown 转 PDF"
+            self.download_url = "https://example.com"
+            self.is_disabled = False
+
+        def refresh_status_async(self, cb):
+            status = {
+                "name": self.name,
+                "display_name": self.display_name,
+                "features": self.features,
+                "download_url": self.download_url,
+                "installed": True,
+                "disabled": False,
+                "source": "portable",
+            }
+            QTimer.singleShot(0, lambda: cb(status))
+            return None
+
+    tool = _PortableTool()
+
+    def _uninstall_fail(name):
+        assert current_thread() is not main_thread()
+        started.set()
+        release.wait(timeout=5)
+        return False
+
+    manager = SimpleNamespace(
+        get_all=lambda: [tool],
+        get_tool=lambda n: tool if n == tool.name else None,
+        uninstall_tool=_uninstall_fail,
+    )
+    monkeypatch.setattr(settings_module, "AppContainer", lambda: SimpleNamespace(external_tool_manager=manager))
+    monkeypatch.setattr(settings_module.SettingsInterface, "_manifest_entry", staticmethod(lambda name: None))
+    monkeypatch.setattr(qfluentwidgets, "MessageBox", _FakeMessageBox)
+
+    page = settings_module.SettingsInterface()
+    qtbot.addWidget(page)
+    qtbot.waitUntil(
+        lambda: any("便携版" in label.text() for label in page._tool_cards["pandoc"].findChildren(CaptionLabel)),
+        timeout=3000,
+    )
+
+    try:
+        page._uninstall_tool("pandoc")
+        assert started.wait(timeout=2)
+        assert page._tool_cards["pandoc"].isEnabled() is False
+    finally:
+        release.set()
+
+    qtbot.waitUntil(lambda: len(page._uninstall_workers) == 0, timeout=3000)
+    qtbot.waitUntil(lambda: page._tool_cards["pandoc"].isEnabled() is True, timeout=3000)
+    assert dialog_titles == ["确认卸载", "卸载失败"]
+
+
+def test_settings_uninstall_safely_handles_deleted_page(qtbot, monkeypatch):
+    """卸载过程中若设置页已被销毁，完成回调应安全退出且不抛出异常。"""
+    from PyQt6 import sip
+    from PyQt6.QtWidgets import QApplication
+    import qfluentwidgets
+
+    started, release = Event(), Event()
+
+    class _FakeMessageBox:
+        def __init__(self, title, content, parent=None):
+            pass
+
+        def exec(self):
+            return True
+
+    class _PortableTool:
+        def __init__(self):
+            self.name = "pandoc"
+            self.display_name = "Pandoc"
+            self.features = ""
+            self.download_url = ""
+            self.is_disabled = False
+
+        def refresh_status_async(self, cb):
+            return None
+
+    tool = _PortableTool()
+
+    def _uninstall(name):
+        started.set()
+        release.wait(timeout=5)
+        return True
+
+    manager = SimpleNamespace(
+        get_all=lambda: [tool],
+        get_tool=lambda n: tool if n == tool.name else None,
+        uninstall_tool=_uninstall,
+    )
+    monkeypatch.setattr(settings_module, "AppContainer", lambda: SimpleNamespace(external_tool_manager=manager))
+    monkeypatch.setattr(settings_module.SettingsInterface, "_manifest_entry", staticmethod(lambda name: None))
+    monkeypatch.setattr(qfluentwidgets, "MessageBox", _FakeMessageBox)
+
+    page = settings_module.SettingsInterface()
+    page._uninstall_tool("pandoc")
+    assert started.wait(timeout=2)
+    worker = page._uninstall_workers[0]
+
+    try:
+        # 卸载仍在进行时销毁设置页
+        sip.delete(page)
+        assert sip.isdeleted(page)
+    finally:
+        release.set()
+        assert worker.wait(3000)
+
+    qtbot.waitUntil(lambda: getattr(tool, "_uninstall_worker", None) is None, timeout=3000)
+    QApplication.processEvents()
+
+
