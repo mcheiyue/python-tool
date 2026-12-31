@@ -1,4 +1,6 @@
 from collections.abc import Callable
+import threading
+from typing import Any, Optional, TypeVar
 
 from PyQt6.QtCore import QObject, QThread, QThreadPool, QTimer, pyqtSignal
 
@@ -72,3 +74,80 @@ class ManagedThread(QThread):
 
     def cancel(self):
         self.requestInterruption()
+
+
+class AsyncCallbackResolver(ManagedThread):
+    """常驻后台探针线程：在工作线程执行探针，结果在主线程扇出给所有等待中的回调。
+
+    线程由宿主对象持有（不随调用结束回收），因此不存在“运行中被析构”的致命错误；
+    调用方只需传回调，无需持有线程引用。
+    """
+
+    resolved = pyqtSignal(object)
+
+    def __init__(self, probe: Callable[[], Any]):
+        super().__init__()
+        self._probe = probe
+        self._waiters: list[Callable[[Any], None]] = []
+        self._waiters_lock = threading.Lock()
+        self.finished.connect(self._restart_pending)
+        self.resolved.connect(self._fan_out)
+
+    def _restart_pending(self):
+        with self._waiters_lock:
+            if registry.closing:
+                self._waiters.clear()
+                return
+            pending = bool(self._waiters)
+        if pending and not self.isRunning():
+            self.start()
+
+    def add_callback(self, callback: Callable[[Any], None]):
+        with self._waiters_lock:
+            self._waiters.append(callback)
+
+    def run(self):
+        try:
+            if self.isInterruptionRequested():
+                return
+            result = self._probe()
+        except Exception:
+            result = None
+        if not self.isInterruptionRequested():
+            self.resolved.emit(result)
+
+    def _fan_out(self, result):
+        with self._waiters_lock:
+            waiters, self._waiters = self._waiters, []
+        if registry.closing:
+            return
+        for callback in waiters:
+            try:
+                callback(result)
+            except Exception:
+                pass
+
+
+_ResolverT = TypeVar("_ResolverT", bound=AsyncCallbackResolver)
+
+
+def launch_async_resolver(
+    owner: Any,
+    lock: Any,
+    attr_name: str,
+    factory: Callable[[], _ResolverT],
+    callback: Callable[[Any], None],
+) -> Optional[_ResolverT]:
+    """延迟创建并启动常驻异步解析器，将回调加入扇出队列；关闭阶段返回 None。"""
+    if registry.closing:
+        return None
+    with lock:
+        resolver = getattr(owner, attr_name, None)
+        if resolver is None:
+            resolver = factory()
+            setattr(owner, attr_name, resolver)
+
+    resolver.add_callback(callback)
+    if not resolver.isRunning():
+        resolver.start()
+    return resolver
