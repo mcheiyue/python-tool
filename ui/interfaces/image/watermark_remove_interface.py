@@ -1,3 +1,4 @@
+import os
 from PIL import Image
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, 
                             QFileDialog, QLabel, QScrollArea, QFrame)
@@ -11,7 +12,7 @@ from ui.widgets.notifications import notify_success, notify_warning
 from core.features.image.gemini_watermark_remover import GeminiWatermarkRemover
 from ui.threads import PoolTask
 from core import task_registry
-from ui.accessibility import apply_accessible_metadata
+from ui.accessibility import apply_accessible_metadata, bind_label
 from ui.widgets import DragDropListWidget
 
 PREVIEW_MAX_SIZE = 300
@@ -27,6 +28,11 @@ def _pil_to_qimage(image: Image.Image) -> QImage:
 
 
 class WatermarkRemoveInterface(QWidget):
+    _ORIGINAL_ACCESSIBLE_NAME = "原图预览"
+    _PROCESSED_ACCESSIBLE_NAME = "去水印效果预览"
+    _ORIGINAL_EMPTY_DESCRIPTION = "暂无原图预览，请先添加并选择图片"
+    _PROCESSED_EMPTY_DESCRIPTION = "暂无去水印效果预览，请先添加并选择图片"
+
     # 桥接信号：处理回调在工作线程触发，经此排队回主线程
     _log_bridged = pyqtSignal(str)
     _finished_bridged = pyqtSignal(bool, str)
@@ -80,6 +86,12 @@ class WatermarkRemoveInterface(QWidget):
         self.original_image = ImageLabel()
         self.original_image.setFixedSize(300, 300)
         self.original_image.setBorderRadius(8, 8, 8, 8)
+        bind_label(
+            self.original_label,
+            self.original_image,
+            name=self._ORIGINAL_ACCESSIBLE_NAME,
+            description=self._ORIGINAL_EMPTY_DESCRIPTION,
+        )
         
         # 处理后
         self.processed_label = QLabel("处理后")
@@ -87,6 +99,12 @@ class WatermarkRemoveInterface(QWidget):
         self.processed_image = ImageLabel()
         self.processed_image.setFixedSize(300, 300)
         self.processed_image.setBorderRadius(8, 8, 8, 8)
+        bind_label(
+            self.processed_label,
+            self.processed_image,
+            name=self._PROCESSED_ACCESSIBLE_NAME,
+            description=self._PROCESSED_EMPTY_DESCRIPTION,
+        )
         
         self.preview_grid.addWidget(self.original_label, 0, 0)
         self.preview_grid.addWidget(self.processed_label, 0, 1)
@@ -150,6 +168,7 @@ class WatermarkRemoveInterface(QWidget):
         self.preview_pool.setMaxThreadCount(1)
         self._preview_request_id = 0
         self._last_preview_path = None
+        self._preview_filename = ""
         
         # 连接信号
         self._log_bridged.connect(self.log_text.append)
@@ -240,13 +259,49 @@ class WatermarkRemoveInterface(QWidget):
             self.original_image.scaledToHeight(PREVIEW_MAX_SIZE)
             self.processed_image.scaledToHeight(PREVIEW_MAX_SIZE)
 
+        filename = self._preview_filename or (
+            os.path.basename(str(self._last_preview_path)) if self._last_preview_path else ""
+        )
+        if filename:
+            original_desc = f"{self._ORIGINAL_ACCESSIBLE_NAME}：{filename}，尺寸 {orig_w}×{orig_h} 像素"
+            processed_desc = f"{self._PROCESSED_ACCESSIBLE_NAME}：{filename}，尺寸 {orig_w}×{orig_h} 像素"
+        else:
+            original_desc = f"{self._ORIGINAL_ACCESSIBLE_NAME}，尺寸 {orig_w}×{orig_h} 像素"
+            processed_desc = f"{self._PROCESSED_ACCESSIBLE_NAME}，尺寸 {orig_w}×{orig_h} 像素"
+
+        apply_accessible_metadata(
+            self.original_image,
+            self._ORIGINAL_ACCESSIBLE_NAME,
+            original_desc,
+        )
+        apply_accessible_metadata(
+            self.processed_image,
+            self._PROCESSED_ACCESSIBLE_NAME,
+            processed_desc,
+        )
+
     def _on_preview_error(self, request_id: int, error_msg: str) -> None:
         if request_id != self._preview_request_id:
             return
         self.log_text.append(f"预览失败: {error_msg}")
+        filename = self._preview_filename or (
+            os.path.basename(str(self._last_preview_path)) if self._last_preview_path else ""
+        )
+        suffix = f"（{filename}）" if filename else ""
+        apply_accessible_metadata(
+            self.original_image,
+            self._ORIGINAL_ACCESSIBLE_NAME,
+            f"{self._ORIGINAL_ACCESSIBLE_NAME}加载失败{suffix}，无法显示预览",
+        )
+        apply_accessible_metadata(
+            self.processed_image,
+            self._PROCESSED_ACCESSIBLE_NAME,
+            f"{self._PROCESSED_ACCESSIBLE_NAME}加载失败{suffix}，无法显示预览",
+        )
 
     def update_preview(self, path):
         self._last_preview_path = path
+        self._preview_filename = os.path.basename(str(path)) if path else ""
         self._preview_request_id += 1
         request_id = self._preview_request_id
         task = PoolTask(
@@ -260,11 +315,22 @@ class WatermarkRemoveInterface(QWidget):
     def clear_files(self):
         self._preview_request_id += 1
         self._last_preview_path = None
+        self._preview_filename = ""
         self.list_widget.clear()
         self.log_text.clear()
         self.start_btn.setEnabled(False)
         self.original_image.clear()
         self.processed_image.clear()
+        apply_accessible_metadata(
+            self.original_image,
+            self._ORIGINAL_ACCESSIBLE_NAME,
+            self._ORIGINAL_EMPTY_DESCRIPTION,
+        )
+        apply_accessible_metadata(
+            self.processed_image,
+            self._PROCESSED_ACCESSIBLE_NAME,
+            self._PROCESSED_EMPTY_DESCRIPTION,
+        )
 
     def start_processing(self):
         if task_registry.registry.closing or not self.pool.waitForDone(0):
