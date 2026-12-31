@@ -234,22 +234,37 @@ class GeminiWatermarkRemover:
         if is_cancelled():
             return []
 
-        if max_workers is None:
-            workers = min(4, os.cpu_count() or 1, total)
-        else:
-            workers = min(max(1, int(max_workers)), total)
+        resolved_items: list[tuple[int, str, str]] = []
+        grouped_items: dict[str, list[tuple[int, str, str]]] = {}
+        for index, path in enumerate(file_list):
+            target = (
+                self.batch_output_path(path, output_dir)
+                if output_dir
+                else self.default_output_path(path)
+            )
+            item = (index, path, target)
+            resolved_items.append(item)
+            key = os.path.normcase(os.path.normpath(target))
+            grouped_items.setdefault(key, []).append(item)
 
-        if total <= 1 or workers <= 1:
+        groups = list(grouped_items.values())
+        num_groups = len(groups)
+
+        if max_workers is None:
+            workers = min(4, os.cpu_count() or 1, num_groups)
+        else:
+            workers = min(max(1, int(max_workers)), num_groups)
+
+        if num_groups <= 1 or workers <= 1:
             results = []
-            for index, path in enumerate(file_list):
+            for index, path, target in resolved_items:
                 if is_cancelled():
                     break
                 if on_progress:
                     on_progress(index + 1, total, os.path.basename(path))
-                target = self.batch_output_path(path, output_dir) if output_dir else None
                 ok = self.process_image(path, target, on_log=on_log)
                 if ok:
-                    results.append(target or self.default_output_path(path))
+                    results.append(target)
             return results
 
         if on_log is not None:
@@ -261,42 +276,48 @@ class GeminiWatermarkRemover:
         else:
             safe_log = None
 
-        def _run_one(path: str):
-            if is_cancelled():
-                return False, None
-            target = self.batch_output_path(path, output_dir) if output_dir else None
-            ok = self.process_image(path, target, on_log=safe_log)
-            if ok:
-                return True, target or self.default_output_path(path)
-            return True, None
+        def _run_group(items: list[tuple[int, str, str]]):
+            group_results: list[tuple[int, str, str | None]] = []
+            for index, path, target in items:
+                if is_cancelled():
+                    break
+                try:
+                    ok = self.process_image(path, target, on_log=safe_log)
+                except Exception:
+                    ok = False
+                group_results.append((index, path, target if ok else None))
+            return group_results
 
         ordered_outputs: list[str | None] = [None] * total
         completed = 0
 
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            future_to_meta = {}
-            for index, path in enumerate(file_list):
+            future_to_group = {}
+            for group in groups:
                 if is_cancelled():
                     break
-                future = executor.submit(_run_one, path)
-                future_to_meta[future] = (index, path)
+                future = executor.submit(_run_group, group)
+                future_to_group[future] = group
 
-            for future in as_completed(future_to_meta):
-                index, path = future_to_meta[future]
+            if is_cancelled():
+                for pending in future_to_group:
+                    pending.cancel()
+
+            for future in as_completed(future_to_group):
                 if future.cancelled():
                     continue
                 try:
-                    executed, output_path = future.result()
+                    group_results = future.result()
                 except Exception:
-                    executed, output_path = True, None
-                if executed:
+                    group_results = []
+                for index, path, output_path in group_results:
                     if output_path is not None:
                         ordered_outputs[index] = output_path
                     completed += 1
                     if on_progress:
                         on_progress(completed, total, os.path.basename(path))
                 if is_cancelled():
-                    for pending in future_to_meta:
+                    for pending in future_to_group:
                         pending.cancel()
 
         return [path for path in ordered_outputs if path is not None]
