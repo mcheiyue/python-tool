@@ -37,6 +37,23 @@ def _resolve_worker_count(total: int, max_workers: Optional[int] = None) -> int:
     return min(total, limit)
 
 
+def _split_page_range(start_page: int, end_page: int, max_chunks: int) -> List[Tuple[int, int]]:
+    """将半开页面区间 [start_page, end_page) 均匀切分为最多 max_chunks 个连续非空分片。"""
+    total_pages = end_page - start_page
+    if total_pages <= 0:
+        return []
+    chunk_count = min(total_pages, max(1, max_chunks))
+    base_size, remainder = divmod(total_pages, chunk_count)
+    chunks: List[Tuple[int, int]] = []
+    cursor = start_page
+    for idx in range(chunk_count):
+        chunk_size = base_size + (1 if idx < remainder else 0)
+        if chunk_size > 0:
+            chunks.append((cursor, cursor + chunk_size))
+            cursor += chunk_size
+    return chunks
+
+
 _INVALID_DIR_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
 
 
@@ -529,7 +546,7 @@ class PDFPageRenderer:
         output_format: str,
         page_range: Optional[Tuple[int, int]],
         gs_enabled: bool,
-        webp_max_workers: int,
+        page_max_workers: int,
         log,
     ) -> Tuple[str, str]:
         """在工作线程中渲染单个 PDF 文件，隔离 PyMuPDF 文档句柄并保证目录创建安全。"""
@@ -577,7 +594,7 @@ class PDFPageRenderer:
                     file_out_dir,
                     dpi,
                     output_format,
-                    webp_max_workers=webp_max_workers,
+                    webp_max_workers=page_max_workers,
                     on_log=log,
                 )
                 if gs_succeeded:
@@ -596,44 +613,117 @@ class PDFPageRenderer:
                 and (start_page < end_page or (gs_enabled and page_count == 0))
             )
             if should_fallback:
-                if doc is None:
+                if doc is None and gs_enabled and page_count == 0:
                     doc = pymupdf.open(pdf_path)
-                    if gs_enabled and page_count == 0:
-                        page_count = len(doc)
-                        start_page = 0
-                        end_page = page_count
-                        if page_range:
-                            start_page = max(0, page_range[0])
-                            end_page = min(page_count, page_range[1])
+                    page_count = len(doc)
+                    start_page = 0
+                    end_page = page_count
+                    if page_range:
+                        start_page = max(0, page_range[0])
+                        end_page = min(page_count, page_range[1])
 
                 if start_page < end_page:
                     zoom = dpi / 72.0
-                    mat = pymupdf.Matrix(zoom, zoom)
                     fmt_lower = output_format.lower()
+                    image_cls = None
+                    if fmt_lower == 'webp':
+                        from PIL import Image
+                        image_cls = Image
+                    else:
+                        try:
+                            from PIL import Image
+                            image_cls = Image
+                        except ImportError:
+                            image_cls = None
 
-                    for page_num in range(start_page, end_page):
-                        if not self._is_running or self._stop_requested:
-                            break
-
-                        page = doc[page_num]
+                    def _save_page(page, page_num: int, mat) -> None:
                         output_name = f"page_{page_num + 1:04d}.{output_format}"
                         output_path = os.path.join(file_out_dir, output_name)
 
-                        # 渲染页面
                         pix = page.get_pixmap(matrix=mat)
 
-                        # 保存图片
-                        if fmt_lower in ['jpg', 'jpeg']:
-                            pix.save(output_path, output='jpeg', jpg_quality=95)
-                        elif fmt_lower == 'webp':
-                            from PIL import Image
-                            image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                        if fmt_lower == 'webp':
+                            image = image_cls.frombytes("RGB", (pix.width, pix.height), pix.samples)
                             image.save(output_path, "WEBP")
+                        elif fmt_lower in ['jpg', 'jpeg']:
+                            if image_cls is not None and pix.n in (1, 3, 4):
+                                mode = {1: "L", 3: "RGB", 4: "RGBA"}[pix.n]
+                                image = image_cls.frombytes(mode, (pix.width, pix.height), pix.samples)
+                                if mode == "RGBA":
+                                    image = image.convert("RGB")
+                                image.save(output_path, "JPEG", quality=95)
+                            else:
+                                pix.save(output_path, output='jpeg', jpg_quality=95)
+                        elif fmt_lower == 'png':
+                            if image_cls is not None and pix.n in (1, 3, 4):
+                                mode = {1: "L", 3: "RGB", 4: "RGBA"}[pix.n]
+                                image = image_cls.frombytes(mode, (pix.width, pix.height), pix.samples)
+                                image.save(output_path, "PNG")
+                            else:
+                                pix.save(output_path)
                         else:
                             pix.save(output_path)
 
-                        rendered_count += 1
                         log(f"  渲染: 第 {page_num + 1} 页 -> {output_name}")
+
+                    page_workers = _resolve_worker_count(end_page - start_page, page_max_workers)
+                    if page_workers <= 1:
+                        if doc is None:
+                            doc = pymupdf.open(pdf_path)
+                        mat = pymupdf.Matrix(zoom, zoom)
+                        for page_num in range(start_page, end_page):
+                            if not self._is_running or self._stop_requested:
+                                break
+                            _save_page(doc[page_num], page_num, mat)
+                            rendered_count += 1
+                    else:
+                        if doc is not None:
+                            doc.close()
+                            doc = None
+
+                        chunks = _split_page_range(start_page, end_page, page_workers)
+                        chunk_failed = threading.Event()
+
+                        def _render_page_chunk(chunk_start: int, chunk_end: int) -> int:
+                            if not self._is_running or self._stop_requested or chunk_failed.is_set():
+                                return 0
+                            chunk_doc = pymupdf.open(pdf_path)
+                            chunk_rendered = 0
+                            try:
+                                chunk_mat = pymupdf.Matrix(zoom, zoom)
+                                for page_num in range(chunk_start, chunk_end):
+                                    if (
+                                        not self._is_running
+                                        or self._stop_requested
+                                        or chunk_failed.is_set()
+                                    ):
+                                        break
+                                    _save_page(chunk_doc[page_num], page_num, chunk_mat)
+                                    chunk_rendered += 1
+                            finally:
+                                chunk_doc.close()
+                            return chunk_rendered
+
+                        with ThreadPoolExecutor(max_workers=page_workers) as page_executor:
+                            chunk_futures = [
+                                page_executor.submit(_render_page_chunk, c_start, c_end)
+                                for c_start, c_end in chunks
+                            ]
+                            for future in as_completed(chunk_futures):
+                                if future.cancelled():
+                                    continue
+                                try:
+                                    rendered_count += future.result()
+                                except Exception:
+                                    chunk_failed.set()
+                                    for pending in chunk_futures:
+                                        if not pending.done():
+                                            pending.cancel()
+                                    raise
+                                if not self._is_running or self._stop_requested:
+                                    for pending in chunk_futures:
+                                        if not pending.done():
+                                            pending.cancel()
 
             if rendered_count > 0:
                 log(f"✅ 完成: 渲染了 {rendered_count} 页 -> {file_out_dir}")
@@ -722,8 +812,8 @@ class PDFPageRenderer:
         total_files = len(pdf_files)
         cpu_budget = max(1, (os.cpu_count() or 1) if max_workers is None else int(max_workers))
         file_workers = _resolve_worker_count(total_files, cpu_budget)
-        # 限制每文件 WebP 转换并发数，确保 文件线程 × WebP 线程 <= cpu_budget
-        webp_max_workers = max(1, cpu_budget // file_workers)
+        # 共享每文件子任务并发预算（Ghostscript WebP 转换与 PyMuPDF 页面分片渲染），确保 file_workers * page_max_workers <= cpu_budget
+        page_max_workers = max(1, cpu_budget // file_workers)
 
         # 在提交线程池前为每个输入 PDF 预分配唯一的输出目录
         file_out_dirs = _allocate_output_dirs(pdf_files, output_dir)
@@ -745,7 +835,7 @@ class PDFPageRenderer:
                         output_format,
                         page_range,
                         gs_enabled,
-                        webp_max_workers,
+                        page_max_workers,
                         log,
                     )
                     for file_idx, (pdf_path, file_out_dir) in enumerate(zip(pdf_files, file_out_dirs))
