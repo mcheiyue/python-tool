@@ -542,6 +542,8 @@ class SettingsInterface(QWidget):
         if tool is None or self._has_active_tool_worker(tool):
             return
         display_name = tool.display_name if tool else name
+        card = self._tool_cards.get(name)
+        captured_focus = self._capture_focused_tool_action(card) if card is not None else None
 
         # 显示确认对话框
         title = "确认卸载"
@@ -567,11 +569,28 @@ class SettingsInterface(QWidget):
                 self.refresh_tools_ui()
             else:
                 card = self._tool_cards.get(name)
+                focus_widget = QApplication.focusWidget()
+                restore_action_key = None
+                should_restore = False
+                if self._pending_focus_target is not None and self._pending_focus_target[0] == name:
+                    if focus_widget is None or self._widget_in_card(focus_widget, card):
+                        should_restore = True
+                        restore_action_key = self._pending_focus_target[1]
+                    self._pending_focus_target = None
                 if card is not None and not sip.isdeleted(card):
                     card.setEnabled(True)
                 # 卸载失败，显示错误提示
                 error_box = MessageBox("卸载失败", f"无法卸载 {display_name}，请检查文件权限。", self)
                 error_box.exec()
+                if should_restore and not sip.isdeleted(self) and not task_registry.registry.closing:
+                    current_focus = QApplication.focusWidget()
+                    current_card = self._tool_cards.get(name)
+                    if (
+                        current_card is not None
+                        and not sip.isdeleted(current_card)
+                        and (current_focus is None or self._widget_in_card(current_focus, current_card))
+                    ):
+                        self._restore_card_focus(current_card, restore_action_key)
 
         def _cleanup():
             if worker in self._uninstall_workers:
@@ -584,6 +603,8 @@ class SettingsInterface(QWidget):
         worker.start()
 
         card = self._tool_cards.get(name)
+        if captured_focus is not None:
+            self._pending_focus_target = captured_focus
         if card is not None and not sip.isdeleted(card):
             card.setEnabled(False)
 
@@ -654,8 +675,11 @@ class SettingsInterface(QWidget):
             )
 
         def _finish(installed, _version):
+            if sip.isdeleted(self):
+                return
             clear_status_announce_throttle(self, throttle_key)
-            hint.close()
+            if hint is not None and not sip.isdeleted(hint):
+                hint.close()
             if installed:
                 notify_success("安装完成", tool.display_name,
                                 position=InfoBarPosition.TOP_RIGHT, parent=self)
@@ -672,7 +696,10 @@ class SettingsInterface(QWidget):
         worker.finished.connect(lambda: self._install_workers.remove(worker))
         worker.start()
         card = self._tool_cards.get(tool_name)
-        if card is not None:
+        captured_focus = self._capture_focused_tool_action(card) if card is not None else None
+        if captured_focus is not None:
+            self._pending_focus_target = captured_focus
+        if card is not None and not sip.isdeleted(card):
             card.setEnabled(False)
 
     def _open_libs_folder(self):

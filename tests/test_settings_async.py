@@ -1,6 +1,7 @@
 from threading import Event, current_thread, main_thread
 from types import SimpleNamespace
 
+import pytest
 from PyQt6.QtCore import QTimer
 from qfluentwidgets import CaptionLabel
 
@@ -272,7 +273,8 @@ def test_settings_tool_card_buttons_have_disambiguating_accessible_names(qtbot, 
 
 
 def test_settings_uninstall_runs_off_main_thread_and_refreshes_ui(qtbot, monkeypatch):
-    """SettingsInterface._uninstall_tool 应在后台线程执行卸载，期间主线程保持响应且禁用卡片，完成后刷新 UI。"""
+    """SettingsInterface._uninstall_tool 应在后台线程执行卸载，期间主线程保持响应且禁用卡片，完成后刷新 UI 并恢复焦点。"""
+    from PyQt6.QtWidgets import QAbstractButton, QApplication
     import qfluentwidgets
 
     started, release = Event(), Event()
@@ -284,6 +286,9 @@ def test_settings_uninstall_runs_off_main_thread_and_refreshes_ui(qtbot, monkeyp
             dialog_titles.append(title)
 
         def exec(self):
+            focus = QApplication.focusWidget()
+            if focus is not None:
+                focus.clearFocus()
             return True
 
     class _PortableTool:
@@ -333,10 +338,25 @@ def test_settings_uninstall_runs_off_main_thread_and_refreshes_ui(qtbot, monkeyp
 
     page = settings_module.SettingsInterface()
     qtbot.addWidget(page)
+    page.show()
+    QApplication.processEvents()
     qtbot.waitUntil(
         lambda: any("便携版" in label.text() for label in page._tool_cards["pandoc"].findChildren(CaptionLabel)),
         timeout=3000,
     )
+
+    def _find_btn(action_key):
+        card = page._tool_cards["pandoc"]
+        for btn in card.findChildren(QAbstractButton):
+            if btn.property(page._TOOL_ACTION_KEY_PROP) == action_key:
+                return btn
+        return None
+
+    uninstall_btn = _find_btn("uninstall")
+    assert uninstall_btn is not None
+    uninstall_btn.setFocus()
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is uninstall_btn
 
     try:
         page._uninstall_tool("pandoc")
@@ -363,12 +383,17 @@ def test_settings_uninstall_runs_off_main_thread_and_refreshes_ui(qtbot, monkeyp
         lambda: any("已禁用" in label.text() for label in page._tool_cards["pandoc"].findChildren(CaptionLabel)),
         timeout=3000,
     )
+    QApplication.processEvents()
+    enable_btn = _find_btn("enable")
+    assert enable_btn is not None
+    assert QApplication.focusWidget() is enable_btn
     assert uninstall_calls == ["pandoc"]
     assert dialog_titles == ["确认卸载"]
 
 
 def test_settings_uninstall_failure_reenables_card_and_shows_error(qtbot, monkeypatch):
-    """后台卸载返回 False 时应重新启用卡片并弹出失败提示对话框。"""
+    """后台卸载返回 False 时应重新启用卡片、弹出失败提示对话框并在关闭后恢复卸载按钮焦点。"""
+    from PyQt6.QtWidgets import QAbstractButton, QApplication
     import qfluentwidgets
 
     started, release = Event(), Event()
@@ -379,6 +404,9 @@ def test_settings_uninstall_failure_reenables_card_and_shows_error(qtbot, monkey
             dialog_titles.append(title)
 
         def exec(self):
+            focus = QApplication.focusWidget()
+            if focus is not None:
+                focus.clearFocus()
             return True
 
     class _PortableTool:
@@ -421,10 +449,25 @@ def test_settings_uninstall_failure_reenables_card_and_shows_error(qtbot, monkey
 
     page = settings_module.SettingsInterface()
     qtbot.addWidget(page)
+    page.show()
+    QApplication.processEvents()
     qtbot.waitUntil(
         lambda: any("便携版" in label.text() for label in page._tool_cards["pandoc"].findChildren(CaptionLabel)),
         timeout=3000,
     )
+
+    uninstall_btn = next(
+        (
+            btn
+            for btn in page._tool_cards["pandoc"].findChildren(QAbstractButton)
+            if btn.property(page._TOOL_ACTION_KEY_PROP) == "uninstall"
+        ),
+        None,
+    )
+    assert uninstall_btn is not None
+    uninstall_btn.setFocus()
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is uninstall_btn
 
     try:
         page._uninstall_tool("pandoc")
@@ -435,6 +478,8 @@ def test_settings_uninstall_failure_reenables_card_and_shows_error(qtbot, monkey
 
     qtbot.waitUntil(lambda: len(page._uninstall_workers) == 0, timeout=3000)
     qtbot.waitUntil(lambda: page._tool_cards["pandoc"].isEnabled() is True, timeout=3000)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is uninstall_btn
     assert dialog_titles == ["确认卸载", "卸载失败"]
 
 
@@ -495,5 +540,228 @@ def test_settings_uninstall_safely_handles_deleted_page(qtbot, monkeypatch):
 
     qtbot.waitUntil(lambda: getattr(tool, "_uninstall_worker", None) is None, timeout=3000)
     QApplication.processEvents()
+
+
+@pytest.mark.parametrize("succeed", [True, False])
+def test_settings_uninstall_does_not_steal_external_focus(qtbot, monkeypatch, succeed):
+    """卸载期间用户将焦点移至其他控件时，无论卸载成功或失败均不得抢占外部焦点。"""
+    from PyQt6.QtWidgets import QAbstractButton, QApplication
+    import qfluentwidgets
+
+    started, release = Event(), Event()
+
+    class _FakeMessageBox:
+        def __init__(self, title, content, parent=None):
+            pass
+
+        def exec(self):
+            return True
+
+    class _PortableTool:
+        def __init__(self):
+            self.name = "pandoc"
+            self.display_name = "Pandoc"
+            self.features = "Markdown 转 PDF"
+            self.download_url = "https://example.com"
+            self.is_disabled = False
+            self.installed = True
+
+        def refresh_status_async(self, cb):
+            status = {
+                "name": self.name,
+                "display_name": self.display_name,
+                "features": self.features,
+                "download_url": self.download_url,
+                "installed": self.installed and not self.is_disabled,
+                "disabled": self.is_disabled,
+                "source": "portable" if (self.installed and not self.is_disabled) else None,
+            }
+            QTimer.singleShot(0, lambda: cb(status))
+            return None
+
+        def clear_cache(self):
+            pass
+
+    tool = _PortableTool()
+
+    def _uninstall(name):
+        started.set()
+        release.wait(timeout=5)
+        if succeed:
+            tool.installed = False
+            tool.is_disabled = True
+        return succeed
+
+    manager = SimpleNamespace(
+        get_all=lambda: [tool],
+        get_tool=lambda n: tool if n == tool.name else None,
+        uninstall_tool=_uninstall,
+    )
+    monkeypatch.setattr(settings_module, "AppContainer", lambda: SimpleNamespace(external_tool_manager=manager))
+    monkeypatch.setattr(settings_module.SettingsInterface, "_manifest_entry", staticmethod(lambda name: None))
+    monkeypatch.setattr(qfluentwidgets, "MessageBox", _FakeMessageBox)
+
+    page = settings_module.SettingsInterface()
+    qtbot.addWidget(page)
+    page.show()
+    QApplication.processEvents()
+    qtbot.waitUntil(
+        lambda: any("便携版" in label.text() for label in page._tool_cards["pandoc"].findChildren(CaptionLabel)),
+        timeout=3000,
+    )
+
+    uninstall_btn = next(
+        (
+            btn
+            for btn in page._tool_cards["pandoc"].findChildren(QAbstractButton)
+            if btn.property(page._TOOL_ACTION_KEY_PROP) == "uninstall"
+        ),
+        None,
+    )
+    assert uninstall_btn is not None
+    uninstall_btn.setFocus()
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is uninstall_btn
+
+    try:
+        page._uninstall_tool("pandoc")
+        assert started.wait(timeout=2)
+        page.plugin_combo.setFocus()
+        QApplication.processEvents()
+        assert QApplication.focusWidget() is page.plugin_combo
+    finally:
+        release.set()
+
+    qtbot.waitUntil(lambda: len(page._uninstall_workers) == 0, timeout=3000)
+    if succeed:
+        qtbot.waitUntil(
+            lambda: any("已禁用" in label.text() for label in page._tool_cards["pandoc"].findChildren(CaptionLabel)),
+            timeout=3000,
+        )
+    else:
+        qtbot.waitUntil(lambda: page._tool_cards["pandoc"].isEnabled() is True, timeout=3000)
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is page.plugin_combo
+
+
+@pytest.mark.parametrize("scenario", ["success", "failure", "external_focus"])
+def test_settings_install_async_preserves_and_falls_back_focus(qtbot, monkeypatch, scenario):
+    """异步安装成功后焦点应回退到已安装卡片首个按钮，失败后应恢复到安装按钮，且不抢占外部焦点。"""
+    from PyQt6.QtWidgets import QAbstractButton, QApplication
+
+    started, release = Event(), Event()
+    should_succeed = scenario in ("success", "external_focus")
+
+    class _InstallableTool:
+        executable_names = ("pandoc",)
+        portable_subdirs = ("",)
+
+        def __init__(self):
+            self.name = "pandoc"
+            self.display_name = "Pandoc"
+            self.features = "Markdown 转 PDF"
+            self.download_url = "https://example.com"
+            self.is_disabled = False
+            self.installed = False
+
+        def _install_from_package(self, executable_names, portable_subdirs, on_progress=None, should_cancel=None):
+            assert current_thread() is not main_thread()
+            started.set()
+            release.wait(timeout=5)
+            if should_succeed:
+                self.installed = True
+                return True
+            return False
+
+        def _find(self):
+            return {"found": self.installed, "version": "3.1" if self.installed else None}
+
+        def refresh_status_async(self, cb):
+            status = {
+                "name": self.name,
+                "display_name": self.display_name,
+                "features": self.features,
+                "download_url": self.download_url,
+                "installed": self.installed,
+                "disabled": self.is_disabled,
+                "source": "portable" if self.installed else None,
+            }
+            QTimer.singleShot(0, lambda: cb(status))
+            return None
+
+        def clear_cache(self):
+            pass
+
+    tool = _InstallableTool()
+    manager = SimpleNamespace(
+        get_all=lambda: [tool],
+        get_tool=lambda n: tool if n == tool.name else None,
+    )
+    monkeypatch.setattr(settings_module, "AppContainer", lambda: SimpleNamespace(external_tool_manager=manager))
+    monkeypatch.setattr(settings_module.SettingsInterface, "_manifest_entry", staticmethod(lambda name: {"version": "3.1"}))
+
+    page = settings_module.SettingsInterface()
+    qtbot.addWidget(page)
+    page.show()
+    QApplication.processEvents()
+    qtbot.waitUntil(
+        lambda: any("未安装" in label.text() for label in page._tool_cards["pandoc"].findChildren(CaptionLabel)),
+        timeout=3000,
+    )
+
+    def _find_btn(action_key):
+        card = page._tool_cards["pandoc"]
+        for btn in card.findChildren(QAbstractButton):
+            if btn.property(page._TOOL_ACTION_KEY_PROP) == action_key:
+                return btn
+        return None
+
+    install_btn = _find_btn("install")
+    assert install_btn is not None
+    install_btn.setFocus()
+    QApplication.processEvents()
+    assert QApplication.focusWidget() is install_btn
+
+    try:
+        page._install_tool_async("pandoc")
+        assert started.wait(timeout=2)
+        assert page._tool_cards["pandoc"].isEnabled() is False
+
+        if scenario == "external_focus":
+            page.plugin_combo.setFocus()
+            QApplication.processEvents()
+            assert QApplication.focusWidget() is page.plugin_combo
+    finally:
+        release.set()
+
+    qtbot.waitUntil(lambda: len(page._install_workers) == 0, timeout=3000)
+    if should_succeed:
+        qtbot.waitUntil(
+            lambda: any("便携版" in label.text() for label in page._tool_cards["pandoc"].findChildren(CaptionLabel)),
+            timeout=3000,
+        )
+    else:
+        qtbot.waitUntil(
+            lambda: (
+                any("未安装" in label.text() for label in page._tool_cards["pandoc"].findChildren(CaptionLabel))
+                and page._tool_cards["pandoc"].isEnabled()
+                and _find_btn("install") is not None
+                and _find_btn("install") is not install_btn
+            ),
+            timeout=3000,
+        )
+    QApplication.processEvents()
+
+    if scenario == "success":
+        uninstall_btn = _find_btn("uninstall")
+        assert uninstall_btn is not None
+        assert QApplication.focusWidget() is uninstall_btn
+    elif scenario == "failure":
+        new_install_btn = _find_btn("install")
+        assert new_install_btn is not None
+        assert new_install_btn is not install_btn
+        assert QApplication.focusWidget() is new_install_btn
+    else:
+        assert QApplication.focusWidget() is page.plugin_combo
 
 
