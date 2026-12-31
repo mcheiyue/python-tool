@@ -1428,9 +1428,11 @@ def test_markdown_to_pdf_mid_batch_cancellation_returns_cancelled_without_orphan
         "marker_dir = Path(os.environ['PYTOOL_MD_CANCEL_MARKER_DIR'])\n"
         "if 'FAST' in data:\n"
         "    out_path.write_text('PDF:FAST', encoding='utf-8')\n"
-        "    (marker_dir / (out_path.stem + '.done')).write_text(str(os.getpid()), encoding='utf-8')\n"
         "else:\n"
-        "    (marker_dir / (out_path.stem + '.started')).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "    tmp_marker = marker_dir / (out_path.stem + '.started.tmp')\n"
+        "    final_marker = marker_dir / (out_path.stem + '.started')\n"
+        "    tmp_marker.write_text(str(os.getpid()), encoding='utf-8')\n"
+        "    os.replace(tmp_marker, final_marker)\n"
         "    time.sleep(30)\n",
         encoding="utf-8",
     )
@@ -1449,11 +1451,16 @@ def test_markdown_to_pdf_mid_batch_cancellation_returns_cancelled_without_orphan
 
     out_dir = tmp_path / "cancel_out"
     conv = MarkdownToPdf(_SimplePluginManager(PandocPlugin()))
+    first_done = threading.Event()
+
+    def _on_log(msg: str) -> None:
+        if "f_0.pdf" in msg and "成功" in msg:
+            first_done.set()
 
     def _trigger_stop():
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
-            if (markers_dir / "f_0.done").exists() and len(list(markers_dir.glob("*.started"))) >= 1:
+            if first_done.is_set() and len(list(markers_dir.glob("*.started"))) >= 1:
                 break
             time.sleep(0.02)
         conv.stop()
@@ -1462,7 +1469,7 @@ def test_markdown_to_pdf_mid_batch_cancellation_returns_cancelled_without_orphan
     stopper.start()
 
     t0 = time.monotonic()
-    res = conv.convert(files, str(out_dir), max_workers=2)
+    res = conv.convert(files, str(out_dir), max_workers=2, on_log=_on_log)
     elapsed = time.monotonic() - t0
     stopper.join(timeout=2.0)
 
@@ -1474,8 +1481,9 @@ def test_markdown_to_pdf_mid_batch_cancellation_returns_cancelled_without_orphan
 
     # 验证所有已启动的慢子进程均已退出，无孤儿进程残留
     started_pids = [
-        int(p.read_text(encoding="utf-8").strip())
+        int(text)
         for p in markers_dir.glob("*.started")
+        if (text := p.read_text(encoding="utf-8").strip())
     ]
     assert len(started_pids) >= 1
     if os.name != "nt":
