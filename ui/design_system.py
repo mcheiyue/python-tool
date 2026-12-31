@@ -245,10 +245,12 @@ def apply_log_text_style(text_edit) -> None:
                 background-color: {Colors.surface_log()};
                 color: {Colors.text_primary()};
                 border: 1px solid {Colors.border()};
+                padding: 1px;
                 border-radius: 6px;
             }}
             TextEdit:focus {{
-                border: 1px solid {Colors.focus_ring()};
+                border: 2px solid {Colors.focus_ring()};
+                padding: 0px;
             }}
         """)
 
