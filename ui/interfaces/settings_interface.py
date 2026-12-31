@@ -189,8 +189,9 @@ class SettingsInterface(QWidget):
         self.tools_layout.setSpacing(10)
         self.vbox.addLayout(self.tools_layout)
 
-        # 安装中的 worker 必须持有到 finished（运行中的 QThread 被回收会崩进程）
+        # 安装/卸载中的 worker 必须持有到 finished（运行中的 QThread 被回收会崩进程）
         self._install_workers = []
+        self._uninstall_workers = []
         self._tool_cards = {}
         self._refresh_generation = 0
         self._pending_focus_target = None
@@ -522,26 +523,69 @@ class SettingsInterface(QWidget):
         manager.enable_tool(name)
         self.refresh_tools_ui()
 
+    @staticmethod
+    def _has_active_tool_worker(tool) -> bool:
+        for attr in ("_install_worker", "_uninstall_worker"):
+            worker = getattr(tool, attr, None)
+            if worker is not None and worker.isRunning():
+                return True
+        return False
+
     def _uninstall_tool(self, name):
         from qfluentwidgets import MessageBox
-        
+        from core import task_registry
+        from core.external_tools.base import _ToolUninstallWorker
+
         # 获取工具的显示名称
         manager = AppContainer().external_tool_manager
         tool = manager.get_tool(name)
+        if tool is None or self._has_active_tool_worker(tool):
+            return
         display_name = tool.display_name if tool else name
-        
+
         # 显示确认对话框
         title = "确认卸载"
         content = f"确定要卸载便携版组件吗？\n\n这将删除 {display_name} 的便携版文件。"
-        
+
         w = MessageBox(title, content, self)
-        if w.exec():
-            if manager.uninstall_tool(name):
+        if not w.exec():
+            return
+        if sip.isdeleted(self) or task_registry.registry.closing:
+            return
+        if self._has_active_tool_worker(tool):
+            return
+
+        try:
+            worker = _ToolUninstallWorker(manager, tool)
+        except RuntimeError:
+            return
+
+        def _on_uninstall_finished(success):
+            if sip.isdeleted(self) or task_registry.registry.closing:
+                return
+            if success:
                 self.refresh_tools_ui()
             else:
+                card = self._tool_cards.get(name)
+                if card is not None and not sip.isdeleted(card):
+                    card.setEnabled(True)
                 # 卸载失败，显示错误提示
                 error_box = MessageBox("卸载失败", f"无法卸载 {display_name}，请检查文件权限。", self)
                 error_box.exec()
+
+        def _cleanup():
+            if worker in self._uninstall_workers:
+                self._uninstall_workers.remove(worker)
+
+        worker.signals.finished.connect(_on_uninstall_finished)
+        # 持有到 finished：运行中的 QThread 被回收会崩进程
+        self._uninstall_workers.append(worker)
+        worker.finished.connect(_cleanup)
+        worker.start()
+
+        card = self._tool_cards.get(name)
+        if card is not None and not sip.isdeleted(card):
+            card.setEnabled(False)
 
     def _refresh_single_tool(self, tool_name):
         """Refresh status for a single tool (reloads entire list for simplicity)"""
@@ -574,10 +618,7 @@ class SettingsInterface(QWidget):
 
         manager = AppContainer().external_tool_manager
         tool = manager.get_tool(tool_name)
-        if tool is None:
-            return
-        previous = getattr(tool, "_install_worker", None)
-        if previous is not None and previous.isRunning():
+        if tool is None or self._has_active_tool_worker(tool):
             return
         tool.clear_cache()
 

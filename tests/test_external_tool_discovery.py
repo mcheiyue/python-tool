@@ -1053,4 +1053,163 @@ class TestPortableUninstall:
         assert tool.uninstall() is False
         assert lo_dir.exists()
 
+    @pytest.mark.parametrize(
+        ("tool_cls", "exe_name"),
+        [
+            (GhostscriptTool, "gswin64c.exe"),
+            (PandocTool, "pandoc.exe"),
+        ],
+    )
+    def test_uninstall_skips_recheck_probe_and_reinstall_even_when_stale(
+        self, tmp_path, monkeypatch, tool_cls, exe_name
+    ):
+        """卸载便携目录时不得触发 check_installed / probe_version / _install_from_package（即使 .source-id 过期）。"""
+        monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+        monkeypatch.setattr(
+            "core.utils.resource_path.get_resource_path",
+            lambda rel: str(tmp_path / "_no_internal" / rel),
+        )
+        monkeypatch.setattr("core.external_tools.base.shutil.which", lambda name: None)
+
+        tool = tool_cls()
+        tool.clear_cache()
+        install_dir = tmp_path / "libs" / tool.name
+        install_dir.mkdir(parents=True)
+        (install_dir / exe_name).write_bytes(b"fake-bin")
+        # 构造过期 .source-id 与 manifest 冲突
+        _write_manifest(tmp_path, tool.name, "ab" * 32)
+        (install_dir / ".source-id").write_text("sha256:" + "cd" * 32, encoding="utf-8")
+
+        # 预置缓存与包目录状态，验证卸载成功后一并清空
+        tool._cache = {"found": True, "path": str(install_dir / exe_name), "version": "1.0.0", "source": "portable"}
+        tool._package_dir = str(install_dir)
+        tool._package_identity = "sha256:" + "cd" * 32
+
+        def _forbid(name):
+            def _fail(*args, **kwargs):
+                raise AssertionError(f"uninstall() 不得调用 {name}")
+            return _fail
+
+        monkeypatch.setattr(tool, "check_installed", _forbid("check_installed"))
+        monkeypatch.setattr(tool, "probe_version", _forbid("probe_version"))
+        monkeypatch.setattr(tool, "_install_from_package", _forbid("_install_from_package"))
+        monkeypatch.setattr("core.tools.package_store.PackageStore.install", _forbid("PackageStore.install"))
+
+        assert tool.uninstall() is True
+        assert not install_dir.exists()
+        assert tool._cache is None
+        assert tool._package_dir is None
+        assert tool._package_identity is None
+
+    @pytest.mark.parametrize("outside_rel", ["external/pandoc", "libs_outside/pandoc", "libs"])
+    def test_uninstall_commonpath_guard_blocks_outside_exe_path(
+        self, tmp_path, monkeypatch, outside_rel
+    ):
+        """即使 _exe_in_dirs 返回 libs/ 外部或 libs/ 根目录路径，commonpath 校验仍须拒绝删除。"""
+        monkeypatch.setattr("core.utils.resource_path.get_app_root", lambda: str(tmp_path))
+        (tmp_path / "libs").mkdir(exist_ok=True)
+        outside_dir = tmp_path / outside_rel
+        outside_dir.mkdir(parents=True, exist_ok=True)
+        outside_exe = outside_dir / "pandoc.exe"
+        outside_exe.write_bytes(b"fake")
+
+        tool = PandocTool()
+        tool.clear_cache()
+        monkeypatch.setattr(tool, "_exe_in_dirs", lambda *args, **kwargs: str(outside_exe))
+
+        assert tool.uninstall() is False
+        assert outside_dir.exists()
+        assert outside_exe.exists()
+
+
+class TestToolUninstallWorker:
+    """后台卸载工作线程与安装/卸载互斥回归测试。"""
+
+    @pytest.mark.parametrize("uninstall_result", [True, False])
+    def test_uninstall_worker_emits_bool_result(self, qtbot, uninstall_result):
+        from types import SimpleNamespace
+        from core.external_tools.base import _ToolUninstallWorker
+
+        tool = _StubTool()
+        called = []
+        manager = SimpleNamespace(
+            uninstall_tool=lambda name: called.append(name) or uninstall_result
+        )
+
+        worker = _ToolUninstallWorker(manager, tool)
+        got = []
+        worker.signals.finished.connect(got.append)
+        worker.run()
+
+        assert called == [tool.name]
+        assert got == [uninstall_result]
+
+    def test_uninstall_worker_exception_degrades_to_false(self, qtbot):
+        from types import SimpleNamespace
+        from core.external_tools.base import _ToolUninstallWorker
+
+        tool = _StubTool()
+
+        def _boom(_name):
+            raise PermissionError("file locked")
+
+        manager = SimpleNamespace(uninstall_tool=_boom)
+        worker = _ToolUninstallWorker(manager, tool)
+        got = []
+        worker.signals.finished.connect(got.append)
+        worker.run()
+
+        assert got == [False]
+
+    def test_concurrent_uninstall_and_install_workers_rejected(self, qtbot, monkeypatch, pandoc_env):
+        from threading import Event
+        from types import SimpleNamespace
+        from core.external_tools.base import _ToolInstallWorker, _ToolUninstallWorker
+
+        tool, _ = pandoc_env
+
+        # 1. 卸载进行中：拒绝并发卸载与并发安装
+        u_started, u_release = Event(), Event()
+
+        def blocked_uninstall(_name):
+            u_started.set()
+            u_release.wait(timeout=5)
+            return True
+
+        manager = SimpleNamespace(uninstall_tool=blocked_uninstall)
+        u_worker = _ToolUninstallWorker(manager, tool)
+        u_worker.start()
+        try:
+            assert u_started.wait(timeout=2)
+            with pytest.raises(RuntimeError):
+                _ToolUninstallWorker(manager, tool)
+            with pytest.raises(RuntimeError):
+                _ToolInstallWorker(tool)
+        finally:
+            u_release.set()
+            assert u_worker.wait(3000)
+
+        # 等待主线程信号释放 _uninstall_worker 引用
+        qtbot.waitUntil(lambda: getattr(tool, "_uninstall_worker", None) is None, timeout=3000)
+
+        # 2. 安装进行中：拒绝并发卸载
+        i_started, i_release = Event(), Event()
+
+        def blocked_install(*args, **kwargs):
+            i_started.set()
+            i_release.wait(timeout=5)
+            return None
+
+        monkeypatch.setattr("core.tools.package_store.PackageStore.install", blocked_install)
+        i_worker = _ToolInstallWorker(tool)
+        i_worker.start()
+        try:
+            assert i_started.wait(timeout=2)
+            with pytest.raises(RuntimeError):
+                _ToolUninstallWorker(manager, tool)
+        finally:
+            i_release.set()
+            assert i_worker.wait(3000)
+
+
 
