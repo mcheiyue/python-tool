@@ -4,11 +4,9 @@ from typing import Optional
 from core.external_tools.manager import ExternalToolManager
 from core.utils.pandoc_batch import (
     PandocCancelToken,
-    PandocCancelledError,
-    allocate_isolated_media_dirs,
-    allocate_output_paths,
-    run_pandoc_batch,
-    run_pandoc_process,
+    exec_pandoc_command,
+    is_pandoc_tool_available,
+    run_converter_pandoc_batch,
 )
 from core.utils.subprocess_paths import (
     normalize_optional_subprocess_path,
@@ -43,7 +41,7 @@ class WordConverter:
 
     def is_pandoc_available(self) -> bool:
         """检查 Pandoc 是否可用"""
-        return self.pandoc_tool.check_installed()
+        return is_pandoc_tool_available(self.pandoc_tool)
 
     def _exec_pandoc(
         self,
@@ -53,33 +51,14 @@ class WordConverter:
         pandoc_path: Optional[str] = None,
         cancel_token: Optional[PandocCancelToken] = None,
     ) -> bool:
-        resolved_path = pandoc_path
-        if resolved_path is None:
-            if self.pandoc_tool is None:
-                return False
-            resolved_path = self.pandoc_tool.get_path()
-        if not resolved_path:
-            return False
-
-        result = run_pandoc_process(
-            [resolved_path, *args],
+        return exec_pandoc_command(
+            self.pandoc_tool,
+            args,
+            on_log=on_log,
+            pandoc_path=pandoc_path,
             cancel_token=cancel_token,
-            hide_window=True,
             legacy_check_mode=True,
         )
-        if result.cancelled:
-            if cancel_token is not None:
-                raise PandocCancelledError()
-            return False
-        if result.error is not None:
-            if on_log:
-                on_log(f"Pandoc Execution Error: {result.error}")
-            return False
-        if result.returncode != 0:
-            if on_log:
-                on_log(f"Pandoc Error: {result.stderr}")
-            return False
-        return True
 
     def _run_batch(
         self,
@@ -96,14 +75,7 @@ class WordConverter:
         max_workers: Optional[int] = None,
         isolate_media: bool = False,
     ):
-        if not self.is_pandoc_available():
-            if on_log:
-                on_log(missing_pandoc_msg)
-            if on_finished:
-                on_finished(0, len(files))
-            return
-
-        pandoc_path = self.pandoc_tool.get_path()
+        pandoc_path = self.pandoc_tool.get_path() if self.is_pandoc_available() else None
         if not pandoc_path:
             if on_log:
                 on_log(missing_pandoc_msg)
@@ -117,43 +89,20 @@ class WordConverter:
         if on_log:
             on_log(f"开始 {task_label} 转换任务，共 {len(files)} 个文件")
 
-        out_paths = allocate_output_paths(files, output_dir, output_ext)
-
-        if isolate_media and len(files) > 1:
-            media_dirs: list[Optional[str]] = list(allocate_isolated_media_dirs(out_paths))
-        else:
-            media_dirs = [None] * len(files)
-
-        tasks = list(zip(files, out_paths, media_dirs))
-
-        def worker(task, item_log_cb, token: PandocCancelToken):
-            file_path, out_path, media_dir = task
-            file_name = os.path.basename(file_path)
-            last_msg = None
-
-            def item_log(msg: str):
-                nonlocal last_msg
-                last_msg = msg
-                item_log_cb(msg)
-
-            ok = convert_single(file_path, out_path, item_log, pandoc_path, media_dir, token)
-            if token.is_cancelled():
-                raise PandocCancelledError()
-            if not ok:
-                raise RuntimeError(last_msg or f"转换失败: {file_name}")
-            item_log_cb(f"✅ 成功: {file_name} -> {os.path.basename(out_path)}")
-
         try:
-            run_pandoc_batch(
-                tasks,
-                worker,
-                max_workers=max_workers,
+            run_converter_pandoc_batch(
+                files,
+                output_dir,
+                output_ext,
+                convert_single,
+                pandoc_path=pandoc_path,
                 cancel_token=cancel_token,
                 should_stop=lambda: not self._is_running,
                 on_log=on_log,
                 on_progress=on_progress,
                 on_finished=on_finished,
-                item_label=lambda task: os.path.basename(task[0]),
+                max_workers=max_workers,
+                isolate_media=isolate_media,
             )
         finally:
             self._is_running = False

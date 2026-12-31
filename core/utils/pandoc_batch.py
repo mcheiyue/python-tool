@@ -540,3 +540,135 @@ def run_pandoc_batch(
         on_finished(success, fail)
 
     return success, fail
+
+
+def is_pandoc_tool_available(tool: object, *, check_disabled: bool = True) -> bool:
+    """检查 Pandoc 工具是否已安装且未被禁用（兼容省略 ``is_disabled`` 的精简测试桩）。"""
+    if tool is None or not tool.check_installed():
+        return False
+    return not (check_disabled and getattr(tool, "is_disabled", False))
+
+
+def exec_pandoc_command(
+    pandoc_tool: object,
+    args: Sequence[str],
+    *,
+    on_log: Optional[Callable[[str], None]] = None,
+    pandoc_path: Optional[str] = None,
+    cancel_token: Optional[PandocCancelToken] = None,
+    timeout: Optional[float] = None,
+    hide_window: bool = True,
+    legacy_check_mode: bool = False,
+    timeout_message: Optional[str] = None,
+    execution_error_prefix: str = "Pandoc Execution Error: ",
+    process_error_prefix: str = "Pandoc Error: ",
+    error_logger: Optional[Callable[[str], None]] = None,
+) -> bool:
+    """解析 Pandoc 路径并执行单次命令，统一处理取消、超时、异常与非零返回码。"""
+    resolved_path = pandoc_path if pandoc_path is not None else (
+        pandoc_tool.get_path() if pandoc_tool is not None else None
+    )
+    if not resolved_path:
+        return False
+
+    result = run_pandoc_process(
+        [resolved_path, *args],
+        timeout=timeout,
+        cancel_token=cancel_token,
+        hide_window=hide_window,
+        legacy_check_mode=legacy_check_mode,
+    )
+    if result.cancelled:
+        if cancel_token is not None:
+            raise PandocCancelledError()
+        return False
+    if result.timed_out:
+        if on_log:
+            on_log(timeout_message if timeout_message is not None else f"{execution_error_prefix}{result.error or 'timeout'}")
+        if error_logger is not None:
+            error_logger("Pandoc conversion timeout")
+        return False
+    if result.error is not None:
+        if on_log:
+            on_log(f"{execution_error_prefix}{result.error}")
+        if error_logger is not None:
+            error_logger(f"Pandoc execution error: {result.error}")
+        return False
+    if result.returncode != 0:
+        if on_log:
+            on_log(f"{process_error_prefix}{result.stderr}")
+        if error_logger is not None:
+            error_logger(f"Pandoc error: {result.stderr}")
+        return False
+    return True
+
+
+def run_converter_pandoc_batch(
+    files: Sequence[str],
+    output_dir: Optional[str],
+    output_ext: str,
+    convert_item: Callable[[str, str, Callable[[str], None], str, Optional[str], PandocCancelToken], bool],
+    *,
+    pandoc_path: str,
+    cancel_token: Optional[PandocCancelToken] = None,
+    should_stop: Optional[Callable[[], bool]] = None,
+    on_log: Optional[Callable[[str], None]] = None,
+    on_progress: Optional[Callable[[int, int, str], None]] = None,
+    on_finished: Optional[Callable[[int, int], None]] = None,
+    max_workers: Optional[int] = None,
+    isolate_media: bool = False,
+    success_arrow: str = "->",
+    on_item_success: Optional[Callable[[str, str], None]] = None,
+    on_item_error: Optional[Callable[[str, Exception], None]] = None,
+    batch_runner: Optional[Callable[..., Tuple[int, int]]] = None,
+) -> Tuple[int, int]:
+    """为 Pandoc 转换器编排输出路径分配、媒体目录隔离与单文件错误/取消包装。"""
+    out_paths = allocate_output_paths(files, output_dir, output_ext)
+    media_dirs: List[Optional[str]] = (
+        list(allocate_isolated_media_dirs(out_paths))
+        if isolate_media and len(files) > 1
+        else [None] * len(files)
+    )
+    tasks = list(zip(files, out_paths, media_dirs))
+
+    def worker(task: Tuple[str, str, Optional[str]], item_log_cb: Callable[[str], None], token: PandocCancelToken) -> None:
+        file_path, out_path, media_dir = task
+        file_name = os.path.basename(file_path)
+        last_msg: Optional[str] = None
+
+        def item_log(msg: str) -> None:
+            nonlocal last_msg
+            last_msg = msg
+            item_log_cb(msg)
+
+        try:
+            ok = convert_item(file_path, out_path, item_log, pandoc_path, media_dir, token)
+        except PandocCancelledError:
+            raise
+        except Exception as exc:
+            if on_item_error is not None:
+                on_item_error(file_name, exc)
+            raise
+
+        if token.is_cancelled():
+            raise PandocCancelledError()
+        if not ok:
+            raise RuntimeError(last_msg or f"转换失败: {file_name}")
+
+        item_log_cb(f"✅ 成功: {file_name} {success_arrow} {os.path.basename(out_path)}")
+        if on_item_success is not None:
+            on_item_success(file_name, out_path)
+
+    runner = batch_runner if batch_runner is not None else run_pandoc_batch
+    return runner(
+        tasks,
+        worker,
+        max_workers=max_workers,
+        cancel_token=cancel_token,
+        should_stop=should_stop,
+        on_log=on_log,
+        on_progress=on_progress,
+        on_finished=on_finished,
+        item_label=lambda task: os.path.basename(task[0]),
+    )
+

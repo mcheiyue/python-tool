@@ -1552,4 +1552,215 @@ def test_markdown_to_pdf_parallel_speedup_benchmark(tmp_path, monkeypatch):
     assert parallel_elapsed < serial_elapsed
 
 
+# ---------- 10. 共享组合式辅助函数与转换器契约 ----------
+
+
+def test_is_pandoc_tool_available_handles_disabled_and_minimal_stubs():
+    class _MinimalStub:
+        def __init__(self, installed: bool):
+            self._installed = installed
+
+        def check_installed(self) -> bool:
+            return self._installed
+
+    assert pandoc_batch.is_pandoc_tool_available(None) is False
+    assert pandoc_batch.is_pandoc_tool_available(_MinimalStub(False)) is False
+    assert pandoc_batch.is_pandoc_tool_available(_MinimalStub(True)) is True
+
+    disabled_tool = _CountingPandocTool(installed=True)
+    disabled_tool.is_disabled = True
+    assert pandoc_batch.is_pandoc_tool_available(disabled_tool) is False
+    assert pandoc_batch.is_pandoc_tool_available(disabled_tool, check_disabled=False) is True
+
+    enabled_tool = _CountingPandocTool(installed=True)
+    assert pandoc_batch.is_pandoc_tool_available(enabled_tool) is True
+
+
+def test_exec_pandoc_command_handles_paths_cancellation_timeout_and_errors(monkeypatch):
+    # 缺少工具或路径时不启动子进程
+    called = False
+
+    def _forbid_run(*args, **kwargs):
+        nonlocal called
+        called = True
+        return pandoc_batch.PandocExecResult(returncode=0, stderr="")
+
+    monkeypatch.setattr(pandoc_batch, "run_pandoc_process", _forbid_run)
+    assert pandoc_batch.exec_pandoc_command(None, ["-v"]) is False
+    assert pandoc_batch.exec_pandoc_command(_CountingPandocTool(path=""), ["-v"]) is False
+    assert called is False
+
+    # 取消语义：有 cancel_token 时重抛 PandocCancelledError，无 token 时返回 False
+    monkeypatch.setattr(
+        pandoc_batch,
+        "run_pandoc_process",
+        lambda *a, **kw: pandoc_batch.PandocExecResult(returncode=None, stderr="", cancelled=True),
+    )
+    assert pandoc_batch.exec_pandoc_command(_CountingPandocTool(), ["-v"]) is False
+    with pytest.raises(pandoc_batch.PandocCancelledError):
+        pandoc_batch.exec_pandoc_command(
+            _CountingPandocTool(), ["-v"], cancel_token=PandocCancelToken()
+        )
+
+    # 超时、执行异常、非零退出码均保留前缀并触发 error_logger
+    logs: list[str] = []
+    err_logs: list[str] = []
+    monkeypatch.setattr(
+        pandoc_batch,
+        "run_pandoc_process",
+        lambda *a, **kw: pandoc_batch.PandocExecResult(
+            returncode=None, stderr="", timed_out=True, error="转换超时 (>120秒)"
+        ),
+    )
+    assert (
+        pandoc_batch.exec_pandoc_command(
+            _CountingPandocTool(),
+            ["in.md"],
+            on_log=logs.append,
+            timeout=120,
+            timeout_message="错误: 转换超时（超过 2 分钟）",
+            error_logger=err_logs.append,
+        )
+        is False
+    )
+    assert logs == ["错误: 转换超时（超过 2 分钟）"]
+    assert err_logs == ["Pandoc conversion timeout"]
+
+    logs.clear()
+    err_logs.clear()
+    monkeypatch.setattr(
+        pandoc_batch,
+        "run_pandoc_process",
+        lambda *a, **kw: pandoc_batch.PandocExecResult(
+            returncode=None, stderr="", error="permission denied"
+        ),
+    )
+    assert (
+        pandoc_batch.exec_pandoc_command(
+            _CountingPandocTool(),
+            ["in.md"],
+            on_log=logs.append,
+            execution_error_prefix="执行异常: ",
+            error_logger=err_logs.append,
+        )
+        is False
+    )
+    assert logs == ["执行异常: permission denied"]
+    assert err_logs == ["Pandoc execution error: permission denied"]
+
+    logs.clear()
+    err_logs.clear()
+    monkeypatch.setattr(
+        pandoc_batch,
+        "run_pandoc_process",
+        lambda *a, **kw: pandoc_batch.PandocExecResult(returncode=1, stderr="bad syntax"),
+    )
+    assert (
+        pandoc_batch.exec_pandoc_command(
+            _CountingPandocTool(),
+            ["in.md"],
+            on_log=logs.append,
+            process_error_prefix="Pandoc Error: ",
+            error_logger=err_logs.append,
+        )
+        is False
+    )
+    assert logs == ["Pandoc Error: bad syntax"]
+    assert err_logs == ["Pandoc error: bad syntax"]
+
+
+def test_run_converter_pandoc_batch_wraps_errors_media_and_hooks(tmp_path):
+    files = [str(tmp_path / "ok.md"), str(tmp_path / "fail_msg.md"), str(tmp_path / "fail_raw.md"), str(tmp_path / "boom.md")]
+    seen_media: list[str | None] = []
+    success_items: list[tuple[str, str]] = []
+    error_items: list[tuple[str, str]] = []
+    logs: list[str] = []
+    finished: list[tuple[int, int]] = []
+
+    def _convert(src, dst, item_log, ppath, media_dir, token):
+        assert ppath == "/fake/pandoc"
+        seen_media.append(media_dir)
+        name = Path(src).name
+        if name == "ok.md":
+            return True
+        if name == "fail_msg.md":
+            item_log("自定义失败原因")
+            return False
+        if name == "fail_raw.md":
+            return False
+        raise ValueError("unexpected crash")
+
+    res = pandoc_batch.run_converter_pandoc_batch(
+        files,
+        str(tmp_path / "out"),
+        ".pdf",
+        _convert,
+        pandoc_path="/fake/pandoc",
+        max_workers=1,
+        isolate_media=True,
+        success_arrow="→",
+        on_log=logs.append,
+        on_finished=lambda s, f: finished.append((s, f)),
+        on_item_success=lambda name, out: success_items.append((name, Path(out).name)),
+        on_item_error=lambda name, exc: error_items.append((name, str(exc))),
+    )
+    assert res == (1, 3)
+    assert finished == [(1, 3)]
+    assert all(m is not None for m in seen_media)
+    assert success_items == [("ok.md", "ok.pdf")]
+    assert error_items == [("boom.md", "unexpected crash")]
+    assert any("✅ 成功: ok.md → ok.pdf" in m for m in logs)
+    assert any("自定义失败原因" in m for m in logs)
+    assert any("转换失败: fail_raw.md" in m for m in logs)
+
+
+def test_converter_init_disabled_check_and_pdf_localized_logging(tmp_path, monkeypatch):
+    # 三个转换器初始化 _is_running 均为 False
+    assert WordConverter()._is_running is False
+    assert MarkdownConverter()._is_running is False
+    assert PandocMarkdownToPdf()._is_running is False
+
+    # WordConverter 与 MarkdownConverter 均尊重 is_disabled，同时兼容精简替身
+    disabled_tool = _CountingPandocTool(installed=True)
+    disabled_tool.is_disabled = True
+    for conv in (WordConverter(), MarkdownConverter()):
+        conv.pandoc_tool = disabled_tool
+        assert conv.is_pandoc_available() is False
+
+    # PandocMarkdownToPdf._convert_single 保留 120 秒超时、中文日志与 AppLogger 调用
+    captured_timeouts: list[float | None] = []
+
+    def _fake_timeout(cmd, **kwargs):
+        captured_timeouts.append(kwargs.get("timeout"))
+        return pandoc_batch.PandocExecResult(
+            returncode=None, stderr="", timed_out=True, error="转换超时 (>120秒)"
+        )
+
+    monkeypatch.setattr(pandoc_batch, "run_pandoc_process", _fake_timeout)
+    pdf_conv = PandocMarkdownToPdf()
+    pdf_conv.pandoc_tool = _CountingPandocTool()
+    app_errors: list[str] = []
+    monkeypatch.setattr(pdf_conv.logger, "error", app_errors.append)
+
+    logs: list[str] = []
+    src = tmp_path / "doc.md"
+    src.write_text("# hi\n", encoding="utf-8")
+    ok = pdf_conv._convert_single(
+        str(src),
+        str(tmp_path / "doc.pdf"),
+        enable_math=False,
+        enable_highlight=False,
+        pdf_engine="xelatex",
+        template=None,
+        log=logs.append,
+        pandoc_path="/fake/pandoc",
+        skip_engine_check=True,
+    )
+    assert ok is False
+    assert captured_timeouts == [120]
+    assert logs == ["错误: 转换超时（超过 2 分钟）"]
+    assert app_errors == ["Pandoc conversion timeout"]
+
+
+
 
