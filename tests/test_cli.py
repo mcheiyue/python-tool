@@ -1299,3 +1299,160 @@ def test_cli_markdown_to_pdf_json_is_ascii(tmp_path):
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.strip().isascii()
     assert json.loads(completed.stdout)["status"] == "success"
+
+
+def test_cli_markdown_to_pdf_pandoc_batch_probes_o1(tmp_path, monkeypatch):
+    import shutil
+    import types
+    from app.cli import _execute, build_parser
+    from core.plugins import PluginManager
+    from core.plugins.pandoc_plugin import PandocPlugin
+
+    class _CountingTool:
+        name = "pandoc"
+
+        def __init__(self):
+            self.is_available_calls = 0
+            self.get_executable_path_calls = 0
+
+        def is_available(self) -> bool:
+            self.is_available_calls += 1
+            return True
+
+        def get_executable_path(self) -> str:
+            self.get_executable_path_calls += 1
+            return "/fake/pandoc"
+
+        def get_version(self) -> str:
+            return "3.1.0"
+
+    tool = _CountingTool()
+
+    class _FakeToolManager:
+        def get_tool(self, name: str):
+            return tool if name == "pandoc" else None
+
+    class _FakeAppContainer:
+        external_tool_manager = _FakeToolManager()
+
+    fake_container_mod = types.ModuleType("app.container")
+    fake_container_mod.AppContainer = _FakeAppContainer
+    monkeypatch.setitem(sys.modules, "app.container", fake_container_mod)
+
+    which_calls: list[str] = []
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: (which_calls.append(name), "/usr/bin/xelatex" if name == "xelatex" else None)[1],
+    )
+
+    helper = tmp_path / "fake_pandoc_cli.py"
+    helper.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "data = sys.stdin.read()\n"
+        "out_path = Path(args[args.index('-o') + 1])\n"
+        "out_path.write_text('PDF:' + data.strip(), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    orig_popen = subprocess.Popen
+
+    def _redirect_popen(cmd, *args, **kwargs):
+        return orig_popen([sys.executable, str(helper), *cmd[1:]], *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", _redirect_popen)
+
+    # 隔离 PluginManager，仅注册一个全新的 PandocPlugin
+    fresh_plugin = PandocPlugin()
+    monkeypatch.setattr(
+        PluginManager,
+        "get_preferred_plugin",
+        lambda self, cap, config=None: fresh_plugin if (cap == "markdown_to_pdf" and fresh_plugin.is_available) else None,
+    )
+
+    sources = []
+    for i in range(16):
+        src = tmp_path / f"doc_{i:02d}.md"
+        src.write_text(f"# Doc {i}\n", encoding="utf-8")
+        sources.append(str(src))
+
+    out_dir = tmp_path / "pdf_out"
+    args = build_parser().parse_args(
+        ["text-markdown-to-pdf", *sources, "-o", str(out_dir), "--engine", "pandoc", "--json"]
+    )
+    result = _execute(args, lambda: False)
+
+    assert result.status.value == "success"
+    assert result.succeeded == 16
+    assert result.failed == 0
+    assert result.data == {"engine": "pandoc"}
+    assert result.outputs == tuple(str(out_dir / f"doc_{i:02d}.pdf") for i in range(16))
+    assert tool.is_available_calls == 1, f"tool.is_available 应仅调用 1 次，实际 {tool.is_available_calls}"
+    assert tool.get_executable_path_calls == 1, f"tool.get_executable_path 应仅调用 1 次，实际 {tool.get_executable_path_calls}"
+    assert which_calls == ["xelatex"], f"shutil.which 应仅探测 1 次，实际 {which_calls}"
+
+
+def test_cli_markdown_to_pdf_required_pandoc_unavailable_single_probe_fails_fast(tmp_path, monkeypatch):
+    import shutil
+    import types
+    from app.cli import _execute, build_parser
+    from core.plugins import PluginManager
+    from core.plugins.pandoc_plugin import PandocPlugin
+
+    class _CountingTool:
+        name = "pandoc"
+
+        def __init__(self):
+            self.is_available_calls = 0
+
+        def is_available(self) -> bool:
+            self.is_available_calls += 1
+            return True
+
+        def get_executable_path(self) -> str:
+            return "/fake/pandoc"
+
+        def get_version(self) -> str:
+            return "3.1.0"
+
+    tool = _CountingTool()
+
+    class _FakeToolManager:
+        def get_tool(self, name: str):
+            return tool if name == "pandoc" else None
+
+    class _FakeAppContainer:
+        external_tool_manager = _FakeToolManager()
+
+    fake_container_mod = types.ModuleType("app.container")
+    fake_container_mod.AppContainer = _FakeAppContainer
+    monkeypatch.setitem(sys.modules, "app.container", fake_container_mod)
+
+    which_calls: list[str] = []
+    monkeypatch.setattr(shutil, "which", lambda name: (which_calls.append(name), None)[1])
+
+    fresh_plugin = PandocPlugin()
+    monkeypatch.setattr(
+        PluginManager,
+        "get_preferred_plugin",
+        lambda self, cap, config=None: fresh_plugin if (cap == "markdown_to_pdf" and fresh_plugin.is_available) else None,
+    )
+
+    sources = []
+    for i in range(4):
+        src = tmp_path / f"missing_{i}.md"
+        src.write_text(f"# Missing {i}\n", encoding="utf-8")
+        sources.append(str(src))
+
+    args = build_parser().parse_args(
+        ["text-markdown-to-pdf", *sources, "--engine", "pandoc", "--json"]
+    )
+    result = _execute(args, lambda: False)
+
+    assert result.status.value == "failed"
+    assert result.failed == 4
+    assert "--engine builtin" in result.message
+    assert tool.is_available_calls == 1
+    assert which_calls == ["xelatex", "pdflatex", "wkhtmltopdf"]
+

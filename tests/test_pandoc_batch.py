@@ -1085,3 +1085,463 @@ def test_stop_returns_promptly_when_subprocess_ignores_sigterm(tmp_path, monkeyp
     assert any("任务停止" in m for m in logs)
 
 
+# ---------- 9. PandocPlugin 单次探测与 MarkdownToPdf 有界并行批处理 ----------
+
+
+class _SimplePluginManager:
+    """仅提供 get_preferred_plugin 契约的轻量插件管理器替身。"""
+
+    def __init__(self, plugin):
+        self._plugin = plugin
+        self.preferred_calls = 0
+
+    def get_preferred_plugin(self, capability: str, config=None):
+        self.preferred_calls += 1
+        if capability != "markdown_to_pdf" or self._plugin is None:
+            return None
+        if getattr(self._plugin, "is_available", True):
+            return self._plugin
+        return None
+
+
+def _install_fake_container_tool(monkeypatch, tool) -> None:
+    import types
+
+    class _FakeToolManager:
+        def get_tool(self, name: str):
+            return tool if name == "pandoc" else None
+
+    class _FakeAppContainer:
+        external_tool_manager = _FakeToolManager()
+
+    fake_mod = types.ModuleType("app.container")
+    fake_mod.AppContainer = _FakeAppContainer
+    monkeypatch.setitem(sys.modules, "app.container", fake_mod)
+
+
+class _CountingPluginTool:
+    """不实现 get_status_info，直接统计 tool.is_available 与 get_executable_path 调用次数。"""
+
+    name = "pandoc"
+
+    def __init__(self, *, available: bool = True, exe_path: str = "/fake/pandoc"):
+        self._available = available
+        self._exe_path = exe_path
+        self.is_available_calls = 0
+        self.get_executable_path_calls = 0
+        self.get_version_calls = 0
+
+    def is_available(self) -> bool:
+        self.is_available_calls += 1
+        return self._available
+
+    def get_executable_path(self) -> str:
+        self.get_executable_path_calls += 1
+        return self._exe_path
+
+    def get_version(self) -> str:
+        self.get_version_calls += 1
+        return "3.1.0"
+
+
+def test_pandoc_plugin_resolve_pdf_runtime_priority_and_single_probe(monkeypatch):
+    from core.plugins.pandoc_plugin import PandocPdfResolution, PandocPlugin
+
+    # 1) 按 xelatex > pdflatex > wkhtmltopdf 优先级探测
+    for available_engines, expected_engine, expected_which in (
+        ({"xelatex", "pdflatex", "wkhtmltopdf"}, "xelatex", ["xelatex"]),
+        ({"pdflatex", "wkhtmltopdf"}, "pdflatex", ["xelatex", "pdflatex"]),
+        ({"wkhtmltopdf"}, "wkhtmltopdf", ["xelatex", "pdflatex", "wkhtmltopdf"]),
+        (set(), None, ["xelatex", "pdflatex", "wkhtmltopdf"]),
+    ):
+        tool = _CountingPluginTool(available=True, exe_path="/opt/pandoc")
+        _install_fake_container_tool(monkeypatch, tool)
+        which_calls: list[str] = []
+        monkeypatch.setattr(
+            shutil,
+            "which",
+            lambda name, avail=available_engines, calls=which_calls: (
+                calls.append(name),
+                f"/usr/bin/{name}" if name in avail else None,
+            )[1],
+        )
+
+        plugin = PandocPlugin()
+        res = plugin.resolve_pdf_runtime()
+        assert res == PandocPdfResolution(
+            available=True,
+            pandoc_exe="/opt/pandoc",
+            pdf_engine=expected_engine,
+        )
+        assert res.ready is (expected_engine is not None)
+        assert tool.is_available_calls == 1
+        assert tool.get_executable_path_calls == 1
+        assert which_calls == expected_which
+
+    # 2) Pandoc 不可用时立即返回，不触发路径查找或 PATH 扫描
+    tool_missing = _CountingPluginTool(available=False)
+    _install_fake_container_tool(monkeypatch, tool_missing)
+    which_calls = []
+    monkeypatch.setattr(shutil, "which", lambda name: (which_calls.append(name), "/usr/bin/xelatex")[1])
+
+    plugin_missing = PandocPlugin()
+    res_missing = plugin_missing.resolve_pdf_runtime()
+    assert res_missing == PandocPdfResolution(available=False, pandoc_exe=None, pdf_engine=None)
+    assert res_missing.ready is False
+    assert tool_missing.is_available_calls == 1
+    assert tool_missing.get_executable_path_calls == 0
+    assert which_calls == []
+
+
+def test_pandoc_plugin_convert_preresolved_skips_probes_and_preserves_cli_args(monkeypatch, tmp_path):
+    from core.plugins.pandoc_plugin import PandocPlugin
+
+    tool = _CountingPluginTool(available=True, exe_path="/opt/pandoc")
+    _install_fake_container_tool(monkeypatch, tool)
+    which_calls: list[str] = []
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: (which_calls.append(name), "/usr/bin/xelatex" if name == "xelatex" else None)[1],
+    )
+
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, **kwargs):
+        recorded_cmds.append(list(cmd))
+        out_path = cmd[cmd.index("-o") + 1]
+        Path(out_path).write_bytes(b"%PDF-1.4\n")
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    plugin = PandocPlugin()
+    for engine, expected_tail in (
+        ("xelatex", ["--pdf-engine=xelatex", "-V", "CJKmainfont=Microsoft YaHei"]),
+        ("pdflatex", []),
+        ("wkhtmltopdf", ["--pdf-engine=wkhtmltopdf"]),
+    ):
+        out = tmp_path / f"out_{engine}.pdf"
+        ok = plugin.convert(
+            "# Hello",
+            output_format="pdf",
+            output_path=str(out),
+            pandoc_exe="/pre/pandoc",
+            pdf_engine=engine,
+            skip_availability_check=True,
+        )
+        assert ok is True
+        cmd = recorded_cmds[-1]
+        assert cmd[:5] == ["/pre/pandoc", "-f", "markdown", "-t", "pdf"]
+        assert cmd[5:-2] == expected_tail
+        assert cmd[-2:] == ["-o", str(out)]
+
+    # 预解析调用不得触发任何探测
+    assert tool.is_available_calls == 0
+    assert tool.get_executable_path_calls == 0
+    assert which_calls == []
+
+    # 单文件兼容调用（不传预解析参数）仍正常探测并生成相同参数
+    out_single = tmp_path / "single.pdf"
+    assert plugin.convert("# Single", output_format="pdf", output_path=str(out_single)) is True
+    assert tool.is_available_calls == 1
+    assert which_calls == ["xelatex"]
+    assert "--pdf-engine=xelatex" in recorded_cmds[-1]
+    assert "-V" in recorded_cmds[-1]
+    assert "CJKmainfont=Microsoft YaHei" in recorded_cmds[-1]
+
+
+def test_markdown_to_pdf_serial_fallback_for_single_file_and_max_workers_one(tmp_path, monkeypatch):
+    from core.features.text.markdown_to_pdf import MarkdownToPdf
+    from core.plugins.pandoc_plugin import PandocPlugin
+
+    helper = tmp_path / "fake_pandoc_stdin.py"
+    helper.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "data = sys.stdin.read()\n"
+        "out_path = Path(args[args.index('-o') + 1])\n"
+        "out_path.write_text('PDF:' + data.strip(), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    _install_fake_pandoc_subprocess(monkeypatch, helper)
+
+    tool = _CountingPluginTool(available=True, exe_path="/fake/pandoc")
+    _install_fake_container_tool(monkeypatch, tool)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/xelatex" if name == "xelatex" else None)
+
+    def _forbid_pool(*args, **kwargs):
+        raise AssertionError("单文件或 max_workers == 1 时不应创建 ThreadPoolExecutor")
+
+    monkeypatch.setattr(pandoc_batch, "ThreadPoolExecutor", _forbid_pool)
+
+    files = []
+    for i in range(3):
+        p = tmp_path / f"doc_{i}.md"
+        p.write_text(f"# Doc {i}\n", encoding="utf-8")
+        files.append(str(p))
+
+    out_single = tmp_path / "out_single"
+    conv = MarkdownToPdf(_SimplePluginManager(PandocPlugin()))
+    res_single = conv.convert([files[0]], str(out_single), max_workers=4)
+    assert res_single.ok is True
+    assert conv.engine == "pandoc"
+    assert res_single.outputs == (str(out_single / "doc_0.pdf"),)
+    assert res_single.succeeded == 1
+    assert res_single.failed == 0
+
+    out_serial = tmp_path / "out_serial"
+    res_serial = conv.convert(files, str(out_serial), max_workers=1)
+    assert res_serial.ok is True
+    assert res_serial.outputs == tuple(str(out_serial / f"doc_{i}.pdf") for i in range(3))
+    assert res_serial.succeeded == 3
+    assert res_serial.failed == 0
+
+
+def test_markdown_to_pdf_parallel_deterministic_order_and_coordinator_callbacks(tmp_path, monkeypatch):
+    from core.features.text.markdown_to_pdf import MarkdownToPdf
+    from core.plugins.pandoc_plugin import PandocPlugin
+
+    # 靠前的文件故意更慢，验证输出顺序仍严格按输入顺序收集
+    helper = tmp_path / "fake_pandoc_order.py"
+    helper.write_text(
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "data = sys.stdin.read()\n"
+        "out_path = Path(args[args.index('-o') + 1])\n"
+        "idx = int(out_path.stem.split('_')[-1])\n"
+        "time.sleep(0.015 * (6 - idx))\n"
+        "if 'FAIL_ME' in data:\n"
+        "    sys.stderr.write('simulated error\\n')\n"
+        "    sys.exit(1)\n"
+        "out_path.write_text(f'PDF:{idx}:{data.strip()}', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    _install_fake_pandoc_subprocess(monkeypatch, helper)
+
+    tool = _CountingPluginTool(available=True, exe_path="/fake/pandoc")
+    _install_fake_container_tool(monkeypatch, tool)
+    which_calls: list[str] = []
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: (which_calls.append(name), "/usr/bin/xelatex" if name == "xelatex" else None)[1],
+    )
+
+    files = []
+    for i in range(6):
+        p = tmp_path / f"item_{i}.md"
+        p.write_text("FAIL_ME\n" if i == 3 else f"# Item {i}\n", encoding="utf-8")
+        files.append(str(p))
+
+    out_dir = tmp_path / "out_parallel"
+    coord_tid = threading.get_ident()
+    log_tids: set[int] = set()
+    progress_tids: set[int] = set()
+    logs: list[str] = []
+    progress: list[tuple[int, int, str]] = []
+
+    def _on_log(msg: str) -> None:
+        log_tids.add(threading.get_ident())
+        logs.append(msg)
+
+    def _on_progress(cur: int, tot: int, msg: str) -> None:
+        progress_tids.add(threading.get_ident())
+        progress.append((cur, tot, msg))
+
+    pm = _SimplePluginManager(PandocPlugin())
+    conv = MarkdownToPdf(pm)
+    res = conv.convert(
+        files,
+        str(out_dir),
+        max_workers=4,
+        on_log=_on_log,
+        on_progress=_on_progress,
+    )
+
+    assert conv.engine == "pandoc"
+    assert res.status.value == "failed"
+    assert res.succeeded == 5
+    assert res.failed == 1
+    assert res.outputs == tuple(str(out_dir / f"item_{i}.pdf") for i in (0, 1, 2, 4, 5))
+    assert log_tids == {coord_tid}, "on_log 回调必须全部在协调线程触发"
+    assert progress_tids == {coord_tid}, "on_progress 回调必须全部在协调线程触发"
+    assert progress[0][:2] == (0, 6)
+    assert progress[-1] == (6, 6, "完成")
+    assert pm.preferred_calls == 1
+    assert tool.is_available_calls == 1
+    assert tool.get_executable_path_calls == 1
+    assert which_calls == ["xelatex"]
+
+
+def test_markdown_to_pdf_custom_plugin_dispatch_preserved(tmp_path):
+    from core.features.text.markdown_to_pdf import MarkdownToPdf
+
+    class _CustomPdfPlugin:
+        display_name = "Custom PDF Plugin"
+        is_available = True
+        has_pdf_engine = True
+
+        def __init__(self):
+            self.calls: list[tuple[str, str]] = []
+
+        def convert(self, content: str, output_format: str = "pdf", output_path: str = None):
+            assert output_format == "pdf"
+            Path(output_path).write_text("CUSTOM:" + content.strip(), encoding="utf-8")
+            self.calls.append((content.strip(), output_path))
+            return True
+
+    files = []
+    for i in range(3):
+        p = tmp_path / f"c_{i}.md"
+        p.write_text(f"hello {i}\n", encoding="utf-8")
+        files.append(str(p))
+
+    custom = _CustomPdfPlugin()
+    conv = MarkdownToPdf(_SimplePluginManager(custom))
+    res = conv.convert(files, str(tmp_path / "custom_out"), max_workers=2)
+
+    assert res.ok is True
+    assert conv.engine == "pandoc"
+    assert res.succeeded == 3
+    assert res.failed == 0
+    assert res.outputs == tuple(str(tmp_path / "custom_out" / f"c_{i}.pdf") for i in range(3))
+    assert len(custom.calls) == 3
+
+
+def test_markdown_to_pdf_mid_batch_cancellation_returns_cancelled_without_orphans(tmp_path, monkeypatch):
+    from core.features.text.markdown_to_pdf import MarkdownToPdf
+    from core.plugins.pandoc_plugin import PandocPlugin
+
+    markers_dir = tmp_path / "md_cancel_markers"
+    markers_dir.mkdir()
+
+    helper = tmp_path / "fake_pandoc_cancel_md.py"
+    helper.write_text(
+        "import os, sys, time\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "data = sys.stdin.read()\n"
+        "out_path = Path(args[args.index('-o') + 1])\n"
+        "marker_dir = Path(os.environ['PYTOOL_MD_CANCEL_MARKER_DIR'])\n"
+        "if 'FAST' in data:\n"
+        "    out_path.write_text('PDF:FAST', encoding='utf-8')\n"
+        "    (marker_dir / (out_path.stem + '.done')).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "else:\n"
+        "    (marker_dir / (out_path.stem + '.started')).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "    time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTOOL_MD_CANCEL_MARKER_DIR", str(markers_dir))
+    _install_fake_pandoc_subprocess(monkeypatch, helper)
+
+    tool = _CountingPluginTool(available=True, exe_path="/fake/pandoc")
+    _install_fake_container_tool(monkeypatch, tool)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/xelatex" if name == "xelatex" else None)
+
+    files = []
+    for i in range(6):
+        p = tmp_path / f"f_{i}.md"
+        p.write_text("FAST\n" if i == 0 else f"SLOW {i}\n", encoding="utf-8")
+        files.append(str(p))
+
+    out_dir = tmp_path / "cancel_out"
+    conv = MarkdownToPdf(_SimplePluginManager(PandocPlugin()))
+
+    def _trigger_stop():
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if (markers_dir / "f_0.done").exists() and len(list(markers_dir.glob("*.started"))) >= 1:
+                break
+            time.sleep(0.02)
+        conv.stop()
+
+    stopper = threading.Thread(target=_trigger_stop, daemon=True)
+    stopper.start()
+
+    t0 = time.monotonic()
+    res = conv.convert(files, str(out_dir), max_workers=2)
+    elapsed = time.monotonic() - t0
+    stopper.join(timeout=2.0)
+
+    assert elapsed < 10.0, f"取消后批处理应尽快返回，实际耗时 {elapsed:.2f}s"
+    assert res.status.value == "cancelled"
+    assert res.outputs == (str(out_dir / "f_0.pdf"),)
+    assert res.succeeded == 1
+    assert res.failed == 0
+
+    # 验证所有已启动的慢子进程均已退出，无孤儿进程残留
+    started_pids = [
+        int(p.read_text(encoding="utf-8").strip())
+        for p in markers_dir.glob("*.started")
+    ]
+    assert len(started_pids) >= 1
+    if os.name != "nt":
+        for pid in started_pids:
+            alive = True
+            for _ in range(20):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                except PermissionError:
+                    break
+                time.sleep(0.05)
+            assert not alive, f"检测到孤儿 Pandoc 子进程 PID={pid}"
+
+
+def test_markdown_to_pdf_parallel_speedup_benchmark(tmp_path, monkeypatch):
+    from core.features.text.markdown_to_pdf import MarkdownToPdf
+    from core.plugins.pandoc_plugin import PandocPlugin
+
+    helper = tmp_path / "fake_pandoc_sleep50.py"
+    helper.write_text(
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "data = sys.stdin.read()\n"
+        "out_path = Path(args[args.index('-o') + 1])\n"
+        "time.sleep(0.05)\n"
+        "out_path.write_text('PDF:' + data.strip(), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    _install_fake_pandoc_subprocess(monkeypatch, helper)
+
+    tool = _CountingPluginTool(available=True, exe_path="/fake/pandoc")
+    _install_fake_container_tool(monkeypatch, tool)
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/xelatex" if name == "xelatex" else None)
+
+    files = []
+    for i in range(16):
+        p = tmp_path / f"bench_{i:02d}.md"
+        p.write_text(f"# Bench {i}\n", encoding="utf-8")
+        files.append(str(p))
+
+    conv = MarkdownToPdf(_SimplePluginManager(PandocPlugin()))
+    serial_dir = tmp_path / "serial_16"
+    parallel_dir = tmp_path / "parallel_16"
+
+    t0 = time.perf_counter()
+    res_serial = conv.convert(files, str(serial_dir), max_workers=1)
+    serial_elapsed = time.perf_counter() - t0
+
+    t1 = time.perf_counter()
+    res_parallel = conv.convert(files, str(parallel_dir), max_workers=4)
+    parallel_elapsed = time.perf_counter() - t1
+
+    assert res_serial.ok is True and res_serial.succeeded == 16
+    assert res_parallel.ok is True and res_parallel.succeeded == 16
+    assert res_parallel.outputs == tuple(str(parallel_dir / f"bench_{i:02d}.pdf") for i in range(16))
+
+    speedup = serial_elapsed / parallel_elapsed if parallel_elapsed > 0 else float("inf")
+    print(
+        f"\n[MarkdownToPdf batch benchmark (16 files, max_workers=4)] "
+        f"serial={serial_elapsed:.3f}s, parallel={parallel_elapsed:.3f}s, speedup={speedup:.2f}x"
+    )
+    assert parallel_elapsed < serial_elapsed
+
+
+
