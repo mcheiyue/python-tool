@@ -118,6 +118,165 @@ def test_code_extract_rejects_empty_extensions(qapp, monkeypatch, tmp_path):
     page.deleteLater()
 
 
+def _cleanup_qt_widget(qapp, widget):
+    from PyQt6.QtCore import QEvent
+
+    thread = getattr(widget, "thread", None)
+    if thread is not None and thread.isRunning():
+        thread.wait(5000)
+    widget.close()
+    widget.deleteLater()
+    qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
+
+
+def test_code_extract_batches_5000_logs_and_caps_blocks(qapp, qtbot, monkeypatch, tmp_path):
+    """5,000 条日志必须通过定时器批处理写入，UI append 次数下降 >= 95%，保留末尾日志并遵守 2,000 块上限。"""
+    import importlib
+    import time
+    import ui.widgets.notifications as notif_mod
+
+    mod = importlib.import_module("ui.interfaces.text.code_extract_interface")
+    notifications = []
+
+    class _Rec:
+        @staticmethod
+        def error(title, content="", **kwargs):
+            notifications.append(("error", content))
+
+        @staticmethod
+        def success(title, content="", **kwargs):
+            notifications.append(("success", content))
+
+    monkeypatch.setattr(notif_mod, "InfoBar", _Rec)
+
+    page = mod.CodeExtractInterface()
+    try:
+        assert not hasattr(mod.CodeExtractInterface, "_log_bridged")
+        assert page.log_text.document().maximumBlockCount() == 2000
+
+        root = tmp_path / "src"
+        root.mkdir()
+        out = tmp_path / "merged.txt"
+        total_logs = 5000
+
+        def fake_extract(root_dir, exts, output_path, *, on_log=None, on_finished=None):
+            for i in range(total_logs):
+                if on_log:
+                    on_log(f"处理: file_{i:04d}.py")
+                # 周期性轻微让出时间片，模拟真实大目录提取并允许定时器触发多次批刷
+                if i % 500 == 499:
+                    time.sleep(0.025)
+            if on_finished:
+                on_finished(True, f"已合并 {total_logs} 个文件到 {output_path}")
+
+        monkeypatch.setattr(page.extractor, "extract", fake_extract)
+
+        append_calls = 0
+        orig_append = page.log_text.append
+
+        def spy_append(text):
+            nonlocal append_calls
+            append_calls += 1
+            return orig_append(text)
+
+        monkeypatch.setattr(page.log_text, "append", spy_append)
+
+        page.dir_edit.setText(str(root))
+        page.ext_edit.setText(".py")
+        page.out_edit.setText(str(out))
+
+        page.start_extract()
+        qtbot.waitUntil(lambda: page.start_btn.isEnabled(), timeout=10000)
+
+        assert not page._log_timer.isActive(), "完成后刷新定时器必须停止"
+        assert notifications and notifications[-1][0] == "success", f"应触发成功通知：{notifications}"
+        assert append_calls >= 1, "应至少刷新一次日志"
+        reduction = 1.0 - (append_calls / total_logs)
+        assert reduction >= 0.95, (
+            f"TextEdit.append 调用次数应下降 >= 95%，实测 {append_calls}/{total_logs} ({reduction:.2%})"
+        )
+
+        text = page.log_text.toPlainText()
+        assert f"处理: file_{total_logs - 1:04d}.py" in text, "完成后必须保留末尾日志行"
+        assert f"处理: file_{total_logs - 2:04d}.py" in text, "完成后必须保留倒数第二条日志行"
+        assert page.log_text.document().blockCount() <= 2000, (
+            f"文档块数超限：{page.log_text.document().blockCount()}"
+        )
+    finally:
+        _cleanup_qt_widget(qapp, page)
+
+
+def test_code_extract_flushes_on_error_and_clears_stale_logs_on_rerun(qapp, qtbot, monkeypatch, tmp_path):
+    """验证 thread.error 失败路径也会停止定时器并刷完残留日志，且重复运行不会残留旧日志。"""
+    import importlib
+    import ui.widgets.notifications as notif_mod
+
+    mod = importlib.import_module("ui.interfaces.text.code_extract_interface")
+    notifications = []
+
+    class _Rec:
+        @staticmethod
+        def error(title, content="", **kwargs):
+            notifications.append(("error", content))
+
+        @staticmethod
+        def success(title, content="", **kwargs):
+            notifications.append(("success", content))
+
+    monkeypatch.setattr(notif_mod, "InfoBar", _Rec)
+
+    page = mod.CodeExtractInterface()
+    try:
+        root = tmp_path / "src"
+        root.mkdir()
+        out = tmp_path / "merged.txt"
+        page.dir_edit.setText(str(root))
+        page.ext_edit.setText(".py")
+        page.out_edit.setText(str(out))
+
+        # 第一次运行：在写入日志后抛出未捕获异常，走 WorkerThread.error -> on_finished(False, msg)
+        def failing_extract(root_dir, exts, output_path, *, on_log=None, on_finished=None):
+            if on_log:
+                on_log("OLD_RUN_BEFORE_CRASH_1")
+                on_log("OLD_RUN_BEFORE_CRASH_2")
+            raise RuntimeError("boom during extract")
+
+        monkeypatch.setattr(page.extractor, "extract", failing_extract)
+        page.start_extract()
+        qtbot.waitUntil(lambda: page.start_btn.isEnabled(), timeout=10000)
+
+        assert not page._log_timer.isActive(), "异常完成后刷新定时器必须停止"
+        assert notifications and notifications[-1] == ("error", "boom during extract")
+        first_text = page.log_text.toPlainText()
+        assert "OLD_RUN_BEFORE_CRASH_1" in first_text
+        assert "OLD_RUN_BEFORE_CRASH_2" in first_text
+
+        # 人为向待刷缓冲注入脏数据，验证第二次 start_extract 会同时清空 log_text 与 deque
+        page._enqueue_log("STALE_BUFFERED_LINE")
+
+        def second_extract(root_dir, exts, output_path, *, on_log=None, on_finished=None):
+            if on_log:
+                on_log("SECOND_RUN_LINE_1")
+                on_log("SECOND_RUN_LINE_2")
+            if on_finished:
+                on_finished(True, "第二次提取完成")
+
+        monkeypatch.setattr(page.extractor, "extract", second_extract)
+        page.start_extract()
+        qtbot.waitUntil(lambda: page.start_btn.isEnabled(), timeout=10000)
+
+        assert not page._log_timer.isActive()
+        assert notifications[-1] == ("success", "第二次提取完成")
+        second_text = page.log_text.toPlainText()
+        assert "OLD_RUN_BEFORE_CRASH_1" not in second_text, "重复运行不得残留上一次 UI 日志"
+        assert "STALE_BUFFERED_LINE" not in second_text, "重复运行不得残留旧缓冲日志"
+        assert "SECOND_RUN_LINE_1" in second_text
+        assert "SECOND_RUN_LINE_2" in second_text
+    finally:
+        _cleanup_qt_widget(qapp, page)
+
+
 # ---------- 7. TxtConverter：txt → PDF（fpdf2，纯 Python） ----------
 
 
