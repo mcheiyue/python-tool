@@ -622,24 +622,27 @@ def _run_remove_watermark(args: argparse.Namespace, on_log) -> OperationResult:
     )
 
 
-def _run_markdown_to_pdf(args: argparse.Namespace, on_log) -> OperationResult:
+def _run_markdown_to_pdf(
+    args: argparse.Namespace,
+    on_log,
+    should_cancel: Callable[[], bool] | None = None,
+) -> OperationResult:
     from core.features.text.markdown_to_pdf import MarkdownToPdf
     from core.plugins import PluginManager
 
     converter = MarkdownToPdf(PluginManager())
-    if args.engine == "pandoc" and not converter.is_pandoc_ready():
-        return OperationResult.failure(
-            "Pandoc 或 PDF 引擎不可用，请改用 --engine builtin", failed=len(args.inputs)
-        )
-
+    _register_stopper(converter.stop)
     result = converter.convert(
         list(args.inputs),
         args.output_dir,
         force_builtin=args.engine == "builtin",
+        require_pandoc=args.engine == "pandoc",
         on_log=on_log,
-        should_cancel=lambda: False,
+        should_cancel=should_cancel if should_cancel is not None else (lambda: False),
     )
-    return replace(result, data={"engine": converter.engine})
+    if converter.engine:
+        return replace(result, data={"engine": converter.engine})
+    return result
 
 
 def _run_office_doc_to_docx(args: argparse.Namespace, on_log) -> OperationResult:
@@ -949,7 +952,7 @@ def _execute(args: argparse.Namespace, should_cancel: Callable[[], bool]) -> Ope
         return _run_remove_watermark(args, on_log)
 
     if args.operation == "text-markdown-to-pdf":
-        return _run_markdown_to_pdf(args, on_log)
+        return _run_markdown_to_pdf(args, on_log, should_cancel)
 
     raise ValueError(f"未知命令: {args.operation}")
 

@@ -3,13 +3,34 @@ import os
 import tempfile
 import shutil
 import threading
+from dataclasses import dataclass
 from typing import Dict, Any, Optional, Callable, List
 from PyQt6.QtCore import pyqtSignal
 from core import task_registry
 from core.task_registry import ManagedThread
+from core.utils.pandoc_batch import (
+    PandocCancelToken,
+    PandocCancelledError,
+    _ORIG_SUBPROCESS_RUN,
+    _terminate_process,
+)
 from .base import PluginBase
 
 _PDF_ENGINE_CANDIDATES = ("xelatex", "pdflatex", "wkhtmltopdf")
+_UNSET = object()
+
+
+@dataclass(frozen=True)
+class PandocPdfResolution:
+    """单次探测解析得到的 Pandoc PDF 运行时元数据。"""
+
+    available: bool
+    pandoc_exe: Optional[str] = None
+    pdf_engine: Optional[str] = None
+
+    @property
+    def ready(self) -> bool:
+        return self.available and self.pdf_engine is not None
 
 
 def _probe_pdf_engine_in_path() -> Optional[str]:
@@ -189,7 +210,38 @@ class PandocPlugin(PluginBase):
             return False
         return self.detect_pdf_engine() is not None
 
-    def convert(self, content: str, input_format: str = "markdown", output_format: str = "pdf", output_path: str = None, extra_args: list = None):
+    def resolve_pdf_runtime(
+        self,
+        *,
+        skip_availability_check: bool = False,
+        force_refresh_engine: bool = False,
+    ) -> PandocPdfResolution:
+        """单次探测并解析 Pandoc 可用性、可执行路径与首个可用 PDF 引擎（xelatex > pdflatex > wkhtmltopdf）。"""
+        if not skip_availability_check and not self.is_available:
+            return PandocPdfResolution(available=False)
+
+        cached = self.get_cached_availability() or {}
+        pandoc_exe = cached.get("path") or self.get_executable_path() or "pandoc"
+        pdf_engine = self.detect_pdf_engine(force_refresh=force_refresh_engine)
+        return PandocPdfResolution(
+            available=True,
+            pandoc_exe=pandoc_exe,
+            pdf_engine=pdf_engine,
+        )
+
+    def convert(
+        self,
+        content: str,
+        input_format: str = "markdown",
+        output_format: str = "pdf",
+        output_path: str = None,
+        extra_args: list = None,
+        *,
+        pandoc_exe: Optional[str] = None,
+        pdf_engine: Any = _UNSET,
+        skip_availability_check: bool = False,
+        cancel_token: Optional[PandocCancelToken] = None,
+    ):
         """
         使用 Pandoc 转换文档
         :param content: 输入内容字符串
@@ -197,16 +249,23 @@ class PandocPlugin(PluginBase):
         :param output_format: 输出格式 (默认 pdf)
         :param output_path: 输出文件路径
         :param extra_args: 额外参数列表
+        :param pandoc_exe: 可选的预解析 Pandoc 可执行路径（跳过逐文件 get_executable_path）
+        :param pdf_engine: 可选的预解析 PDF 引擎名称（跳过逐文件 detect_pdf_engine）
+        :param skip_availability_check: 为 True 时跳过逐文件 is_available 检查
+        :param cancel_token: 可选的协作取消令牌，用于批量执行时终止活动子进程
         """
-        if not self.is_available:
+        if cancel_token is not None and cancel_token.is_cancelled():
+            raise PandocCancelledError()
+
+        if not skip_availability_check and not self.is_available:
             raise RuntimeError("Pandoc 不可用")
-            
-        pandoc_exe = self.get_executable_path() or "pandoc"
-        cmd = [pandoc_exe, "-f", input_format, "-t", output_format]
-        
+
+        resolved_exe = pandoc_exe or self.get_executable_path() or "pandoc"
+        cmd = [resolved_exe, "-f", input_format, "-t", output_format]
+
         if output_format == "pdf":
-            # 智能选择 PDF 引擎（复用已缓存的 PATH 探测结果）
-            engine = self.detect_pdf_engine()
+            # 智能选择 PDF 引擎（批量调用方传入预解析值时跳过探测）
+            engine = self.detect_pdf_engine() if pdf_engine is _UNSET else pdf_engine
             if engine == "xelatex":
                 cmd.extend(["--pdf-engine=xelatex"])
                 cmd.extend(["-V", "CJKmainfont=Microsoft YaHei"])
@@ -219,18 +278,58 @@ class PandocPlugin(PluginBase):
                 # 如果没有引擎，Pandoc 可能会报错，或者尝试默认。
                 # 最好在调用前检查 has_pdf_engine
                 pass
-            
+
         if extra_args:
             cmd.extend(extra_args)
-            
+
         if output_path:
             cmd.extend(["-o", output_path])
-            
+
         # 准备输入
         startupinfo = None
         if os.name == 'nt':
             startupinfo = subprocess.STARTUPINFO()
             startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+
+        if cancel_token is not None and subprocess.run is _ORIG_SUBPROCESS_RUN:
+            popen_kwargs: Dict[str, Any] = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "encoding": "utf-8",
+                "shell": False,
+            }
+            if startupinfo is not None:
+                popen_kwargs["startupinfo"] = startupinfo
+            if os.name == 'nt':
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                if creationflags:
+                    popen_kwargs["creationflags"] = creationflags
+
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            if not cancel_token.register(proc):
+                _terminate_process(proc)
+                raise PandocCancelledError()
+
+            try:
+                _, stderr_text = proc.communicate(input=content)
+            except Exception:
+                if cancel_token.is_cancelled():
+                    _terminate_process(proc)
+                    raise PandocCancelledError()
+                raise
+            finally:
+                cancel_token.unregister(proc)
+
+            if cancel_token.is_cancelled():
+                raise PandocCancelledError()
+            if proc.returncode != 0:
+                detail = f" ({stderr_text.strip()})" if stderr_text and stderr_text.strip() else ""
+                raise RuntimeError(
+                    f"Pandoc 转换失败: Command {cmd!r} returned non-zero exit status {proc.returncode}{detail}"
+                )
+            return True
 
         try:
             subprocess.run(
@@ -241,8 +340,12 @@ class PandocPlugin(PluginBase):
                 startupinfo=startupinfo,
                 encoding='utf-8'
             )
+            if cancel_token is not None and cancel_token.is_cancelled():
+                raise PandocCancelledError()
             return True
         except subprocess.CalledProcessError as e:
+            if cancel_token is not None and cancel_token.is_cancelled():
+                raise PandocCancelledError()
             raise RuntimeError(f"Pandoc 转换失败: {e}")
 
     def convert_to_docx(self, content: str, output_path: str, reference_docx: str = None, filters: list = None, input_format: str = "markdown"):
