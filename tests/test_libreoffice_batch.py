@@ -18,6 +18,8 @@ import os
 import platform
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from subprocess import CompletedProcess
 from types import SimpleNamespace
@@ -25,13 +27,17 @@ from urllib.parse import unquote, urlparse
 
 import pytest
 
+import core.features.office.libreoffice_converter as libreoffice_converter_mod
+import core.utils.libreoffice_batch as libreoffice_batch_mod
 from core.features.office.libreoffice_converter import LibreOfficeFormatConverter
 from core.utils.libreoffice_batch import (
     DEFAULT_BASE_TIMEOUT,
     DEFAULT_MAX_CMD_LENGTH,
+    DEFAULT_MAX_WORKERS,
     LibreOfficeBatchItem,
     calculate_chunk_timeout,
     plan_libreoffice_chunks,
+    resolve_max_workers,
     run_libreoffice_batch,
 )
 
@@ -434,6 +440,9 @@ class TestCancellationAndProfileCleanup:
     """取消中断、临时配置目录隔离与清理、Windows 窗口隐藏测试。"""
 
     def test_stop_between_chunks_halts_remaining_chunks_and_emits_finished(self, tmp_path, monkeypatch):
+        # 固定单工作线程以确定性验证分块间停止语义，避免并发启动竞态
+        monkeypatch.setattr(os, "cpu_count", lambda: 1)
+
         dir1 = tmp_path / "d1"
         dir2 = tmp_path / "d2"
         files = _make_files(dir1, ["a.docx", "b.docx"]) + _make_files(dir2, ["c.docx", "d.docx"])
@@ -545,3 +554,364 @@ class TestCancellationAndProfileCleanup:
         assert isinstance(captured_kwargs["startupinfo"], _FakeStartupInfo)
         assert captured_kwargs["startupinfo"].dwFlags & 0x00000001
         assert captured_kwargs["creationflags"] == 0x08000000
+
+
+class TestBoundedConcurrencyAndLanes:
+    """有界并发、冲突安全分道、协调线程回调与并发取消回归测试。"""
+
+    def test_max_workers_validation_and_default_cap(self, monkeypatch):
+        with pytest.raises(ValueError):
+            resolve_max_workers(0)
+        with pytest.raises(ValueError):
+            resolve_max_workers(-3)
+        with pytest.raises(ValueError):
+            run_libreoffice_batch([], "/usr/bin/soffice", "pdf", max_workers=0)
+
+        monkeypatch.setattr(os, "cpu_count", lambda: 16)
+        assert resolve_max_workers(None) == DEFAULT_MAX_WORKERS == 4
+
+        monkeypatch.setattr(os, "cpu_count", lambda: 2)
+        assert resolve_max_workers(None) == 2
+
+        monkeypatch.setattr(os, "cpu_count", lambda: None)
+        assert resolve_max_workers(None) == 1
+
+        assert resolve_max_workers(3) == 3
+
+    def test_serial_fast_path_skips_thread_pool_for_single_chunk_or_single_worker(
+        self, tmp_path, monkeypatch
+    ):
+        class _FailExecutor:
+            def __init__(self, *args, **kwargs):
+                raise AssertionError("串行快速路径不应创建 ThreadPoolExecutor")
+
+        monkeypatch.setattr(libreoffice_batch_mod, "ThreadPoolExecutor", _FailExecutor)
+
+        def fake_run(cmd, **kwargs):
+            outdir = _extract_outdir(cmd)
+            fmt = _extract_format(cmd)
+            for inp in _extract_inputs(cmd):
+                (outdir / f"{Path(inp).stem}.{fmt}").write_bytes(b"pdf")
+            return CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        # 单分块走串行快速路径
+        single_dir_files = _make_files(tmp_path / "single", ["a.docx", "b.docx"])
+        assert run_libreoffice_batch(single_dir_files, "/usr/bin/soffice", "pdf") == (2, 0)
+
+        # 多目录分块在 max_workers=1 时走串行快速路径
+        multi_dir_files = (
+            _make_files(tmp_path / "m1", ["a.docx"])
+            + _make_files(tmp_path / "m2", ["b.docx"])
+        )
+        assert (
+            run_libreoffice_batch(multi_dir_files, "/usr/bin/soffice", "pdf", max_workers=1)
+            == (2, 0)
+        )
+
+    def test_format_converter_invokes_run_libreoffice_batch_once_for_multi_dir(
+        self, tmp_path, monkeypatch
+    ):
+        files = (
+            _make_files(tmp_path / "d1", ["a1.docx", "a2.docx"])
+            + _make_files(tmp_path / "d2", ["b1.docx", "b2.docx"])
+            + _make_files(tmp_path / "d3", ["c1.docx"])
+        )
+
+        def fake_run(cmd, **kwargs):
+            outdir = _extract_outdir(cmd)
+            fmt = _extract_format(cmd)
+            for inp in _extract_inputs(cmd):
+                (outdir / f"{Path(inp).stem}.{fmt}").write_bytes(b"%PDF")
+            return CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        batch_invocations = []
+        orig_run_batch = libreoffice_converter_mod.run_libreoffice_batch
+
+        def spy_run_batch(file_paths, *args, **kwargs):
+            batch_invocations.append(list(file_paths))
+            return orig_run_batch(file_paths, *args, **kwargs)
+
+        monkeypatch.setattr(libreoffice_converter_mod, "run_libreoffice_batch", spy_run_batch)
+
+        converter = LibreOfficeFormatConverter()
+        converter._tool_manager = _make_stub_tool_manager()
+
+        progress_events = []
+        finished_events = []
+        converter.convert_batch(
+            files,
+            "pdf",
+            output_dir=None,
+            on_progress=lambda c, t, m: progress_events.append((c, t, m)),
+            on_finished=lambda s, f: finished_events.append((s, f)),
+        )
+
+        assert len(batch_invocations) == 1, "convert_batch 应将全部文件一次性交给 run_libreoffice_batch"
+        assert batch_invocations[0] == files
+        assert finished_events == [(5, 0)]
+        assert [c for c, _, _ in progress_events] == [1, 2, 3, 4, 5]
+        assert all(t == 5 for _, t, _ in progress_events)
+
+    def test_disjoint_chunks_overlap_concurrently_and_respect_max_workers(
+        self, tmp_path, monkeypatch
+    ):
+        files = []
+        for idx in range(4):
+            files.extend(_make_files(tmp_path / f"dir_{idx}", [f"doc_{idx}_0.docx", f"doc_{idx}_1.docx"]))
+
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        seen_profiles: list[Path] = []
+        barrier = threading.Barrier(2, timeout=5.0)
+        barrier_used = 0
+
+        def fake_run(cmd, **kwargs):
+            nonlocal active, max_active, barrier_used
+            profile_dir = _extract_profile_dir(cmd)
+            assert profile_dir.exists()
+            with lock:
+                seen_profiles.append(profile_dir)
+                active += 1
+                max_active = max(max_active, active)
+                should_wait = barrier_used < 2
+                if should_wait:
+                    barrier_used += 1
+            try:
+                if should_wait:
+                    # 只有至少 2 个分块真正重叠执行时才能通过屏障；退化为串行将超时失败
+                    barrier.wait()
+                time.sleep(0.03)
+                outdir = _extract_outdir(cmd)
+                fmt = _extract_format(cmd)
+                for inp in _extract_inputs(cmd):
+                    (outdir / f"{Path(inp).stem}.{fmt}").write_bytes(b"%PDF")
+                return CompletedProcess(cmd, 0, "", "")
+            finally:
+                with lock:
+                    active -= 1
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        success, fail = run_libreoffice_batch(
+            files,
+            "/usr/bin/soffice",
+            "pdf",
+            max_workers=2,
+        )
+
+        assert (success, fail) == (8, 0)
+        assert max_active == 2, f"期望最大并发度为 2，实际 {max_active}"
+        assert len(seen_profiles) == 4
+        assert len(set(seen_profiles)) == 4
+        for profile_dir in seen_profiles:
+            assert not profile_dir.exists(), f"临时配置目录未被清理: {profile_dir}"
+
+    def test_colliding_stems_in_same_dir_never_overlap_and_run_in_input_order(
+        self, tmp_path, monkeypatch
+    ):
+        colliding_dir = tmp_path / "same"
+        other_dir = tmp_path / "other"
+        colliding_files = _make_files(
+            colliding_dir,
+            ["Report.docx", "unrelated.docx", "report.doc", "REPORT.odt"],
+        )
+        other_files = _make_files(other_dir, ["side.docx"])
+        files = colliding_files + other_files
+
+        lock = threading.Lock()
+        active_report_chunks = 0
+        max_active_report_chunks = 0
+        report_order: list[str] = []
+
+        def fake_run(cmd, **kwargs):
+            nonlocal active_report_chunks, max_active_report_chunks
+            inputs = _extract_inputs(cmd)
+            outdir = _extract_outdir(cmd)
+            fmt = _extract_format(cmd)
+            names = [Path(p).name for p in inputs]
+            has_report = any(Path(p).stem.lower() == "report" for p in inputs)
+
+            if has_report:
+                with lock:
+                    active_report_chunks += 1
+                    max_active_report_chunks = max(max_active_report_chunks, active_report_chunks)
+                    report_name = next(n for n in names if Path(n).stem.lower() == "report")
+                    report_order.append(report_name)
+                try:
+                    time.sleep(0.03)
+                    for inp in inputs:
+                        (outdir / f"{Path(inp).stem}.{fmt}").write_bytes(
+                            f"from-{Path(inp).name}".encode("utf-8")
+                        )
+                    return CompletedProcess(cmd, 0, "", "")
+                finally:
+                    with lock:
+                        active_report_chunks -= 1
+
+            time.sleep(0.01)
+            for inp in inputs:
+                (outdir / f"{Path(inp).stem}.{fmt}").write_bytes(b"other")
+            return CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        success, fail = run_libreoffice_batch(
+            files,
+            "/usr/bin/soffice",
+            "pdf",
+            max_workers=4,
+        )
+
+        assert (success, fail) == (5, 0)
+        assert max_active_report_chunks == 1, "同目录冲突 stem 的分块绝不能重叠执行"
+        assert report_order == ["Report.docx", "report.doc", "REPORT.odt"]
+        assert (colliding_dir / "REPORT.pdf").read_bytes() == b"from-REPORT.odt"
+
+    def test_callbacks_run_strictly_on_coordinator_thread(self, tmp_path, monkeypatch):
+        files = []
+        for idx in range(4):
+            files.extend(_make_files(tmp_path / f"tdir_{idx}", [f"f_{idx}.docx"]))
+
+        coordinator_tid = threading.get_ident()
+        callback_tids: set[int] = set()
+        worker_tids: set[int] = set()
+        progress_steps: list[int] = []
+        item_results: list[tuple[str, bool]] = []
+        lock = threading.Lock()
+
+        def fake_run(cmd, **kwargs):
+            with lock:
+                worker_tids.add(threading.get_ident())
+            time.sleep(0.02)
+            outdir = _extract_outdir(cmd)
+            fmt = _extract_format(cmd)
+            for inp in _extract_inputs(cmd):
+                (outdir / f"{Path(inp).stem}.{fmt}").write_bytes(b"%PDF")
+            return CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        def on_log(_msg: str) -> None:
+            callback_tids.add(threading.get_ident())
+
+        def on_progress(completed: int, total: int, _name: str) -> None:
+            callback_tids.add(threading.get_ident())
+            assert total == 4
+            progress_steps.append(completed)
+
+        def on_item_result(inp: str, ok: bool, _out: str | None, _err: str | None) -> None:
+            callback_tids.add(threading.get_ident())
+            item_results.append((inp, ok))
+
+        success, fail = run_libreoffice_batch(
+            files,
+            "/usr/bin/soffice",
+            "pdf",
+            on_log=on_log,
+            on_progress=on_progress,
+            on_item_result=on_item_result,
+            max_workers=4,
+        )
+
+        assert (success, fail) == (4, 0)
+        assert callback_tids == {coordinator_tid}
+        assert worker_tids - {coordinator_tid}, "并发分块应在工作线程中执行 subprocess.run"
+        assert progress_steps == [1, 2, 3, 4]
+        assert len(item_results) == 4 and all(ok for _, ok in item_results)
+
+    def test_parallel_stop_cancels_queued_chunks_emits_stop_log_once_and_cleans_profiles(
+        self, tmp_path, monkeypatch
+    ):
+        files = []
+        for idx in range(6):
+            files.extend(_make_files(tmp_path / f"qdir_{idx}", [f"q_{idx}_a.docx", f"q_{idx}_b.docx"]))
+
+        lock = threading.Lock()
+        launched_chunks: list[list[str]] = []
+        seen_profiles: list[Path] = []
+        barrier = threading.Barrier(2, timeout=5.0)
+        stop_event = threading.Event()
+
+        def fake_run(cmd, **kwargs):
+            profile_dir = _extract_profile_dir(cmd)
+            assert profile_dir.exists()
+            with lock:
+                seen_profiles.append(profile_dir)
+                launched_chunks.append(_extract_inputs(cmd))
+                call_num = len(launched_chunks)
+            if call_num <= 2:
+                barrier.wait()
+                stop_event.set()
+            outdir = _extract_outdir(cmd)
+            fmt = _extract_format(cmd)
+            for inp in _extract_inputs(cmd):
+                (outdir / f"{Path(inp).stem}.{fmt}").write_bytes(b"%PDF")
+            return CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        logs: list[str] = []
+        success, fail = run_libreoffice_batch(
+            files,
+            "/usr/bin/soffice",
+            "pdf",
+            on_log=logs.append,
+            should_stop=stop_event.is_set,
+            stop_message="⏹️ 任务已停止",
+            max_workers=2,
+        )
+
+        assert len(launched_chunks) == 2, f"触发停止后未启动的排队分块不应继续启动，实际启动 {len(launched_chunks)} 个"
+        assert (success, fail) == (4, 0)
+        assert logs.count("⏹️ 任务已停止") == 1
+        assert len(seen_profiles) == 2
+        for profile_dir in seen_profiles:
+            assert not profile_dir.exists(), f"临时配置目录未被清理: {profile_dir}"
+
+    def test_converter_parallel_stop_invokes_on_finished_with_accurate_counts(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setattr(os, "cpu_count", lambda: 2)
+        files = []
+        for idx in range(6):
+            files.extend(_make_files(tmp_path / f"cdir_{idx}", [f"c_{idx}_a.docx", f"c_{idx}_b.docx"]))
+
+        converter = LibreOfficeFormatConverter()
+        converter._tool_manager = _make_stub_tool_manager()
+
+        lock = threading.Lock()
+        launched_chunks: list[list[str]] = []
+        barrier = threading.Barrier(2, timeout=5.0)
+
+        def fake_run(cmd, **kwargs):
+            with lock:
+                launched_chunks.append(_extract_inputs(cmd))
+                call_num = len(launched_chunks)
+            if call_num <= 2:
+                barrier.wait()
+                converter.stop()
+            outdir = _extract_outdir(cmd)
+            fmt = _extract_format(cmd)
+            for inp in _extract_inputs(cmd):
+                (outdir / f"{Path(inp).stem}.{fmt}").write_bytes(b"%PDF")
+            return CompletedProcess(cmd, 0, "", "")
+
+        monkeypatch.setattr(subprocess, "run", fake_run)
+
+        logs: list[str] = []
+        finished_events: list[tuple[int, int]] = []
+        converter.convert_batch(
+            files,
+            "pdf",
+            on_log=logs.append,
+            on_finished=lambda s, f: finished_events.append((s, f)),
+        )
+
+        assert len(launched_chunks) == 2
+        assert logs.count("⏹️ 任务已停止") == 1
+        assert finished_events == [(4, 0)]

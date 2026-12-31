@@ -5,10 +5,14 @@
 2. 按解析后的目标输出目录与目标格式分组，并保持原始输入顺序。
 3. 在组内按最大文件数、操作系统命令行长度上限（低于 Windows 32,767 字符限制）
    与输出文件名主干（stem）互斥规则拆分为有界分块（chunk）。
-4. 每个分块使用独立的临时 ``-env:UserInstallation`` 用户配置目录（``finally`` 中清理）、
+4. 将分块划分为冲突安全的执行通道（execution lanes）：同目录同格式且存在重叠 stem
+   的分块在同一通道内按规划顺序串行执行，互不冲突的分块在有界线程池中并发执行；
+   单分块或 ``max_workers == 1`` 时保持零线程池开销的串行快速路径。
+5. 每个分块使用独立的临时 ``-env:UserInstallation`` 用户配置目录（``finally`` 中清理）、
    按分块大小缩放的超时时间，以及 Windows 窗口隐藏配置，以单次 ``soffice`` 调用执行。
-5. 分块完成后校验预期输出文件；当分块失败、超时或缺失预期输出时，仅对未完成文件
-   逐个回退为单文件转换，保证单文件错误隔离，并在分块间与回退前检查取消状态。
+6. 分块完成后校验预期输出文件；当分块失败、超时或缺失预期输出时，仅对未完成文件
+   逐个回退为单文件转换，保证单文件错误隔离，并在分块间与回退前检查取消状态；
+   所有日志、进度与结果回调均严格在协调线程中执行。
 """
 
 from __future__ import annotations
@@ -18,7 +22,8 @@ import platform
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -27,6 +32,7 @@ from core.utils.subprocess_paths import (
     normalize_subprocess_path,
 )
 
+DEFAULT_MAX_WORKERS = 4
 DEFAULT_MAX_FILES_PER_CHUNK = 50
 # Windows CreateProcess 命令行上限为 32,767 字符；保留充足余量用于引号与临时配置路径。
 DEFAULT_MAX_CMD_LENGTH = 24000
@@ -57,6 +63,33 @@ class _SofficeExecResult:
     stderr: str
     timed_out: bool = False
     error: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class _ItemResultRecord:
+    """工作线程产出的单文件转换结果记录，由协调线程统一回放。"""
+
+    item: LibreOfficeBatchItem
+    ok: bool
+    error: Optional[str] = None
+
+
+@dataclass
+class _ChunkOutcome:
+    """单个分块（含必要的单文件回退）的结构化执行结果。"""
+
+    events: List[Tuple[str, object]] = field(default_factory=list)
+    stopped: bool = False
+
+
+def resolve_max_workers(max_workers: Optional[int] = None) -> int:
+    """解析批处理并发工作线程数，默认 ``min(4, os.cpu_count() or 1)``。"""
+    if max_workers is None:
+        return min(DEFAULT_MAX_WORKERS, os.cpu_count() or 1)
+    workers = int(max_workers)
+    if workers < 1:
+        raise ValueError("max_workers must be >= 1")
+    return workers
 
 
 def calculate_chunk_timeout(
@@ -196,6 +229,55 @@ def plan_libreoffice_chunks(
     return chunks
 
 
+def _partition_collision_safe_lanes(
+    chunks: Sequence[List[LibreOfficeBatchItem]],
+) -> List[List[List[LibreOfficeBatchItem]]]:
+    """将规划好的分块划分为冲突安全的执行通道。
+
+    共享相同 ``(target_dir, output_format)`` 且存在重叠 ``stem_key`` 的分块会被归入
+    同一通道并严格按原始规划顺序串行执行；目录不同或 ``stem_key`` 集合互不相交的分块
+    分配至不同通道以支持安全并发。
+    """
+    n = len(chunks)
+    if n <= 1:
+        return [list(chunks)] if n == 1 else []
+
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    stem_owner: Dict[Tuple[str, str, str], int] = {}
+    for idx, chunk in enumerate(chunks):
+        dir_key = os.path.normcase(os.path.normpath(chunk[0].target_dir))
+        fmt_key = chunk[0].output_format.lower()
+        for item in chunk:
+            key = (dir_key, fmt_key, item.stem_key)
+            prev = stem_owner.get(key)
+            if prev is not None:
+                union(prev, idx)
+            else:
+                stem_owner[key] = idx
+
+    lane_map: Dict[int, List[List[LibreOfficeBatchItem]]] = {}
+    for idx, chunk in enumerate(chunks):
+        root = find(idx)
+        lane_map.setdefault(root, []).append(chunk)
+
+    return list(lane_map.values())
+
+
 def _run_soffice_subprocess(
     soffice_path: str,
     output_format: str,
@@ -295,8 +377,9 @@ def run_libreoffice_batch(
     base_timeout: int = DEFAULT_BASE_TIMEOUT,
     per_file_timeout: int = DEFAULT_PER_FILE_TIMEOUT,
     max_timeout: int = DEFAULT_MAX_TIMEOUT,
+    max_workers: Optional[int] = None,
 ) -> Tuple[int, int]:
-    """按目标目录与格式分块执行 LibreOffice 批量转换，支持单文件回退与取消。
+    """按目标目录与格式分块执行 LibreOffice 批量转换，支持有界并发、单文件回退与取消。
 
     Args:
         file_paths: 输入文件路径列表。
@@ -305,15 +388,19 @@ def run_libreoffice_batch(
         output_dir: 可选统一输出目录；为 ``None`` 时输出至各源文件所在目录。
         format_validator: 可选格式校验函数 ``(input_ext, output_format) -> Optional[str]``，
             返回非空错误文案表示不支持并立即计入失败。
-        on_log: 日志回调 ``(message) -> None``。
-        on_progress: 进度回调 ``(completed, total, file_name) -> None``。
-        on_item_result: 单文件结果回调 ``(input_path, ok, output_path, error_msg) -> None``。
+        on_log: 日志回调 ``(message) -> None``（仅在协调线程调用）。
+        on_progress: 进度回调 ``(completed, total, file_name) -> None``（仅在协调线程调用）。
+        on_item_result: 单文件结果回调 ``(input_path, ok, output_path, error_msg) -> None``
+            （仅在协调线程调用）。
         should_stop: 取消检查回调 ``() -> bool``。
         stop_message: 收到取消请求时输出的日志文案。
+        max_workers: 最大并发工作线程数；为 ``None`` 时默认 ``min(4, os.cpu_count() or 1)``，
+            小于 1 时抛出 ``ValueError``。
 
     Returns:
         ``(success, fail)`` 统计元组。
     """
+    workers = resolve_max_workers(max_workers)
     paths = list(file_paths)
     total = len(paths)
     if total == 0:
@@ -351,6 +438,134 @@ def run_libreoffice_batch(
         if on_item_result:
             on_item_result(input_path, False, None, error_msg)
 
+    def replay_outcome(outcome: _ChunkOutcome) -> None:
+        for kind, payload in outcome.events:
+            if kind == "log":
+                log(str(payload))
+            elif kind == "result":
+                assert isinstance(payload, _ItemResultRecord)
+                if payload.ok:
+                    record_success(payload.item)
+                else:
+                    record_failure(
+                        payload.item.input_path,
+                        payload.item.file_name,
+                        payload.error or "转换失败",
+                    )
+
+    def _classify_single_exec(
+        item: LibreOfficeBatchItem,
+        exec_res: _SofficeExecResult,
+    ) -> _ItemResultRecord:
+        if exec_res.timed_out:
+            return _ItemResultRecord(item=item, ok=False, error=exec_res.error or "转换超时")
+        if exec_res.error is not None:
+            return _ItemResultRecord(item=item, ok=False, error=exec_res.error)
+        if exec_res.returncode == 0 and os.path.exists(item.expected_output):
+            return _ItemResultRecord(item=item, ok=True)
+        if exec_res.returncode == 0:
+            return _ItemResultRecord(item=item, ok=False, error="输出文件未生成")
+        return _ItemResultRecord(item=item, ok=False, error=exec_res.stderr or "转换失败")
+
+    def _execute_chunk(chunk: List[LibreOfficeBatchItem]) -> _ChunkOutcome:
+        outcome = _ChunkOutcome()
+        if stopped():
+            outcome.stopped = True
+            return outcome
+
+        chunk_size = len(chunk)
+        target_dir = chunk[0].target_dir
+        timeout = calculate_chunk_timeout(
+            chunk_size,
+            base_timeout=base_timeout,
+            per_file_timeout=per_file_timeout,
+            max_timeout=max_timeout,
+        )
+
+        if chunk_size == 1:
+            item = chunk[0]
+            outcome.events.append(("log", f"正在转换: {item.file_name}"))
+            exec_res = _run_soffice_subprocess(
+                soffice_path,
+                item.output_format,
+                target_dir,
+                [item.abs_input],
+                timeout=timeout,
+            )
+            outcome.events.append(("result", _classify_single_exec(item, exec_res)))
+            return outcome
+
+        # 多文件分块：记录执行前输出状态，避免分块失败时误将旧文件视为成功
+        outcome.events.append(("log", f"正在批量转换 {chunk_size} 个文件 -> {target_dir}"))
+        pre_states = {
+            idx: _file_stat_signature(item.expected_output)
+            for idx, item in enumerate(chunk)
+        }
+        exec_res = _run_soffice_subprocess(
+            soffice_path,
+            chunk[0].output_format,
+            target_dir,
+            [item.abs_input for item in chunk],
+            timeout=timeout,
+        )
+
+        unresolved: List[LibreOfficeBatchItem] = []
+        chunk_ok = (
+            not exec_res.timed_out
+            and exec_res.error is None
+            and exec_res.returncode == 0
+        )
+
+        for idx, item in enumerate(chunk):
+            output_exists = os.path.exists(item.expected_output)
+            if chunk_ok:
+                if output_exists:
+                    outcome.events.append(("result", _ItemResultRecord(item=item, ok=True)))
+                else:
+                    unresolved.append(item)
+            else:
+                post_state = _file_stat_signature(item.expected_output)
+                if output_exists and post_state != pre_states[idx]:
+                    outcome.events.append(("result", _ItemResultRecord(item=item, ok=True)))
+                else:
+                    unresolved.append(item)
+
+        if not unresolved:
+            return outcome
+
+        reason = (
+            exec_res.error
+            if (exec_res.timed_out or exec_res.error is not None)
+            else (exec_res.stderr or "部分输出文件未生成")
+        )
+        outcome.events.append(
+            ("log", f"⚠️ 批处理分块需单文件回退 ({len(unresolved)}/{chunk_size}): {reason}")
+        )
+
+        # 仅对未完成文件逐个回退
+        single_timeout = calculate_chunk_timeout(
+            1,
+            base_timeout=base_timeout,
+            per_file_timeout=per_file_timeout,
+            max_timeout=max_timeout,
+        )
+        for item in unresolved:
+            if stopped():
+                outcome.stopped = True
+                return outcome
+
+            outcome.events.append(("log", f"正在单文件重试: {item.file_name}"))
+            retry_res = _run_soffice_subprocess(
+                soffice_path,
+                item.output_format,
+                item.target_dir,
+                [item.abs_input],
+                timeout=single_timeout,
+            )
+            outcome.events.append(("result", _classify_single_exec(item, retry_res)))
+
+        return outcome
+
     # 1. 前置格式校验与规范化（保留原始顺序）
     valid_items: List[LibreOfficeBatchItem] = []
     for path in paths:
@@ -386,125 +601,61 @@ def run_libreoffice_batch(
     if not valid_items:
         return success, fail
 
-    # 2. 分组与有界分块
+    # 2. 分组、有界分块与冲突安全分道
     chunks = plan_libreoffice_chunks(
         valid_items,
         soffice_path,
         max_files_per_chunk=max_files_per_chunk,
         max_cmd_length=max_cmd_length,
     )
+    lanes = _partition_collision_safe_lanes(chunks)
 
-    # 3. 逐块执行并在异常/缺失输出时按单文件回退
-    for chunk in chunks:
-        if stopped():
-            log(stop_message)
-            return success, fail
-
-        chunk_size = len(chunk)
-        target_dir = chunk[0].target_dir
-        timeout = calculate_chunk_timeout(
-            chunk_size,
-            base_timeout=base_timeout,
-            per_file_timeout=per_file_timeout,
-            max_timeout=max_timeout,
-        )
-
-        if chunk_size == 1:
-            item = chunk[0]
-            log(f"正在转换: {item.file_name}")
-            exec_res = _run_soffice_subprocess(
-                soffice_path,
-                item.output_format,
-                target_dir,
-                [item.abs_input],
-                timeout=timeout,
-            )
-            if exec_res.timed_out:
-                record_failure(item.input_path, item.file_name, exec_res.error or "转换超时")
-            elif exec_res.error is not None:
-                record_failure(item.input_path, item.file_name, exec_res.error)
-            elif exec_res.returncode == 0 and os.path.exists(item.expected_output):
-                record_success(item)
-            elif exec_res.returncode == 0:
-                record_failure(item.input_path, item.file_name, "输出文件未生成")
-            else:
-                record_failure(item.input_path, item.file_name, exec_res.stderr or "转换失败")
-            continue
-
-        # 多文件分块：记录执行前输出状态，避免分块失败时误将旧文件视为成功
-        log(f"正在批量转换 {chunk_size} 个文件 -> {target_dir}")
-        pre_states = {
-            idx: _file_stat_signature(item.expected_output)
-            for idx, item in enumerate(chunk)
-        }
-        exec_res = _run_soffice_subprocess(
-            soffice_path,
-            chunk[0].output_format,
-            target_dir,
-            [item.abs_input for item in chunk],
-            timeout=timeout,
-        )
-
-        unresolved: List[LibreOfficeBatchItem] = []
-        chunk_ok = (
-            not exec_res.timed_out
-            and exec_res.error is None
-            and exec_res.returncode == 0
-        )
-
-        for idx, item in enumerate(chunk):
-            output_exists = os.path.exists(item.expected_output)
-            if chunk_ok:
-                if output_exists:
-                    record_success(item)
-                else:
-                    unresolved.append(item)
-            else:
-                post_state = _file_stat_signature(item.expected_output)
-                if output_exists and post_state != pre_states[idx]:
-                    record_success(item)
-                else:
-                    unresolved.append(item)
-
-        if not unresolved:
-            continue
-
-        reason = (
-            exec_res.error
-            if (exec_res.timed_out or exec_res.error is not None)
-            else (exec_res.stderr or "部分输出文件未生成")
-        )
-        log(f"⚠️ 批处理分块需单文件回退 ({len(unresolved)}/{chunk_size}): {reason}")
-
-        # 4. 仅对未完成文件逐个回退
-        single_timeout = calculate_chunk_timeout(
-            1,
-            base_timeout=base_timeout,
-            per_file_timeout=per_file_timeout,
-            max_timeout=max_timeout,
-        )
-        for item in unresolved:
+    # 3. 串行快速路径（单分块、单工作线程或全部分块串行于同一通道时零线程池开销）
+    if len(chunks) <= 1 or workers == 1 or len(lanes) <= 1:
+        for chunk in chunks:
             if stopped():
                 log(stop_message)
                 return success, fail
+            outcome = _execute_chunk(chunk)
+            replay_outcome(outcome)
+            if outcome.stopped:
+                log(stop_message)
+                return success, fail
+        return success, fail
 
-            log(f"正在单文件重试: {item.file_name}")
-            retry_res = _run_soffice_subprocess(
-                soffice_path,
-                item.output_format,
-                item.target_dir,
-                [item.abs_input],
-                timeout=single_timeout,
-            )
-            if retry_res.timed_out:
-                record_failure(item.input_path, item.file_name, retry_res.error or "转换超时")
-            elif retry_res.error is not None:
-                record_failure(item.input_path, item.file_name, retry_res.error)
-            elif retry_res.returncode == 0 and os.path.exists(item.expected_output):
-                record_success(item)
-            elif retry_res.returncode == 0:
-                record_failure(item.input_path, item.file_name, "输出文件未生成")
-            else:
-                record_failure(item.input_path, item.file_name, retry_res.stderr or "转换失败")
+    # 4. 有界并发执行独立通道，在协调线程按完成顺序回放回调与更新计数
+    stop_triggered = False
+    executor = ThreadPoolExecutor(max_workers=min(workers, len(lanes)))
+    pending: Dict[Future[_ChunkOutcome], Tuple[int, int]] = {}
+    try:
+        for lane_idx, lane in enumerate(lanes):
+            if stopped():
+                stop_triggered = True
+                break
+            fut = executor.submit(_execute_chunk, lane[0])
+            pending[fut] = (lane_idx, 0)
+
+        while pending:
+            future = next(as_completed(list(pending)))
+            lane_idx, chunk_pos = pending.pop(future)
+            if future.cancelled():
+                stop_triggered = True
+                continue
+            outcome = future.result()
+            replay_outcome(outcome)
+            if outcome.stopped or stopped():
+                stop_triggered = True
+                for rem in pending:
+                    rem.cancel()
+                continue
+            next_pos = chunk_pos + 1
+            if next_pos < len(lanes[lane_idx]):
+                next_fut = executor.submit(_execute_chunk, lanes[lane_idx][next_pos])
+                pending[next_fut] = (lane_idx, next_pos)
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+
+    if stop_triggered:
+        log(stop_message)
 
     return success, fail
