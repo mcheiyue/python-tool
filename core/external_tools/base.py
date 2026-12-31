@@ -1,5 +1,5 @@
 from abc import ABC
-from typing import Optional, Dict, Any, Callable, List, Tuple
+from typing import Optional, Dict, Any, Callable, Tuple
 import os
 import shutil
 import sys
@@ -7,63 +7,17 @@ import threading
 
 from PyQt6.QtCore import QObject, QThread, pyqtSignal
 
-from core import task_registry
-from core.task_registry import ManagedThread
+from core.task_registry import AsyncCallbackResolver, ManagedThread, launch_async_resolver
 from core.utils.logger import AppLogger
 
 _LOCK_INIT_GUARD = threading.Lock()
 
 
-class _StatusResolver(ManagedThread):
-    """工具的常驻状态解析线程：run() 一次解析，结果扇出给所有等待中的回调。
-
-    线程由工具持有（不随调用结束回收），因此不存在"运行中被析构"的致命错误；
-    调用方只需传回调，无需持有线程引用。
-    """
-
-    resolved = pyqtSignal(object)
+class _StatusResolver(AsyncCallbackResolver):
+    """工具的常驻状态解析线程：兼容子类，将探针委托给 AsyncCallbackResolver。"""
 
     def __init__(self, tool: "ExternalTool"):
-        super().__init__()
-        self._tool = tool
-        self._waiters: List[Callable[[Optional[Dict[str, Any]]], None]] = []
-        self._waiters_lock = threading.Lock()
-        self.finished.connect(self._restart_pending)
-
-    def _restart_pending(self):
-        with self._waiters_lock:
-            if task_registry.registry.closing:
-                self._waiters.clear()
-                return
-            pending = bool(self._waiters)
-        if pending and not self.isRunning():
-            self.start()
-
-    def add_callback(self, callback: Callable[[Optional[Dict[str, Any]]], None]):
-        with self._waiters_lock:
-            self._waiters.append(callback)
-
-    def run(self):
-        try:
-            if self.isInterruptionRequested():
-                return
-            result = self._tool.get_status_info()
-        except Exception:
-            result = None
-        if not self.isInterruptionRequested():
-            self.resolved.emit(result)
-
-    def _fan_out(self, result):
-        with self._waiters_lock:
-            waiters, self._waiters = self._waiters, []
-        if task_registry.registry.closing:
-            return
-        for callback in waiters:
-            try:
-                callback(result)
-            except Exception:
-                pass
-
+        super().__init__(tool.get_status_info)
 
 class _InstallSignals(QObject):
     """一键安装的结果回传：progress(已下载字节, 总字节或 None)，
@@ -481,19 +435,13 @@ class ExternalTool(ABC):
         get_status_info()。解析进行中再次调用会复用同一次结果（回调排队扇出），
         线程由工具持有，调用方无需（也不应）保存线程引用。
         """
-        if task_registry.registry.closing:
-            return None
-        with self._get_lock():
-            resolver = getattr(self, "_resolver", None)
-            if resolver is None:
-                resolver = _StatusResolver(self)
-                resolver.resolved.connect(resolver._fan_out)
-                self._resolver = resolver
-
-        resolver.add_callback(callback)
-        if not resolver.isRunning():
-            resolver.start()
-        return resolver
+        return launch_async_resolver(
+            self,
+            self._get_lock(),
+            "_resolver",
+            lambda: _StatusResolver(self),
+            callback,
+        )
         
     def get_status_info(self) -> Dict[str, Any]:
         """获取工具状态信息"""

@@ -4,10 +4,8 @@ import tempfile
 import shutil
 import threading
 from dataclasses import dataclass
-from typing import Dict, Any, Optional, Callable, List
-from PyQt6.QtCore import pyqtSignal
-from core import task_registry
-from core.task_registry import ManagedThread
+from typing import Dict, Any, Optional, Callable
+from core.task_registry import AsyncCallbackResolver, launch_async_resolver
 from core.utils.pandoc_batch import (
     PandocCancelToken,
     PandocCancelledError,
@@ -41,52 +39,6 @@ def _probe_pdf_engine_in_path() -> Optional[str]:
     return None
 
 
-class _PdfEngineResolver(ManagedThread):
-    """常驻 PDF 引擎后台探测线程：在工作线程扫描 PATH，在主线程扇出回调。"""
-
-    resolved = pyqtSignal(object)
-
-    def __init__(self):
-        super().__init__()
-        self._waiters: List[Callable[[Optional[str]], None]] = []
-        self._waiters_lock = threading.Lock()
-        self.finished.connect(self._restart_pending)
-
-    def _restart_pending(self):
-        with self._waiters_lock:
-            if task_registry.registry.closing:
-                self._waiters.clear()
-                return
-            pending = bool(self._waiters)
-        if pending and not self.isRunning():
-            self.start()
-
-    def add_callback(self, callback: Callable[[Optional[str]], None]):
-        with self._waiters_lock:
-            self._waiters.append(callback)
-
-    def run(self):
-        try:
-            if self.isInterruptionRequested():
-                return
-            engine = _probe_pdf_engine_in_path()
-        except Exception:
-            engine = None
-        if not self.isInterruptionRequested():
-            self.resolved.emit(engine)
-
-    def _fan_out(self, engine: Optional[str]):
-        with self._waiters_lock:
-            waiters, self._waiters = self._waiters, []
-        if task_registry.registry.closing:
-            return
-        for callback in waiters:
-            try:
-                callback(engine)
-            except Exception:
-                pass
-
-
 class PandocPlugin(PluginBase):
     name = "pandoc"
     display_name = "Pandoc 转换引擎"
@@ -105,7 +57,7 @@ class PandocPlugin(PluginBase):
         self._pdf_engine_lock = threading.RLock()
         self._pdf_engine_checked: bool = False
         self._cached_pdf_engine: Optional[str] = None
-        self._pdf_engine_resolver: Optional[_PdfEngineResolver] = None
+        self._pdf_engine_resolver: Optional[AsyncCallbackResolver] = None
 
     def detect_pdf_engine(self, *, force_refresh: bool = False) -> Optional[str]:
         """探测可用的 PDF 引擎并缓存结果；force_refresh=True 时重新扫描 PATH。"""
@@ -151,27 +103,21 @@ class PandocPlugin(PluginBase):
     def _refresh_pdf_engine_async(
         self,
         callback: Callable[[Optional[str]], None],
-    ) -> Optional[_PdfEngineResolver]:
+    ) -> Optional[AsyncCallbackResolver]:
         """在后台线程重新探测 PDF 引擎并更新缓存，完成后在主线程回调。"""
-        if task_registry.registry.closing:
-            return None
-        with self._pdf_engine_lock:
-            resolver = self._pdf_engine_resolver
-            if resolver is None:
-                resolver = _PdfEngineResolver()
-                resolver.resolved.connect(resolver._fan_out)
-                self._pdf_engine_resolver = resolver
-
         def _on_engine(engine: Optional[str]):
             with self._pdf_engine_lock:
                 self._cached_pdf_engine = engine
                 self._pdf_engine_checked = True
             callback(engine)
 
-        resolver.add_callback(_on_engine)
-        if not resolver.isRunning():
-            resolver.start()
-        return resolver
+        return launch_async_resolver(
+            self,
+            self._pdf_engine_lock,
+            "_pdf_engine_resolver",
+            lambda: AsyncCallbackResolver(_probe_pdf_engine_in_path),
+            _on_engine,
+        )
 
     def refresh_availability_async(
         self,
