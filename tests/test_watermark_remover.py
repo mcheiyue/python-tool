@@ -1,3 +1,5 @@
+import os
+import threading
 import time
 import pytest
 import numpy as np
@@ -263,3 +265,508 @@ class TestGeminiWatermarkRemover:
             f"Expected patch crop ({patch_elapsed*1000:.2f}ms) to be >3x faster "
             f"than full-frame ({full_frame_elapsed*1000:.2f}ms)"
         )
+
+    def test_get_alpha_map_thread_safe_single_load(self, monkeypatch):
+        remover = GeminiWatermarkRemover()
+        orig_load = remover._load_bg_image
+        load_count = 0
+        count_lock = threading.Lock()
+        barrier = threading.Barrier(8)
+
+        def slow_load(size: int):
+            nonlocal load_count
+            time.sleep(0.02)
+            with count_lock:
+                load_count += 1
+            return orig_load(size)
+
+        monkeypatch.setattr(remover, "_load_bg_image", slow_load)
+
+        results = []
+        errors = []
+
+        def worker():
+            try:
+                barrier.wait(timeout=5)
+                results.append(remover.get_alpha_map(48))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+
+        assert not errors
+        assert load_count == 1
+        assert len(results) == 8
+        assert all(arr is results[0] for arr in results)
+
+    def test_process_batch_empty_returns_empty_without_executor(self, remover, monkeypatch):
+        import core.features.image.gemini_watermark_remover as mod
+
+        def fail_executor(*args, **kwargs):
+            raise AssertionError("ThreadPoolExecutor should not be created for empty input")
+
+        monkeypatch.setattr(mod, "ThreadPoolExecutor", fail_executor)
+        assert remover.process_batch([]) == []
+
+    def test_process_batch_preserves_input_order_under_parallel_execution(
+        self, remover, tmp_path, monkeypatch
+    ):
+        names = ["first.png", "second.png", "third.png", "fourth.png"]
+        files = []
+        for idx, name in enumerate(names):
+            p = tmp_path / name
+            Image.new("RGB", (200, 200), (40 + idx * 20, 80, 120)).save(p)
+            files.append(str(p))
+
+        out_dir = tmp_path / "out"
+        delays = {
+            "first.png": 0.09,
+            "second.png": 0.06,
+            "third.png": 0.03,
+            "fourth.png": 0.0,
+        }
+        orig_process_image = remover.process_image
+
+        def delayed_process_image(input_path, output_path=None, **kwargs):
+            time.sleep(delays[os.path.basename(input_path)])
+            return orig_process_image(input_path, output_path, **kwargs)
+
+        monkeypatch.setattr(remover, "process_image", delayed_process_image)
+
+        main_thread = threading.current_thread()
+        progress_events = []
+        progress_threads = []
+
+        def on_progress(completed, total, basename):
+            progress_events.append((completed, total, basename))
+            progress_threads.append(threading.current_thread())
+
+        outputs = remover.process_batch(
+            files,
+            output_dir=str(out_dir),
+            on_progress=on_progress,
+            max_workers=4,
+        )
+
+        expected = [
+            str(out_dir / f"{os.path.splitext(name)[0]}_clean.png")
+            for name in names
+        ]
+        assert outputs == expected
+        assert all(os.path.isfile(p) for p in outputs)
+        assert [e[0] for e in progress_events] == [1, 2, 3, 4]
+        assert all(e[1] == 4 for e in progress_events)
+        assert all(t is main_thread for t in progress_threads)
+
+    def test_process_batch_isolates_partial_failures(self, remover, tmp_path):
+        valid1 = tmp_path / "v1.png"
+        valid2 = tmp_path / "v2.png"
+        corrupt = tmp_path / "corrupt.png"
+        missing = tmp_path / "missing.png"
+
+        Image.new("RGB", (160, 160), (50, 90, 130)).save(valid1)
+        Image.new("RGB", (160, 160), (70, 110, 150)).save(valid2)
+        corrupt.write_bytes(b"not a valid png")
+
+        out_dir = tmp_path / "out"
+        logs = []
+        outputs = remover.process_batch(
+            [str(valid1), str(missing), str(valid2), str(corrupt)],
+            output_dir=str(out_dir),
+            on_log=logs.append,
+            max_workers=2,
+        )
+
+        assert outputs == [
+            str(out_dir / "v1_clean.png"),
+            str(out_dir / "v2_clean.png"),
+        ]
+        assert all(os.path.isfile(p) for p in outputs)
+        assert any("Failed" in line and "missing.png" in line for line in logs)
+        assert any("Failed" in line and "corrupt.png" in line for line in logs)
+
+    def test_process_batch_serial_fallback_for_single_file_and_max_workers_one(
+        self, remover, tmp_path, monkeypatch
+    ):
+        import core.features.image.gemini_watermark_remover as mod
+
+        def fail_executor(*args, **kwargs):
+            raise AssertionError("ThreadPoolExecutor should not be created in serial mode")
+
+        monkeypatch.setattr(mod, "ThreadPoolExecutor", fail_executor)
+
+        img1 = tmp_path / "a.png"
+        img2 = tmp_path / "b.png"
+        Image.new("RGB", (120, 120), (30, 60, 90)).save(img1)
+        Image.new("RGB", (120, 120), (60, 90, 120)).save(img2)
+
+        single_out = tmp_path / "single"
+        res_single = remover.process_batch([str(img1)], output_dir=str(single_out))
+        assert res_single == [str(single_out / "a_clean.png")]
+
+        serial_out = tmp_path / "serial"
+        res_serial = remover.process_batch(
+            [str(img1), str(img2)],
+            output_dir=str(serial_out),
+            max_workers=1,
+        )
+        assert res_serial == [
+            str(serial_out / "a_clean.png"),
+            str(serial_out / "b_clean.png"),
+        ]
+
+    def test_process_batch_should_cancel_before_start_and_mid_batch(
+        self, remover, tmp_path, monkeypatch
+    ):
+        files = []
+        for idx in range(6):
+            p = tmp_path / f"img_{idx}.png"
+            Image.new("RGB", (120, 120), (20 * idx, 40, 80)).save(p)
+            files.append(str(p))
+
+        # 1. Cancel before start
+        out_pre = tmp_path / "pre"
+        assert remover.process_batch(
+            files,
+            output_dir=str(out_pre),
+            max_workers=2,
+            should_cancel=lambda: True,
+        ) == []
+
+        # 2. Cancel mid-batch after first completion
+        out_mid = tmp_path / "mid"
+        cancel_event = threading.Event()
+        orig_process_image = remover.process_image
+        processed_count = 0
+        count_lock = threading.Lock()
+
+        def slow_process_image(input_path, output_path=None, **kwargs):
+            nonlocal processed_count
+            time.sleep(0.05)
+            ok = orig_process_image(input_path, output_path, **kwargs)
+            with count_lock:
+                processed_count += 1
+            return ok
+
+        monkeypatch.setattr(remover, "process_image", slow_process_image)
+
+        def on_progress(completed, total, basename):
+            if completed >= 1:
+                cancel_event.set()
+
+        results = remover.process_batch(
+            files,
+            output_dir=str(out_mid),
+            on_progress=on_progress,
+            max_workers=2,
+            should_cancel=cancel_event.is_set,
+        )
+
+        assert cancel_event.is_set()
+        assert 1 <= len(results) < len(files)
+        assert processed_count < len(files)
+        assert all(os.path.isfile(p) for p in results)
+
+    def test_process_batch_serializes_on_log_callbacks(self, remover, tmp_path):
+        files = []
+        for idx in range(4):
+            p = tmp_path / f"log_{idx}.png"
+            Image.new("RGB", (120, 120), (50, 60, 70)).save(p)
+            files.append(str(p))
+
+        active = 0
+        overlap_detected = False
+
+        def on_log(_msg):
+            nonlocal active, overlap_detected
+            if active > 0:
+                overlap_detected = True
+            active += 1
+            time.sleep(0.005)
+            active -= 1
+
+        out_dir = tmp_path / "out"
+        outputs = remover.process_batch(
+            files,
+            output_dir=str(out_dir),
+            on_log=on_log,
+            max_workers=4,
+        )
+        assert len(outputs) == 4
+        assert not overlap_detected
+
+    def test_process_batch_serializes_same_name_files_in_different_dirs_with_output_dir(
+        self, remover, tmp_path, monkeypatch
+    ):
+        dir_a = tmp_path / "dir_a"
+        dir_b = tmp_path / "dir_b"
+        dir_c = tmp_path / "dir_c"
+        for d in (dir_a, dir_b, dir_c):
+            d.mkdir()
+
+        img_a = dir_a / "dup.png"
+        img_other = dir_a / "other.png"
+        img_b = dir_b / "dup.png"
+        img_c = dir_c / "dup.png"
+        Image.new("RGB", (120, 120), (220, 40, 40)).save(img_a)
+        Image.new("RGB", (120, 120), (220, 220, 40)).save(img_other)
+        Image.new("RGB", (120, 120), (40, 220, 40)).save(img_b)
+        Image.new("RGB", (120, 120), (40, 40, 220)).save(img_c)
+
+        out_dir = tmp_path / "out"
+        orig_process_image = remover.process_image
+        state_lock = threading.Lock()
+        active_by_target: dict[str, int] = {}
+        overlap_detected = False
+        dup_exec_order: list[str] = []
+
+        delays = {
+            str(img_a): 0.06,
+            str(img_b): 0.02,
+            str(img_c): 0.0,
+            str(img_other): 0.01,
+        }
+
+        def tracked_process_image(input_path, output_path=None, **kwargs):
+            nonlocal overlap_detected
+            resolved = output_path or remover.default_output_path(input_path)
+            key = os.path.normcase(os.path.normpath(resolved))
+            with state_lock:
+                if active_by_target.get(key, 0) > 0:
+                    overlap_detected = True
+                active_by_target[key] = active_by_target.get(key, 0) + 1
+                if os.path.basename(input_path) == "dup.png":
+                    dup_exec_order.append(input_path)
+            try:
+                time.sleep(delays[input_path])
+                return orig_process_image(input_path, output_path, **kwargs)
+            finally:
+                with state_lock:
+                    active_by_target[key] -= 1
+
+        monkeypatch.setattr(remover, "process_image", tracked_process_image)
+
+        main_thread = threading.current_thread()
+        progress_events = []
+        progress_threads = []
+
+        def on_progress(completed, total, basename):
+            progress_events.append((completed, total, basename))
+            progress_threads.append(threading.current_thread())
+
+        inputs = [str(img_a), str(img_other), str(img_b), str(img_c)]
+        outputs = remover.process_batch(
+            inputs,
+            output_dir=str(out_dir),
+            on_progress=on_progress,
+            max_workers=4,
+        )
+
+        dup_out = str(out_dir / "dup_clean.png")
+        other_out = str(out_dir / "other_clean.png")
+        assert not overlap_detected
+        assert dup_exec_order == [str(img_a), str(img_b), str(img_c)]
+        assert outputs == [dup_out, other_out, dup_out, dup_out]
+        assert [e[0] for e in progress_events] == [1, 2, 3, 4]
+        assert all(t is main_thread for t in progress_threads)
+
+        # Last writer (img_c, blue) deterministically wins
+        with Image.open(dup_out) as saved:
+            assert saved.getpixel((10, 10)) == (40, 40, 220)
+
+    def test_process_batch_serializes_same_dir_a_png_and_a_jpg_sharing_target(
+        self, remover, tmp_path, monkeypatch
+    ):
+        img_png = tmp_path / "a.png"
+        img_other = tmp_path / "other.png"
+        img_jpg = tmp_path / "a.jpg"
+        Image.new("RGB", (120, 120), (220, 40, 40)).save(img_png)
+        Image.new("RGB", (120, 120), (40, 220, 40)).save(img_other)
+        Image.new("RGB", (120, 120), (40, 40, 220)).save(img_jpg, format="JPEG", quality=95)
+
+        # Force both a.png and a.jpg to resolve to the same default output path a_clean.png
+        def png_default_output(input_path: str) -> str:
+            dir_name = os.path.dirname(input_path)
+            stem, _ = os.path.splitext(os.path.basename(input_path))
+            return os.path.join(dir_name, f"{stem}_clean.png")
+
+        monkeypatch.setattr(remover, "default_output_path", png_default_output)
+
+        orig_process_image = remover.process_image
+        state_lock = threading.Lock()
+        active_by_target: dict[str, int] = {}
+        overlap_detected = False
+        a_exec_order: list[str] = []
+
+        def tracked_process_image(input_path, output_path=None, **kwargs):
+            nonlocal overlap_detected
+            resolved = output_path or remover.default_output_path(input_path)
+            key = os.path.normcase(os.path.normpath(resolved))
+            with state_lock:
+                if active_by_target.get(key, 0) > 0:
+                    overlap_detected = True
+                active_by_target[key] = active_by_target.get(key, 0) + 1
+                if os.path.splitext(os.path.basename(input_path))[0] == "a":
+                    a_exec_order.append(input_path)
+            try:
+                if input_path == str(img_png):
+                    time.sleep(0.06)
+                return orig_process_image(input_path, output_path, **kwargs)
+            finally:
+                with state_lock:
+                    active_by_target[key] -= 1
+
+        monkeypatch.setattr(remover, "process_image", tracked_process_image)
+
+        outputs = remover.process_batch(
+            [str(img_png), str(img_other), str(img_jpg)],
+            output_dir=None,
+            max_workers=4,
+        )
+
+        a_out = str(tmp_path / "a_clean.png")
+        other_out = str(tmp_path / "other_clean.png")
+        assert not overlap_detected
+        assert a_exec_order == [str(img_png), str(img_jpg)]
+        assert outputs == [a_out, other_out, a_out]
+
+        # Last writer (a.jpg, blue) deterministically wins (JPEG compression tolerance)
+        with Image.open(a_out) as saved:
+            r, g, b = saved.getpixel((10, 10))
+            assert b > 200 and r < 60 and g < 60
+
+    def test_process_batch_serializes_duplicate_input_paths(
+        self, remover, tmp_path, monkeypatch
+    ):
+        img_dup = tmp_path / "same.png"
+        img_other = tmp_path / "other.png"
+        Image.new("RGB", (120, 120), (100, 120, 140)).save(img_dup)
+        Image.new("RGB", (120, 120), (40, 200, 80)).save(img_other)
+
+        orig_process_image = remover.process_image
+        state_lock = threading.Lock()
+        active_by_target: dict[str, int] = {}
+        overlap_detected = False
+        dup_call_count = 0
+        dup_call_sequence: list[int] = []
+
+        def tracked_process_image(input_path, output_path=None, **kwargs):
+            nonlocal overlap_detected, dup_call_count
+            resolved = output_path or remover.default_output_path(input_path)
+            key = os.path.normcase(os.path.normpath(resolved))
+            with state_lock:
+                if active_by_target.get(key, 0) > 0:
+                    overlap_detected = True
+                active_by_target[key] = active_by_target.get(key, 0) + 1
+                call_id = None
+                if input_path == str(img_dup):
+                    dup_call_count += 1
+                    call_id = dup_call_count
+                    dup_call_sequence.append(call_id)
+            try:
+                if call_id == 1:
+                    time.sleep(0.06)
+                ok = orig_process_image(input_path, output_path, **kwargs)
+                if ok and call_id is not None:
+                    # Stamp distinct color per call to confirm last-writer-wins
+                    color = (200, 30, 30) if call_id == 1 else (30, 30, 210)
+                    Image.new("RGB", (120, 120), color).save(resolved)
+                return ok
+            finally:
+                with state_lock:
+                    active_by_target[key] -= 1
+
+        monkeypatch.setattr(remover, "process_image", tracked_process_image)
+
+        outputs = remover.process_batch(
+            [str(img_dup), str(img_other), str(img_dup)],
+            output_dir=None,
+            max_workers=4,
+        )
+
+        dup_out = str(tmp_path / "same_clean.png")
+        other_out = str(tmp_path / "other_clean.png")
+        assert not overlap_detected
+        assert dup_call_sequence == [1, 2]
+        assert outputs == [dup_out, other_out, dup_out]
+        with Image.open(dup_out) as saved:
+            assert saved.getpixel((10, 10)) == (30, 30, 210)
+
+    def test_process_batch_single_target_group_falls_back_to_serial_without_executor(
+        self, remover, tmp_path, monkeypatch
+    ):
+        import core.features.image.gemini_watermark_remover as mod
+
+        def fail_executor(*args, **kwargs):
+            raise AssertionError("ThreadPoolExecutor should not be created when num_groups <= 1")
+
+        monkeypatch.setattr(mod, "ThreadPoolExecutor", fail_executor)
+
+        img = tmp_path / "only.png"
+        Image.new("RGB", (120, 120), (80, 90, 100)).save(img)
+
+        outputs = remover.process_batch([str(img), str(img)], max_workers=4)
+        expected = str(tmp_path / "only_clean.png")
+        assert outputs == [expected, expected]
+
+    def test_process_batch_group_isolates_failure_and_checks_cancel_between_items(
+        self, remover, tmp_path, monkeypatch
+    ):
+        dir_a = tmp_path / "a"
+        dir_b = tmp_path / "b"
+        dir_c = tmp_path / "c"
+        for d in (dir_a, dir_b, dir_c):
+            d.mkdir()
+
+        bad = dir_a / "dup.png"
+        bad.write_bytes(b"corrupt")
+        good1 = dir_b / "dup.png"
+        good2 = dir_c / "dup.png"
+        other = dir_a / "other.png"
+        Image.new("RGB", (120, 120), (40, 200, 40)).save(good1)
+        Image.new("RGB", (120, 120), (40, 40, 200)).save(good2)
+        Image.new("RGB", (120, 120), (200, 200, 40)).save(other)
+
+        # 1. Failure of first item in a group must not stop subsequent items in same group
+        out_fail = tmp_path / "out_fail"
+        outputs = remover.process_batch(
+            [str(bad), str(other), str(good1)],
+            output_dir=str(out_fail),
+            max_workers=4,
+        )
+        assert outputs == [
+            str(out_fail / "other_clean.png"),
+            str(out_fail / "dup_clean.png"),
+        ]
+        with Image.open(out_fail / "dup_clean.png") as saved:
+            assert saved.getpixel((10, 10)) == (40, 200, 40)
+
+        # 2. Cancellation triggered inside a group skips remaining items in that group
+        out_cancel = tmp_path / "out_cancel"
+        cancel_event = threading.Event()
+        orig_process_image = remover.process_image
+        processed_paths: list[str] = []
+        paths_lock = threading.Lock()
+
+        def cancel_after_good1(input_path, output_path=None, **kwargs):
+            ok = orig_process_image(input_path, output_path, **kwargs)
+            with paths_lock:
+                processed_paths.append(input_path)
+            if input_path == str(good1):
+                cancel_event.set()
+            return ok
+
+        monkeypatch.setattr(remover, "process_image", cancel_after_good1)
+
+        remover.process_batch(
+            [str(good1), str(other), str(good2)],
+            output_dir=str(out_cancel),
+            max_workers=4,
+            should_cancel=cancel_event.is_set,
+        )
+        assert str(good1) in processed_paths
+        assert str(good2) not in processed_paths

@@ -1210,6 +1210,164 @@ def test_cli_remove_watermark_processes_every_file(tmp_path):
     assert len(result.outputs) == 2
 
 
+def test_cli_remove_watermark_is_interruptible():
+    import app.cli as cli
+
+    assert "image-remove-watermark" in cli.INTERRUPTIBLE
+
+
+def test_cli_remove_watermark_preserves_input_order(tmp_path):
+    from app.cli import _execute, build_parser
+    from PIL import Image
+
+    names = ("z.png", "a.png", "m.png", "b.png")
+    sources = []
+    for name in names:
+        path = tmp_path / name
+        Image.new("RGB", (200, 200), (30, 50, 70)).save(path)
+        sources.append(str(path))
+
+    out_dir = tmp_path / "out"
+    args = build_parser().parse_args(
+        ["image-remove-watermark", *sources, "-o", str(out_dir), "--json"]
+    )
+    result = _execute(args, lambda: False)
+
+    expected = tuple(str(out_dir / f"{Path(name).stem}_clean.png") for name in names)
+    assert result.status.value == "success"
+    assert result.succeeded == 4
+    assert result.failed == 0
+    assert result.outputs == expected
+
+
+def test_cli_remove_watermark_missing_input_includes_error_hint(tmp_path):
+    from app.cli import _execute, build_parser
+
+    missing = tmp_path / "nope.png"
+    args = build_parser().parse_args(
+        ["image-remove-watermark", str(missing), "--json"]
+    )
+    result = _execute(args, lambda: False)
+
+    assert result.status.value == "failed"
+    assert result.succeeded == 0
+    assert result.failed == 1
+    assert "Failed" in result.message
+    assert "nope.png" in result.message
+
+
+def test_cli_remove_watermark_partial_failure_preserves_outputs_and_hint(tmp_path):
+    from app.cli import _execute, build_parser
+    from PIL import Image
+
+    valid1 = tmp_path / "first.png"
+    valid2 = tmp_path / "second.png"
+    missing = tmp_path / "missing.png"
+    Image.new("RGB", (200, 200), (20, 40, 60)).save(valid1)
+    Image.new("RGB", (200, 200), (40, 60, 80)).save(valid2)
+
+    out_dir = tmp_path / "out"
+    args = build_parser().parse_args(
+        [
+            "image-remove-watermark",
+            str(valid1),
+            str(missing),
+            str(valid2),
+            "-o",
+            str(out_dir),
+            "--json",
+        ]
+    )
+    result = _execute(args, lambda: False)
+
+    assert result.status.value == "failed"
+    assert result.succeeded == 2
+    assert result.failed == 1
+    assert result.outputs == (
+        str(out_dir / "first_clean.png"),
+        str(out_dir / "second_clean.png"),
+    )
+    assert "Failed" in result.message
+    assert "missing.png" in result.message
+
+
+def test_cli_remove_watermark_cancelled_before_start(tmp_path):
+    from app.cli import _execute, build_parser
+
+    source = tmp_path / "shot.png"
+    _make_png(source, size=(200, 200))
+    args = build_parser().parse_args(
+        ["image-remove-watermark", str(source), "--json"]
+    )
+
+    result = _execute(args, lambda: True)
+
+    assert result.status.value == "cancelled"
+    assert result.succeeded == 0
+    assert result.outputs == ()
+    assert not source.with_name("shot_clean.png").exists()
+
+
+def test_cli_remove_watermark_cancelled_mid_batch(tmp_path, monkeypatch):
+    import threading
+    import time
+    from app.cli import _execute, build_parser
+    from core.features.image.gemini_watermark_remover import GeminiWatermarkRemover
+
+    sources = []
+    for idx in range(6):
+        p = tmp_path / f"img_{idx}.png"
+        _make_png(p, size=(200, 200))
+        sources.append(str(p))
+
+    cancel_event = threading.Event()
+    orig_process_image = GeminiWatermarkRemover.process_image
+
+    def cancelling_process_image(self, input_path, output_path=None, **kwargs):
+        time.sleep(0.04)
+        ok = orig_process_image(self, input_path, output_path, **kwargs)
+        cancel_event.set()
+        return ok
+
+    monkeypatch.setattr(GeminiWatermarkRemover, "process_image", cancelling_process_image)
+
+    args = build_parser().parse_args(
+        ["image-remove-watermark", *sources, "-o", str(tmp_path / "out"), "--json"]
+    )
+    result = _execute(args, cancel_event.is_set)
+
+    assert result.status.value == "cancelled"
+    assert 1 <= result.succeeded < len(sources)
+    assert len(result.outputs) == result.succeeded
+
+
+def test_cli_remove_watermark_keeps_success_on_late_cancel(tmp_path, monkeypatch):
+    from app.cli import _execute, build_parser
+    from core.features.image.gemini_watermark_remover import GeminiWatermarkRemover
+
+    source = tmp_path / "shot.png"
+    _make_png(source, size=(200, 200))
+    cancelled = False
+    orig_process_batch = GeminiWatermarkRemover.process_batch
+
+    def finish_then_cancel(self, files, output_dir=None, **kwargs):
+        nonlocal cancelled
+        res = orig_process_batch(self, files, output_dir=output_dir, **kwargs)
+        cancelled = True
+        return res
+
+    monkeypatch.setattr(GeminiWatermarkRemover, "process_batch", finish_then_cancel)
+
+    args = build_parser().parse_args(
+        ["image-remove-watermark", str(source), "--json"]
+    )
+    result = _execute(args, lambda: cancelled)
+
+    assert result.status.value == "success"
+    assert result.succeeded == 1
+    assert result.outputs == (str(source.with_name("shot_clean.png")),)
+
+
 def test_cli_markdown_to_pdf_builtin_writes_single_page(tmp_path):
     from app.cli import _execute, build_parser
     from pypdf import PdfReader

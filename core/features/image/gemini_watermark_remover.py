@@ -1,4 +1,6 @@
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import numpy as np
 from PIL import Image
 from core.utils.resource_path import get_resource_path
@@ -13,6 +15,7 @@ class GeminiWatermarkRemover:
         self.bg48_path = get_resource_path("assets/watermark/bg_48.png")
         self.bg96_path = get_resource_path("assets/watermark/bg_96.png")
         self.alpha_maps = {}  # Cache alpha maps
+        self._alpha_lock = threading.Lock()
         
     def _load_bg_image(self, size: int) -> Image.Image:
         """Load background image for specific size"""
@@ -52,13 +55,14 @@ class GeminiWatermarkRemover:
         
     def get_alpha_map(self, size: int) -> np.ndarray:
         """Get or calculate alpha map for specific size"""
-        if size in self.alpha_maps:
-            return self.alpha_maps[size]
-            
-        bg_image = self._load_bg_image(size)
-        alpha_map = self.calculate_alpha_map(bg_image)
-        self.alpha_maps[size] = alpha_map
-        return alpha_map
+        with self._alpha_lock:
+            if size in self.alpha_maps:
+                return self.alpha_maps[size]
+
+            bg_image = self._load_bg_image(size)
+            alpha_map = self.calculate_alpha_map(bg_image)
+            self.alpha_maps[size] = alpha_map
+            return alpha_map
         
     def calculate_watermark_position(self, width: int, height: int, config: dict) -> dict:
         """Calculate watermark position"""
@@ -210,15 +214,110 @@ class GeminiWatermarkRemover:
         """批处理把结果集中到 output_dir，只改目录不改命名约定"""
         return os.path.join(output_dir, os.path.basename(self.default_output_path(source)))
 
-    def process_batch(self, files, output_dir=None, *, on_log=None, on_progress=None) -> list:
-        """批量去水印，返回成功产出的路径；单个失败不影响其余文件"""
-        results = []
-        total = len(files)
-        for index, path in enumerate(files):
-            if on_progress:
-                on_progress(index + 1, total, os.path.basename(path))
-            target = self.batch_output_path(path, output_dir) if output_dir else None
-            ok = self.process_image(path, target, on_log=on_log)
-            if ok:
-                results.append(target or self.default_output_path(path))
-        return results
+    def process_batch(
+        self,
+        files,
+        output_dir=None,
+        *,
+        on_log=None,
+        on_progress=None,
+        max_workers=None,
+        should_cancel=None,
+    ) -> list:
+        """批量去水印，返回成功产出的路径（保持输入顺序）；单个失败不影响其余文件"""
+        file_list = list(files)
+        total = len(file_list)
+        if total == 0:
+            return []
+
+        is_cancelled = should_cancel if should_cancel is not None else (lambda: False)
+        if is_cancelled():
+            return []
+
+        resolved_items: list[tuple[int, str, str]] = []
+        grouped_items: dict[str, list[tuple[int, str, str]]] = {}
+        for index, path in enumerate(file_list):
+            target = (
+                self.batch_output_path(path, output_dir)
+                if output_dir
+                else self.default_output_path(path)
+            )
+            item = (index, path, target)
+            resolved_items.append(item)
+            key = os.path.normcase(os.path.normpath(target))
+            grouped_items.setdefault(key, []).append(item)
+
+        groups = list(grouped_items.values())
+        num_groups = len(groups)
+
+        if max_workers is None:
+            workers = min(4, os.cpu_count() or 1, num_groups)
+        else:
+            workers = min(max(1, int(max_workers)), num_groups)
+
+        if num_groups <= 1 or workers <= 1:
+            results = []
+            for index, path, target in resolved_items:
+                if is_cancelled():
+                    break
+                if on_progress:
+                    on_progress(index + 1, total, os.path.basename(path))
+                ok = self.process_image(path, target, on_log=on_log)
+                if ok:
+                    results.append(target)
+            return results
+
+        if on_log is not None:
+            log_lock = threading.Lock()
+
+            def safe_log(message):
+                with log_lock:
+                    on_log(message)
+        else:
+            safe_log = None
+
+        def _run_group(items: list[tuple[int, str, str]]):
+            group_results: list[tuple[int, str, str | None]] = []
+            for index, path, target in items:
+                if is_cancelled():
+                    break
+                try:
+                    ok = self.process_image(path, target, on_log=safe_log)
+                except Exception:
+                    ok = False
+                group_results.append((index, path, target if ok else None))
+            return group_results
+
+        ordered_outputs: list[str | None] = [None] * total
+        completed = 0
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            future_to_group = {}
+            for group in groups:
+                if is_cancelled():
+                    break
+                future = executor.submit(_run_group, group)
+                future_to_group[future] = group
+
+            if is_cancelled():
+                for pending in future_to_group:
+                    pending.cancel()
+
+            for future in as_completed(future_to_group):
+                if future.cancelled():
+                    continue
+                try:
+                    group_results = future.result()
+                except Exception:
+                    group_results = []
+                for index, path, output_path in group_results:
+                    if output_path is not None:
+                        ordered_outputs[index] = output_path
+                    completed += 1
+                    if on_progress:
+                        on_progress(completed, total, os.path.basename(path))
+                if is_cancelled():
+                    for pending in future_to_group:
+                        pending.cancel()
+
+        return [path for path in ordered_outputs if path is not None]

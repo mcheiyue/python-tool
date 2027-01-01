@@ -11,7 +11,13 @@ from typing import Any, Callable
 from core.operation_result import OperationResult, OperationStatus
 
 CANCELLABLE = frozenset({"merge", "split", "extract-images", "image-convert"})
-INTERRUPTIBLE = CANCELLABLE | {"pdf-compress", "office-ppt-to-pdf", "office-word-to-pdf", "office-excel-to-pdf"}
+INTERRUPTIBLE = CANCELLABLE | {
+    "pdf-compress",
+    "office-ppt-to-pdf",
+    "office-word-to-pdf",
+    "office-excel-to-pdf",
+    "image-remove-watermark",
+}
 COMPRESS_QUALITIES = ("/screen", "/ebook", "/printer", "/prepress", "/default")
 _ACTIVE_STOPPERS: list[Callable[[], None]] = []
 
@@ -264,7 +270,7 @@ def _log_callback(json_mode: bool) -> Callable[[str], None] | None:
 class _LogCapture:
     """收集核心日志，使 --json 失败时也能给出原因，而不是只报失败计数。"""
 
-    _ERROR_MARKERS = ("错误", "失败", "Error", "error", "未找到", "不支持", "未安装")
+    _ERROR_MARKERS = ("错误", "失败", "Error", "error", "Failed", "未找到", "不支持", "未安装")
 
     def __init__(self, echo: bool) -> None:
         self._echo = echo
@@ -594,27 +600,34 @@ def _run_office_ppt_to_images(args: argparse.Namespace, on_log) -> OperationResu
     )
 
 
-def _run_remove_watermark(args: argparse.Namespace, on_log) -> OperationResult:
-    from core.batch import run as batch_run
+def _run_remove_watermark(
+    args: argparse.Namespace,
+    on_log,
+    should_cancel: Callable[[], bool] | None = None,
+) -> OperationResult:
     from core.features.image.gemini_watermark_remover import GeminiWatermarkRemover
 
+    cancel_check = should_cancel if should_cancel is not None else (lambda: False)
+    inputs = list(args.inputs)
     remover = GeminiWatermarkRemover()
-    created: list[str] = []
-
-    def worker(path):
-        target = (
-            remover.batch_output_path(path, args.output_dir)
-            if args.output_dir
-            else remover.default_output_path(path)
-        )
-        if not remover.process_image(path, target, on_log=on_log):
-            raise RuntimeError(f"处理失败: {os.path.basename(path)}")
-        created.append(target)
-
-    counts = batch_run(list(args.inputs), worker, on_log=on_log)
+    created = remover.process_batch(
+        inputs,
+        args.output_dir,
+        on_log=on_log,
+        should_cancel=cancel_check,
+    )
     outputs = tuple(path for path in created if os.path.exists(path))
+    succeeded = len(created)
+    failed = len(inputs) - succeeded
+    if cancel_check() and succeeded < len(inputs):
+        return OperationResult.cancelled(
+            "任务已取消",
+            outputs=outputs,
+            succeeded=succeeded,
+            failed=0,
+        )
     return _result_from_counts(
-        counts,
+        (succeeded, failed),
         outputs,
         success_message="成功处理 {success} 个文件",
         failure_message="成功 {success} 个，失败 {fail} 个",
@@ -949,7 +962,7 @@ def _execute(args: argparse.Namespace, should_cancel: Callable[[], bool]) -> Ope
         return _run_office_doc_to_docx(args, on_log)
 
     if args.operation == "image-remove-watermark":
-        return _run_remove_watermark(args, on_log)
+        return _run_remove_watermark(args, on_log, should_cancel)
 
     if args.operation == "text-markdown-to-pdf":
         return _run_markdown_to_pdf(args, on_log, should_cancel)
